@@ -1,0 +1,6 @@
+/* 系统权限弹窗里的说明（简体中文） */
+"CFBundleDisplayName" = "Skydiving";
+"NSScreenCaptureUsageDescription" = "Skydiving 要看你的屏幕，才知道你说的是哪里，也能检查自己做得对不对。";
+"NSMicrophoneUsageDescription" = "按住说话键、点击麦克风或开启实时模式时，Skydiving 会用麦克风听取你的指令。";
+"NSAppleEventsUsageDescription" = "你让 Skydiving 操作某个 App 时，它通过 Apple 事件来控制这个 App。";
+"NSAccessibilityUsageDescription" = "Skydiving 用辅助功能替你点按钮、打字；你一碰鼠标或键盘，它就马上停下。";

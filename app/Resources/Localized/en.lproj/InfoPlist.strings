@@ -1,0 +1,6 @@
+/* System permission prompts (English); the same words as Info.plist. */
+"CFBundleDisplayName" = "Skydiving";
+"NSScreenCaptureUsageDescription" = "Skydiving looks at your screen so it can see what you ask about and check its own work.";
+"NSMicrophoneUsageDescription" = "Skydiving uses the microphone for spoken requests when you hold the talk keys, click the microphone, or start Live.";
+"NSAppleEventsUsageDescription" = "Skydiving uses Apple Events to control apps on your Mac when you ask it to.";
+"NSAccessibilityUsageDescription" = "Skydiving uses Accessibility to press buttons and type in apps for you, and to stop the moment you touch the mouse or keyboard.";

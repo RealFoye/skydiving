@@ -1,40 +1,53 @@
-[English](README.md) · **简体中文**　　[Agent 安装说明](docs/AGENT_START.md) · [隐私](docs/PRIVACY.md) · [更新记录](CHANGELOG.md)
+[English](README.md) · **简体中文**　　[安装指南](docs/AGENT_START.md) · [隐私](docs/PRIVACY.md) · [更新记录](CHANGELOG.md)　　[![macOS 源码检查](https://github.com/RealFoye/skydiving/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/RealFoye/skydiving/actions/workflows/check.yml)
 
-![Skydiving 的悬浮窗和降落伞](docs/media/skydiving.png)
+# Skydiving · 类似 OpenAI Skydive 的开源桌面助手
 
-# Skydiving — OpenAI Skydive 的开源替代方案
+**在 Mac 上用中文说出你想做的事，或在悬浮窗里打字。** Skydiving 能看屏幕、读取按钮和输入框。你可以让它动手，也可以只让它指路。
 
-用自然语言指挥你的电脑，让 AI 看懂屏幕、理解意图、执行操作。你可以问“这个按钮在哪儿”，让它在屏幕上指给你看，也可以说“打开计算器”，让它动手。
+| 替你做 | 带你做 | 先演练 |
+| --- | --- | --- |
+| 选「后台」让它尽量不打断你。允许「接管」后，它可以用你的鼠标和键盘。 | 选「指引」，它在屏幕上圈出目标、画箭头，由你点击。 | 选「演练」，先看它打算点哪里、输入什么，不改动目标应用。 |
 
 **macOS 14+ · v0.1.0-alpha · 源码安装 · MIT**
 
-中文优先的 Mac 桌面助手：中文界面、中文语音，能在你的 App 里看屏幕、点按钮、打字，也可以只指给你看；发送、删除、付款这类操作默认先问你；模型可选 DeepSeek、OpenAI、Anthropic、Gemini、ChatGPT 订阅或本机 Ollama。由 **RealFoye** 维护。底座是 [Freefall](https://github.com/walidboulanouar/freefall) v0.2.0（MIT），见[第三方许可声明](THIRD_PARTY_NOTICES.md)。独立开源项目，与 OpenAI 和 Freefall 项目均无隶属关系。
+界面支持中文和英文。可以选云端模型或本机 Ollama。本机普通话听写需要 macOS 26+。
+
+由 **RealFoye** 维护，基于 [Freefall](https://github.com/walidboulanouar/freefall) v0.2.0（MIT）。本项目独立开发，与 OpenAI 及 Freefall 团队无隶属关系。[第三方许可声明](THIRD_PARTY_NOTICES.md)
+
+![Skydiving 的桌面悬浮窗，带有键盘、设置和麦克风入口](docs/media/skydiving.png)
 
 ## 交给你的 Agent 安装
 
-把下面这段话贴给 Codex、Claude Code、Antigravity 或你电脑上的其他编程 Agent：
+<details>
+<summary>展开安装提示词，复制给 Mac 上的 Codex、Claude Code 或其他编程助手</summary>
 
-> 在这台 Mac 上安装 Skydiving，仓库地址 https://github.com/RealFoye/skydiving。先问我要克隆到哪个文件夹，克隆后读里面的 AGENTS.md 和 docs/AGENT_START.md，按步骤做。先检查 macOS、Swift、Python 版本，用 ./scripts/install.sh --isolated 构建，再用 ./scripts/check.sh 自检。任何会改我设置的操作，先说明方案，等我同意再做。不要申请系统权限、读取密钥、截屏、录音、操控其他应用或发布任何东西。做完告诉我：自检是否通过、应用在哪、怎么打开、第一件可以试的事。
+> 在这台 Mac 上安装 Skydiving，仓库地址 https://github.com/RealFoye/skydiving。先问我要克隆到哪个文件夹，克隆后读里面的 AGENTS.md 和 docs/AGENT_START.md，按步骤做。先检查 macOS、Swift、Python 版本，用 ./scripts/install.sh --isolated 构建，再用 ./scripts/check.sh 自检。任何会改我设置的操作，先说明方案，等我同意再做。不要申请系统权限、读取密钥、截屏、录音、操控其他应用或发布任何东西。请告诉我自检结果、应用位置、打开方式和第一件可以试的事。
 
-[Agent 安装说明](docs/AGENT_START.md)里每一步都写了怎么算成功、失败了怎么办。
+</details>
 
-## 想试试它能做什么？
+也可以按[安装指南](docs/AGENT_START.md)逐步操作。下方有手动安装命令。
 
-![演示从悬浮窗说话到核对微信群草稿的步骤](docs/media/walkthrough.gif)
+## 它怎么知道下一步做什么？
 
-*内置界面演示，使用虚构群名。点悬浮窗左侧才会展开详情。微信草稿要由你在微信里核对并发送。* [查看静态图](docs/media/preview-zh.png)
+处理需要看屏幕的任务时，Skydiving 会把当前画面和应用提供的控件信息交给你选的模型。模型规划操作，Mac 客户端按顺序执行并回报结果。下一轮规划会参考更新后的画面。应用能提供哪些控件、模型能否看图，都会影响效果。
 
-下面只是几个例子，不是全部：用自己的话说出要做的事，它在大多数 App 里都能试着去做。微信、Word、备忘录另外有专门的草稿核对。
+**想先试试指引？** 选「指引」，问“这个页面的搜索框在哪？” 它会尝试标出位置，鼠标仍由你控制。只想熟悉界面，可以先用无需密钥的 Demo。
 
-| 你说 | 接下来会发生什么 |
+## 从一句话到一份草稿
+
+![悬浮窗显示微信草稿，点开后可以核对群名与正文](docs/media/walkthrough.gif)
+
+*这段界面演示使用虚构数据。点悬浮窗左侧才会展开详情，微信消息由你在微信里核对并发送。* [查看静态图](docs/media/preview-zh.png)
+
+下面是几个中文示例。微信、Word 和备忘录有专门的本地预览，表里列的是你可以先核对的内容。
+
+| 你说 | 悬浮窗里能看到什么 |
 | --- | --- |
-| 这个页面的搜索框在哪？ | “指引”模式在屏幕上标出位置，不动你的鼠标。 |
-| 打开计算器 | 后台模式会尝试打开计算器，窗口可能保留在当前应用后面。演练只展示计划。 |
-| 新建一个 Word 文档，输入明天上午九点开会 | 先核对正文。点击创建后生成新的 DOCX，交给本机的 Microsoft Word 打开。 |
-| 微信在周末骑行群里发送一条消息说明天见 | 先看群名和正文。点“查找并填入草稿”后尝试匹配群聊，结果重名或无法核对时停下。 |
-| 在备忘录里用画笔画小猪 | 提供一张内置小猪插图，确认后尝试附到新备忘录。仅支持这张 PNG，无法编辑笔画。 |
+| 微信在周末骑行群里发送一条消息说明天见 | 类型为群聊，群名为“周末骑行群”，正文为“明天见”。尝试填入草稿时只匹配该分类下的唯一全名，重名或无法核对时停下。 |
+| 新建一个 Word 文档，输入明天上午九点开会 | 新文档的正文是“明天上午九点开会”。可以改好文字再点“创建并打开 Word 文档”。 |
+| 在备忘录里用画笔画小猪 | 预览一张可插入新备忘录的固定 PNG 插图。目前不支持用画笔绘制或编辑笔画。 |
 
-这些是中文示例。有些应用不向系统提供足够的界面信息，执行可能停在预览或核对环节。结果不明时，先看看目标应用，避免重复执行。
+这些预览有离线测试。实际写入取决于应用版本、权限和执行模式。结果不明时请先检查目标应用，避免重复操作。
 
 ## 自己动手安装
 
@@ -60,7 +73,7 @@ open app/build/Skydiving.app
 ## 隐私与限制
 
 - **先关闭敏感窗口。** 连接期间可能持续采集画面和界面文字。停止操作或光标消失后，连接仍可能保留。要结束共享，退出 Skydiving。打开云端实时模式可能持续传输画面和声音并产生费用。
-- **建议保留默认确认。** 可选的“免确认执行”会持续生效，错误操作可能直接发送消息、删除文件或付款。首次试用请用无敏感信息的测试内容。
+- **发送、删除和付款等风险操作默认需要确认。** 可选的“免确认执行”会持续生效，错误操作可能直接发送消息、删除文件或付款。首次试用请用无敏感信息的测试内容。
 - 本机普通话听写需要 macOS 26+、支持该功能的设备和系统语言资源。也可以使用键盘输入，或按[本机语音说明](docs/AGENT_START.md#local-voice)连接本地 Whisper 服务。本机转写后的文字仍可能发给云模型。
 - 这是早期 macOS 版本。Windows 图形界面、经过 Apple 公证的安装包、应用内自动更新尚未提供。完整数据流和文件位置见[隐私说明](docs/PRIVACY.md)。
 

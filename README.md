@@ -1,40 +1,53 @@
-**English** · [简体中文](README.zh-CN.md)　　[Agent setup guide](docs/AGENT_START.md) · [Privacy](docs/PRIVACY.md) · [Changelog](CHANGELOG.md)
+**English** · [简体中文](README.zh-CN.md)　　[Setup](docs/AGENT_START.md) · [Privacy](docs/PRIVACY.md) · [Changelog](CHANGELOG.md)　　[![macOS source checks](https://github.com/RealFoye/skydiving/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/RealFoye/skydiving/actions/workflows/check.yml)
 
-![Skydiving floating bar and parachute](docs/media/skydiving.png)
+# Skydiving · An open-source alternative to OpenAI Skydive
 
-# Skydiving — An open-source alternative to OpenAI Skydive
+**Speak or type a request in the floating bar on your Mac.** Skydiving reads the screen and the controls your apps expose. You decide how much help you want.
 
-Tell your Mac what you want to do. Skydiving can read the screen, point out a control or take an action. Ask “Where is the search field?” to get a visual cue, or “Open Calculator” to launch an app.
+| Let it act | Follow along | Preview first |
+| --- | --- | --- |
+| **Background** tries to stay out of your way. Enable **Take over** to let Skydiving use your mouse and keyboard. | **Show me** marks controls with outlines and arrows. You do the clicking. | **Rehearse** shows where it would click and what it would type without changing the target app. |
 
 **macOS 14+ · v0.1.0-alpha · Build from source · MIT**
 
-A Chinese-first desktop assistant for the Mac, in its interface and by voice. It reads the screen, clicks and types in your apps or just points the way, and asks before sends, deletes and payments by default. Use DeepSeek, OpenAI, Anthropic, Gemini, a ChatGPT plan or local Ollama. Maintained by **RealFoye**. Built on [Freefall](https://github.com/walidboulanouar/freefall) v0.2.0 (MIT); see [third-party notices](THIRD_PARTY_NOTICES.md). An independent project, not affiliated with OpenAI or the Freefall project.
+Chinese and English interface. Choose a cloud model or local Ollama. On-device Mandarin dictation requires macOS 26+.
+
+Maintained by **RealFoye**. Built on [Freefall](https://github.com/walidboulanouar/freefall) v0.2.0 (MIT). This project is independent of OpenAI and Freefall. [Third-party notices](THIRD_PARTY_NOTICES.md)
+
+![Skydiving floating bar with keyboard, settings and microphone controls](docs/media/skydiving.png)
 
 ## Install with your coding agent
 
-Paste this into Codex, Claude Code, Antigravity or another coding agent on your Mac:
+<details>
+<summary>Expand to copy a setup prompt for Codex, Claude Code or another coding agent on your Mac</summary>
 
 > Install Skydiving from https://github.com/RealFoye/skydiving on this Mac. Ask me which folder to clone it into, then read AGENTS.md and docs/AGENT_START.md in the clone and follow them step by step. Check the macOS, Swift and Python versions first. Build with ./scripts/install.sh --isolated and verify with ./scripts/check.sh. Before anything that changes my settings, explain the plan and wait for my OK. Do not grant permissions, read keys, record the screen or microphone, operate other apps or publish anything. When done, tell me whether the check passed, where the app is, how to open it and the first thing to try.
 
-The [agent setup guide](docs/AGENT_START.md) lists every step with what success looks like and what to do when it fails.
+</details>
+
+Prefer to build it yourself? Follow the [setup guide](docs/AGENT_START.md) or use the commands below.
+
+## How does it choose the next step?
+
+For screen tasks, Skydiving gives your chosen model the current screen and available controls. The model plans actions. The Mac client runs them in order and reports the results. The next round uses an updated view of the screen. Results depend on what the app exposes and whether the model can interpret images.
+
+**Try a guided task.** Select **Show me** and ask “Where is the search field on this page?” Skydiving will try to point it out while you keep control of the mouse. To explore the interface without a key, start with the scripted Demo.
 
 ## From a request to a draft
 
-![A walkthrough of the floating bar and WeChat draft review](docs/media/walkthrough.gif)
+![Opening a WeChat draft from the floating bar to review the group and message](docs/media/walkthrough.gif)
 
-*UI walkthrough with sample data. Click the left side of the bar to review details. The dedicated WeChat flow leaves sending to you.* [English still](docs/media/preview-en.png)
+*UI walkthrough with sample data. Click the left side of the bar to review details. You decide when to send the message in WeChat.* [English still](docs/media/preview-en.png)
 
-These are a few examples, not the full list: describe a task in your own words and it will try it in most apps. WeChat, Word and Notes also get a dedicated draft review.
+Here are a few examples. WeChat, Word and Notes have dedicated local previews for Chinese requests.
 
-| Try this | What to expect |
+| Say this in Chinese | What you can review |
 | --- | --- |
-| Where is the search field on this page? | Show me marks the spot on screen without moving your mouse. |
-| Open Calculator | Background mode can launch the app behind your current window. Rehearse only previews the plan. |
-| `新建一个 Word 文档，输入明天上午九点开会` | Review a Chinese meeting reminder, then create a fresh DOCX and open it in Microsoft Word for Mac. |
-| `微信在周末骑行群里发送一条消息说明天见` | Check the group and message. Ask Skydiving to find an exact group match and fill a draft. Ambiguous or unreadable results stop the flow. |
-| `在备忘录里用画笔画小猪` | Preview a built-in pig illustration for a new Apple Notes attachment. This is a fixed PNG with no editable brush strokes. |
+| 微信在周末骑行群里发送一条消息说明天见 | A WeChat group named “周末骑行群” and the message “明天见”. Filling a draft requires one exact match in the chosen category. The flow stops if the chat cannot be verified. |
+| 新建一个 Word 文档，输入明天上午九点开会 | A new Word draft containing “明天上午九点开会”. Edit the text before choosing **Create and open in Word**. |
+| 在备忘录里用画笔画小猪 | A fixed pig illustration for a new Apple Notes attachment. It is a PNG with no editable pen strokes. |
 
-The draft shortcuts above use Chinese phrases. Results depend on the installed app and the controls it exposes. If a result is unclear, check the target app before trying again.
+Offline tests cover the previews. Writing to an app depends on its version, permissions and the selected mode. If the result is unclear, check the app before trying again.
 
 ## Install it yourself
 
@@ -60,7 +73,7 @@ Keep the source folder in place. The installer creates `.venv` there and updates
 ## Privacy and limits
 
 - **Close sensitive windows first.** A connected session can keep collecting images and UI text between tasks. Stopping actions or hiding the cursor can leave the session connected. Quit Skydiving to end sharing. Live mode may continuously transmit audio and images and incur charges.
-- **Keep confirmations on.** Opting out persists across restarts and may allow unintended sends, deletions or payments. Use disposable examples while evaluating the app.
+- **By default, Skydiving asks before sending messages, deleting files or making payments.** Opting out persists across restarts and may allow unintended sends, deletions or payments. Use disposable examples while evaluating the app.
 - On-device Mandarin dictation requires macOS 26+, a supported device and language assets. Typing works without it. See [Voice that stays on your Mac](docs/AGENT_START.md#local-voice) for local Whisper. A cloud model may still receive the transcript.
 - This early macOS release has no Windows GUI, notarized installer or automatic in-app updates. See [privacy and storage](docs/PRIVACY.md) for details.
 

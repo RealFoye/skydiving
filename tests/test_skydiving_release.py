@@ -70,6 +70,17 @@ def test_the_agent_install_prompt_is_near_the_top_with_the_repository_url():
         assert "AGENTS.md" in lines[prompt] and "docs/AGENT_START.md" in lines[prompt], name
 
 
+def test_both_readmes_show_how_to_use_the_app_before_the_credits():
+    workflow = "https://github.com/RealFoye/skydiving/actions/workflows/check.yml"
+    for name, modes in (
+        ("README.md", ("Background", "Take over", "Show me", "Rehearse")),
+        ("README.zh-CN.md", ("后台", "接管", "指引", "演练")),
+    ):
+        intro, credit, _ = (ROOT / name).read_text().partition("[Freefall]")
+        assert credit and all(mode in intro for mode in modes), name
+        assert f"({workflow}/badge.svg?branch=main)]({workflow})" in intro, name
+
+
 def test_the_public_checks_run_on_every_push_to_main_and_every_pull_request():
     # The public workflow lives at scripts/alpha/check.yml here and at
     # .github/workflows/check.yml in the exported tree.

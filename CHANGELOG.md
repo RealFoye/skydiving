@@ -3,6 +3,7 @@
 ## Unreleased · 未发布
 
 - 绘图测试现在会等整批指令回执到齐，再按顺序核对指令和画面。每批最多等 20 秒，超时会报告收到和应收的回执数量。没有改变应用的绘图速度。
+- 中英文首页按“替你做、带你做、先演练”介绍四种模式，链接到 main 分支的自动检查，标明示例中哪些环节经过离线验证。
 - README 开头先讲 Skydiving 自己的功能，再注明底座是 Freefall（MIT），“创建和维护”改为“维护”；App 的版权行和“关于”页同样注明。
 - `LICENSE` 改为标准 MIT 全文，列出 Freefall contributors 和 RealFoye 两行版权，方便 GitHub 识别许可证。
 - “交给你的 Agent 安装”移到 README 前部并写明仓库地址；新增根目录 `AGENTS.md`；安装说明逐步写明成功标志和失败处理，改设置前先问用户。
@@ -13,6 +14,7 @@
 ### English
 
 - Drawing tests now wait up to 20 seconds per batch and check replies in order before inspecting the overlay. A timeout reports the received and expected counts. Drawing in the app is unchanged.
+- Both READMEs now explain when to use the four modes, link to the checks on main and distinguish offline previews from actions in other apps.
 - The README opens with what Skydiving adds, then credits Freefall (MIT) as its base and says “maintained by”; so do the app's copyright line and About page.
 - `LICENSE` is the plain MIT text with two copyright lines (Freefall contributors and RealFoye), so GitHub can detect it.
 - The agent install prompt moved near the top of the README with the repository URL; a root `AGENTS.md` was added; the setup guide gives success checks and failure handling for every step and asks before changing settings.

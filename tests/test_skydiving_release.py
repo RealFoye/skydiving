@@ -68,3 +68,15 @@ def test_the_agent_install_prompt_is_near_the_top_with_the_repository_url():
         prompt = next(i for i, line in enumerate(lines) if line.startswith("> ") and url in line)
         assert prompt < 25, name
         assert "AGENTS.md" in lines[prompt] and "docs/AGENT_START.md" in lines[prompt], name
+
+
+def test_the_public_checks_run_on_every_push_to_main_and_every_pull_request():
+    # The public workflow lives at scripts/alpha/check.yml here and at
+    # .github/workflows/check.yml in the exported tree.
+    found = [ROOT / "scripts/alpha/check.yml", ROOT / ".github/workflows/check.yml"]
+    path = next(p for p in found if p.exists() and "Skydiving source checks" in p.read_text())
+    text = path.read_text()
+    on = text.split("\non:\n", 1)[1].split("\n\n", 1)[0]
+    assert "  push:\n    branches: [main]" in on
+    assert "  pull_request:" in on and "pull_request_target" not in text
+    assert "permissions:\n  contents: read" in text

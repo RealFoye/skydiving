@@ -7,6 +7,7 @@
 - “交给你的 Agent 安装”移到 README 前部并写明仓库地址；新增根目录 `AGENTS.md`；安装说明逐步写明成功标志和失败处理，改设置前先问用户。
 - 中文 README 改名为 `README.zh-CN.md`。
 - 测试会扫描被跟踪的文本文件，确认没有个人路径、个人邮箱或真实密钥。
+- GitHub 上的源码检查（macOS 上从源码安装、自检、跑 Python 和 Swift 测试）改为每次推送到 main 和每个 PR 自动运行。
 
 ### English
 
@@ -15,6 +16,7 @@
 - The agent install prompt moved near the top of the README with the repository URL; a root `AGENTS.md` was added; the setup guide gives success checks and failure handling for every step and asks before changing settings.
 - The Chinese README is now `README.zh-CN.md`.
 - Tests scan tracked text files for personal paths, personal emails and real keys.
+- The GitHub source check (install from source, self-check, Python and Swift tests on macOS) now runs on every push to main and every pull request.
 
 ## 0.1.0-alpha · 2026-12-16 · First public source release / 首次公开源码
 

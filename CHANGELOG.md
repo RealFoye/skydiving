@@ -1,6 +1,22 @@
 # Changelog · 更新记录
 
-## 0.1.0-alpha · Local release candidate / 本地候选
+## Unreleased · 未发布
+
+- README 开头先讲 Skydiving 自己的功能，再注明底座是 Freefall（MIT），“创建和维护”改为“维护”；App 的版权行和“关于”页同样注明。
+- `LICENSE` 改为标准 MIT 全文，列出 Freefall contributors 和 RealFoye 两行版权，方便 GitHub 识别许可证。
+- “交给你的 Agent 安装”移到 README 前部并写明仓库地址；新增根目录 `AGENTS.md`；安装说明逐步写明成功标志和失败处理，改设置前先问用户。
+- 中文 README 改名为 `README.zh-CN.md`。
+- 测试会扫描被跟踪的文本文件，确认没有个人路径、个人邮箱或真实密钥。
+
+### English
+
+- The README opens with what Skydiving adds, then credits Freefall (MIT) as its base and says “maintained by”; so do the app's copyright line and About page.
+- `LICENSE` is the plain MIT text with two copyright lines (Freefall contributors and RealFoye), so GitHub can detect it.
+- The agent install prompt moved near the top of the README with the repository URL; a root `AGENTS.md` was added; the setup guide gives success checks and failure handling for every step and asks before changing settings.
+- The Chinese README is now `README.zh-CN.md`.
+- Tests scan tracked text files for personal paths, personal emails and real keys.
+
+## 0.1.0-alpha · 2026-12-16 · First public source release / 首次公开源码
 
 - 中英文引导、悬浮窗、可配置快捷键。助手光标在操作或指引时出现。
 - 支持本机普通话听写、模型选择和四种工作模式。免确认执行需单独接受风险。

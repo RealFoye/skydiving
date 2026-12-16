@@ -638,7 +638,8 @@ struct SettingsView: View {
                     Image(nsImage: NSApplication.shared.applicationIconImage).resizable().frame(width: 40, height: 40)
                     VStack(alignment: .leading) {
                         Text("Skydiving").font(T.title)
-                        Text("RealFoye · MIT").font(T.callout).foregroundStyle(P.ink2)
+                        Text(tr("RealFoye 维护 · 基于 Freefall 二次开发 · MIT", "Maintained by RealFoye · Built on Freefall · MIT"))
+                            .font(T.callout).foregroundStyle(P.ink2)
                         if let url = Bundle.main.url(forResource: "THIRD_PARTY_NOTICES", withExtension: "md") {
                             Button(tr("第三方许可", "Third-party notices")) { NSWorkspace.shared.open(url) }.buttonStyle(LinkButton())
                         }

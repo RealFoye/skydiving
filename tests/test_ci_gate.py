@@ -117,6 +117,35 @@ def test_conflict_markers_are_found(gate, tmp_path):
     assert gate.conflict_problems(clean, "README.md") == []
 
 
+def test_key_patterns_catch_real_looking_keys_but_not_the_listed_fakes(gate, tmp_path):
+    real = "sk-" + "proj-" + "Zq8" * 12
+    fake = "sk-" + "test-" + "0" * 16  # listed in FAKE_KEY_DIGESTS
+    assert gate.fake_key(fake) and not gate.fake_key(real)
+    f = tmp_path / "config.py"
+    f.write_text(f'API_KEY = "{real}"\nTEST_KEY = "{fake}"\n' + "-" * 5 + "BEGIN " + "PRIVATE KEY" + "-" * 5 + "\n")
+    found = gate.leaks([f])
+    assert [p.split(": ", 1)[0].rsplit(":", 1)[1] for p in found] == ["1", "3"]
+    assert real not in "".join(found)  # the value itself is never printed
+
+
+def published_files(gate):
+    """What leaves this tree: the export list in the development tree (its
+    private notes never leave it), every file in a public copy."""
+    export_py = ROOT / "scripts" / "alpha" / "export.py"
+    if export_py.is_file():
+        spec = importlib.util.spec_from_file_location("alpha_export", export_py)
+        export = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(export)
+        return [ROOT / source for source in export.public_files().values()]
+    return gate.tracked_text_files(skip=())
+
+
+def test_the_published_files_have_no_personal_paths_emails_or_keys(gate):
+    files = published_files(gate)
+    assert len(files) > 300, "the scan must cover the whole published tree"
+    assert gate.leaks(files) == []
+
+
 def test_the_repo_has_no_conflict_markers(gate):
     assert gate.conflicts() == []
 

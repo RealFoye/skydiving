@@ -1,4 +1,4 @@
-[English](README.md) · **简体中文**　　[安装与自检](docs/AGENT_START.md) · [隐私](docs/PRIVACY.md) · [更新记录](CHANGELOG.md)
+[English](README.md) · **简体中文**　　[Agent 安装说明](docs/AGENT_START.md) · [隐私](docs/PRIVACY.md) · [更新记录](CHANGELOG.md)
 
 ![Skydiving 的悬浮窗和降落伞](docs/media/skydiving.png)
 
@@ -8,7 +8,15 @@
 
 **macOS 14+ · v0.1.0-alpha · 源码安装 · MIT**
 
-由 **RealFoye** 创建和维护。独立开源项目，与 OpenAI 无隶属关系。
+中文优先的 Mac 桌面助手：中文界面、中文语音，能在你的 App 里看屏幕、点按钮、打字，也可以只指给你看；发送、删除、付款这类操作默认先问你；模型可选 DeepSeek、OpenAI、Anthropic、Gemini、ChatGPT 订阅或本机 Ollama。由 **RealFoye** 维护。底座是 [Freefall](https://github.com/walidboulanouar/freefall) v0.2.0（MIT），见[第三方许可声明](THIRD_PARTY_NOTICES.md)。独立开源项目，与 OpenAI 和 Freefall 项目均无隶属关系。
+
+## 交给你的 Agent 安装
+
+把下面这段话贴给 Codex、Claude Code、Antigravity 或你电脑上的其他编程 Agent：
+
+> 在这台 Mac 上安装 Skydiving，仓库地址 https://github.com/RealFoye/skydiving。先问我要克隆到哪个文件夹，克隆后读里面的 AGENTS.md 和 docs/AGENT_START.md，按步骤做。先检查 macOS、Swift、Python 版本，用 ./scripts/install.sh --isolated 构建，再用 ./scripts/check.sh 自检。任何会改我设置的操作，先说明方案，等我同意再做。不要申请系统权限、读取密钥、截屏、录音、操控其他应用或发布任何东西。做完告诉我：自检是否通过、应用在哪、怎么打开、第一件可以试的事。
+
+[Agent 安装说明](docs/AGENT_START.md)里每一步都写了怎么算成功、失败了怎么办。
 
 ## 想试试它能做什么？
 
@@ -16,8 +24,11 @@
 
 *内置界面演示，使用虚构群名。点悬浮窗左侧才会展开详情。微信草稿要由你在微信里核对并发送。* [查看静态图](docs/media/preview-zh.png)
 
+下面只是几个例子，不是全部：用自己的话说出要做的事，它在大多数 App 里都能试着去做。微信、Word、备忘录另外有专门的草稿核对。
+
 | 你说 | 接下来会发生什么 |
 | --- | --- |
+| 这个页面的搜索框在哪？ | “指引”模式在屏幕上标出位置，不动你的鼠标。 |
 | 打开计算器 | 后台模式会尝试打开计算器，窗口可能保留在当前应用后面。演练只展示计划。 |
 | 新建一个 Word 文档，输入明天上午九点开会 | 先核对正文。点击创建后生成新的 DOCX，交给本机的 Microsoft Word 打开。 |
 | 微信在周末骑行群里发送一条消息说明天见 | 先看群名和正文。点“查找并填入草稿”后尝试匹配群聊，结果重名或无法核对时停下。 |
@@ -25,11 +36,13 @@
 
 这些是中文示例。有些应用不向系统提供足够的界面信息，执行可能停在预览或核对环节。结果不明时，先看看目标应用，避免重复执行。
 
-## 从源码启动
+## 自己动手安装
 
-准备 macOS 14 以上系统、带 Swift 6 的 Xcode 或命令行工具，以及 Python 3.11+ 或 uv。推荐 Python 3.12。解压源码后，在含 `pyproject.toml` 的目录运行以下命令。初次安装需要联网下载依赖。
+准备 macOS 14 以上系统、带 Swift 6 的 Xcode 或命令行工具，以及 Python 3.11+ 或 uv。推荐 Python 3.12。初次安装需要联网下载依赖。
 
 ```sh
+git clone https://github.com/RealFoye/skydiving.git
+cd skydiving
 ./scripts/install.sh
 ./scripts/check.sh
 open app/build/Skydiving.app
@@ -51,8 +64,4 @@ open app/build/Skydiving.app
 - 本机普通话听写需要 macOS 26+、支持该功能的设备和系统语言资源。也可以使用键盘输入，或按[本机语音说明](docs/AGENT_START.md#local-voice)连接本地 Whisper 服务。本机转写后的文字仍可能发给云模型。
 - 这是早期 macOS 版本。Windows 图形界面、经过 Apple 公证的安装包、应用内自动更新尚未提供。完整数据流和文件位置见[隐私说明](docs/PRIVACY.md)。
 
-### 复制给你的 Agent
-
-> 在当前目录读 README_CN.md 和 docs/AGENT_START.md。检查 macOS、Swift、Python 版本，用 ./scripts/install.sh --isolated 构建，再运行 ./scripts/check.sh。请报告结果、应用路径和下一步。不要修改已有安装的服务路径、申请系统权限、读取密钥、截屏、录音、操控其他应用或发布任何东西。
-
-[开发与验证](docs/AGENT_START.md) · [MIT 许可](LICENSE) · [第三方许可声明](THIRD_PARTY_NOTICES.md)
+[开发与验证](docs/AGENT_START.md#development) · [MIT 许可](LICENSE) · [第三方许可声明](THIRD_PARTY_NOTICES.md)

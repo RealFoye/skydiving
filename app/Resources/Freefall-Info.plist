@@ -41,6 +41,6 @@
 	<key>NSAccessibilityUsageDescription</key>
 	<string>Skydiving uses Accessibility to press buttons and type in apps for you, and to stop the moment you touch the mouse or keyboard.</string>
 	<key>NSHumanReadableCopyright</key>
-	<string>Skydiving · RealFoye · MIT · See THIRD_PARTY_NOTICES.md</string>
+	<string>Skydiving by RealFoye, based on Freefall · MIT · See THIRD_PARTY_NOTICES.md</string>
 </dict>
 </plist>

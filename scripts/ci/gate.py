@@ -3,7 +3,7 @@
 
     python3 scripts/ci/gate.py pins [--out FILE]   every Python dependency is pinned exactly;
                                                    writes them (markers dropped) for pip-audit
-    python3 scripts/ci/gate.py leaks               no machine paths or personal emails in tracked text files
+    python3 scripts/ci/gate.py leaks               no machine paths, personal emails or real keys in tracked text files
     python3 scripts/ci/gate.py conflicts           no merge conflict markers in any tracked text file
     python3 scripts/ci/gate.py workflows           workflow policy: no pull_request_target, actions
                                                    pinned by commit, read-only token by default,
@@ -15,6 +15,7 @@ Exit code 0 when the check passes, 1 with one line per problem otherwise.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import re
 import subprocess
 import sys
@@ -60,6 +61,28 @@ MACHINE_PATH = re.compile(
 EMAIL = re.compile(r"[\w.+-]+@[\w-]+\.[A-Za-z][\w.-]*")
 EMAIL_OK = re.compile(r"@(example\.(com|org|net)|users\.noreply\.github\.com)$")
 SKIP_DIRS = ("docs/",)  # the website: generated from a template the export already scanned
+# Provider keys and private key blocks.
+KEY = re.compile(
+    r"\b(?:sk-(?:proj-|ant-|or-v1-)?[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{28,}|github_pat_[A-Za-z0-9_]{32,}"
+    r"|AIza[A-Za-z0-9_-]{32,}|xox[baprs]-[A-Za-z0-9-]{15,}|(?:AKIA|ASIA)[0-9A-Z]{16})\b"
+    r"|-----BEGIN (?:OPENSSH |RSA |EC |ENCRYPTED )?PRIVATE KEY-----"
+)
+# Made-up keys the tests use on purpose, by the first 16 hex digits of their
+# SHA-256 (so this file holds no key-shaped text). A new one needs a look and
+# an entry here, never a skipped file or folder.
+FAKE_KEY_DIGESTS = frozenset({
+    "b7b34306b12b137b",  # app/Tests/FreefallClientTests/BrainProcessTests.swift
+    "f835ac92e5fd71c7",  # app/Tests/FreefallCoreTests/CompanionTests.swift
+    "6ec6815268e7b624",  # tests/test_chatgpt_provider.py
+    "cb3a6b8c1616daa6",  # tests/test_gemini_providers.py
+    "af2ef267db6856fe",  # tests/test_providers_plus.py
+    "dcc0098b8d20f941",  # tests/test_voice_e2e.py, tests/test_voice_local.py
+    "468739e17cba2b7c",  # tests/test_voice_local.py
+})
+
+
+def fake_key(value: str) -> bool:
+    return hashlib.sha256(value.encode()).hexdigest()[:16] in FAKE_KEY_DIGESTS
 
 
 def tracked_text_files(skip: tuple[str, ...] = SKIP_DIRS) -> list[Path]:
@@ -85,20 +108,25 @@ def tracked_text_files(skip: tuple[str, ...] = SKIP_DIRS) -> list[Path]:
     return files
 
 
-def leaks() -> list[str]:
+def leaks(files: list[Path] | None = None) -> list[str]:
+    """Problems in `files` (default: the tracked text files). A key is reported
+    without its value."""
     problems = []
-    for p in tracked_text_files():
+    for p in tracked_text_files() if files is None else files:
         try:
             text = p.read_bytes().decode("utf-8")
         except UnicodeDecodeError:
             continue  # binary
-        rel = p.relative_to(ROOT)
+        rel = p.relative_to(ROOT) if p.is_relative_to(ROOT) else p
         for i, line in enumerate(text.splitlines(), start=1):
             if MACHINE_PATH.search(line):
                 problems.append(f"{rel}:{i}: machine path: {line.strip()[:160]}")
             for m in EMAIL.finditer(line):
                 if not EMAIL_OK.search(m.group(0)):
                     problems.append(f"{rel}:{i}: email: {line.strip()[:160]}")
+            for m in KEY.finditer(line):
+                if not fake_key(m.group(0)):
+                    problems.append(f"{rel}:{i}: key-like value ({len(m.group(0))} characters)")
     return problems
 
 

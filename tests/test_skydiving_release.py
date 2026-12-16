@@ -38,3 +38,33 @@ def test_alpha_uses_source_installer_and_no_automatic_update_client():
 def test_alpha_has_a_separate_data_and_settings_directory():
     assert Path(Config().data_dir) == Path.home() / ".skydiving"
     assert CONFIG_PATHS[0] == Path.home() / ".config" / "skydiving" / "config.toml"
+
+
+def test_license_is_the_plain_mit_text_so_github_can_detect_it():
+    text = (ROOT / "LICENSE").read_text()
+    head, sep, body = text.partition("Permission is hereby granted")
+    assert sep and head.startswith("MIT License\n\n")
+    # Only copyright lines between the title and the grant, the upstream one kept.
+    lines = [line for line in head.splitlines()[1:] if line.strip()]
+    assert lines == ["Copyright (c) 2026 Freefall contributors", "Copyright (c) 2026 RealFoye"]
+    # The grant is Freefall's own MIT text word for word, with nothing after it.
+    assert (sep + body).strip() in (ROOT / "THIRD_PARTY_NOTICES.md").read_text()
+    assert text.endswith("SOFTWARE.\n")
+
+
+def test_freefall_is_credited_up_front_in_both_readmes_and_in_the_app():
+    for name in ("README.md", "README.zh-CN.md"):
+        top = "\n".join((ROOT / name).read_text().splitlines()[:15])
+        assert "[Freefall](https://github.com/walidboulanouar/freefall)" in top, name
+        assert "RealFoye" in top and "OpenAI" in top, name
+    plist = plistlib.loads((ROOT / "app/Resources/Freefall-Info.plist").read_bytes())
+    assert "Freefall" in plist["NSHumanReadableCopyright"]
+
+
+def test_the_agent_install_prompt_is_near_the_top_with_the_repository_url():
+    url = "https://github.com/RealFoye/skydiving"
+    for name in ("README.md", "README.zh-CN.md"):
+        lines = (ROOT / name).read_text().splitlines()
+        prompt = next(i for i, line in enumerate(lines) if line.startswith("> ") and url in line)
+        assert prompt < 25, name
+        assert "AGENTS.md" in lines[prompt] and "docs/AGENT_START.md" in lines[prompt], name

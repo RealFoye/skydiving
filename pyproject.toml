@@ -70,6 +70,12 @@ dependencies = [
   "pyobjc-framework-CoreText==13.1; sys_platform == 'darwin'",
 ]
 
+[project.urls]
+Homepage = "https://github.com/RealFoye/skydiving"
+Source = "https://github.com/RealFoye/skydiving"
+Changelog = "https://github.com/RealFoye/skydiving/blob/main/CHANGELOG.md"
+"Based on" = "https://github.com/walidboulanouar/freefall"
+
 [project.optional-dependencies]
 # Live microphone input. Not needed for --voice-file.
 voice = ["sounddevice==0.5.6"]

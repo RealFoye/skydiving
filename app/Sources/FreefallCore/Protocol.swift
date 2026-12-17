@@ -232,6 +232,9 @@ public struct LiveTranscript: Codable, Equatable, Sendable {
     public var role: String  // user | agent
     public var text: String
     public var final: Bool?
+    /// Only a negotiated, final push-to-talk reply carries a clip ID.
+    public var dictation_id: String?
+    public var stopped: Bool?
 }
 
 public struct LiveActivity: Codable, Equatable, Sendable {
@@ -363,13 +366,24 @@ public struct InputNack: Codable, Equatable, Sendable {
     }
 }
 
+public struct InputAudioEnd: Codable, Equatable, Sendable {
+    public var pointer: ClientState.Point?
+    public var dictation_id: String?
+    public init(pointer: ClientState.Point, dictationID: String? = nil) {
+        self.pointer = pointer
+        self.dictation_id = dictationID
+    }
+}
+
 /// A typed request. `replay: true` (History's "Replay in Dry-run") starts it
 /// as a model task (origin "model"): a replayed title may be model text, so
 /// it never becomes a remembered task or preference. Absent = typed by the user.
 public struct InputTextAppend: Codable, Equatable, Sendable {
     public var text: String
     public var replay: Bool?
-    public init(text: String, replay: Bool? = nil) {
+    public var pointer: ClientState.Point?
+    public init(text: String, replay: Bool? = nil, pointer: ClientState.Point? = nil) {
+        self.pointer = pointer
         self.text = text
         self.replay = replay
     }
@@ -463,6 +477,7 @@ public struct SessionCreated: Codable, Equatable, Sendable {
     public var decider: String?
     /// The brain's speech-to-text runs on this Mac (whisper-local). Absent from older brains.
     public var voice_local: Bool?
+    public var dictation_review: Bool?
 }
 
 public enum AgentLabel: String, Codable, CaseIterable, Sendable {
@@ -632,6 +647,7 @@ public struct ClockReport: Codable, Equatable, Sendable {
 public struct ErrorEvent: Codable, Equatable, Sendable {
     public var code: String
     public var message: String
+    public var dictation_id: String?
 
     public init(code: String, message: String) {
         self.code = code

@@ -1,0 +1,115 @@
+{
+  "chats": [
+    ["微信给张中发消息说周三见", "person", "张中", "周三见"],
+    ["给向阳群发消息说明天见", "group", "向阳群", "明天见"],
+    ["微信给小说群发消息说明天见", "group", "小说群", "明天见"],
+    ["给周末骑行群发消息说明天见", "group", "周末骑行群", "明天见"],
+    ["帮我在微信里给小林发条消息，说明早九点开会。", "person", "小林", "明早九点开会"],
+    ["请用微信给研发群发一条消息：开会啦！", "group", "研发群", "开会啦！"],
+    ["微信在周末骑行群里发送一条消息说明天见", "group", "周末骑行群", "明天见"],
+    ["打开微信给海风这个群里发一个你好。", "group", "海风", "你好"],
+    ["微信给联系人王群发个消息，晚点见", "person", "王群", "晚点见"],
+    ["给小林发微信说到了", "person", "小林", "到了"],
+    ["用微信发一条消息给小琳，说明天见", "person", "小琳", "明天见"],
+    ["在一个群里发消息", "group", "", ""],
+    ["微信给小林发消息说不要忘记带伞", "person", "小林", "不要忘记带伞"]
+  ],
+  "results": [
+    {
+      "rows": [
+        "联系人",
+        "海风",
+        "群聊",
+        "海风",
+        "公众号",
+        "海风",
+        "聊天记录",
+        "海风"
+      ],
+      "kind": "group",
+      "name": "海风",
+      "index": 3
+    },
+    {
+      "rows": [
+        "群聊",
+        "海风",
+        "海风"
+      ],
+      "kind": "group",
+      "name": "海风",
+      "index": null
+    },
+    {
+      "rows": [
+        "公众号",
+        "海风",
+        "聊天记录",
+        "海风"
+      ],
+      "kind": "person",
+      "name": "海风",
+      "index": null
+    },
+    {
+      "rows": [
+        "海风",
+        "群聊",
+        "海风俱乐部"
+      ],
+      "kind": "group",
+      "name": "海风",
+      "index": null
+    }
+  ],
+  "writes": [
+    {
+      "before": "A",
+      "current": "A",
+      "original": "",
+      "readback": [
+        "",
+        "明天见"
+      ],
+      "writes": 1,
+      "verified": true
+    },
+    {
+      "before": "A",
+      "current": "B",
+      "original": "",
+      "readback": [],
+      "writes": 0,
+      "verified": false
+    },
+    {
+      "before": "A",
+      "current": "A",
+      "original": "草稿",
+      "readback": [],
+      "writes": 0,
+      "verified": false
+    },
+    {
+      "before": "A",
+      "current": "A",
+      "original": "",
+      "readback": [
+        "",
+        ""
+      ],
+      "writes": 1,
+      "verified": false
+    },
+    {
+      "before": "A",
+      "current": "A",
+      "original": "",
+      "readback": [
+        "明天见！"
+      ],
+      "writes": 1,
+      "verified": false
+    }
+  ]
+}

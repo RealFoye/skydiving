@@ -6,9 +6,11 @@
 
 - 连接后，应用可以采集屏幕图像、窗口信息与辅助功能文字。按所选范围和模型，这些内容会交给本机服务处理，部分可能随请求发给模型提供方。优先选择单个应用，先关掉敏感内容。
 - 麦克风用于语音。普通话本机听写或本地 Whisper 可在本机转写，文字仍可能发给云模型。云端听写会发送音频，云端朗读会发送回复文字。实时模式可能持续传输声音和画面。安全检查和模型路由也可能涉及其他服务，请阅读共享说明中的接收方。
+- “常用人名和群名”保存在这台 Mac 的应用设置里，可随时清空。应用用它提示本机普通话识别并在本地推荐近似名称。专用流程不扫描通讯录。选定的名称会用于微信或 QQ 搜索，正文会写入对应应用，相关内容仍可能出现在共享画面中。
+- 对多步骤请求，所选模型可能多次收到原始指令和所依赖的上一步结果。读取屏幕时还会收到画面。同一画面的独立分析可以并行，可能增加模型用量。确认框可以显示将发送的正文，请留意旁人和屏幕共享。
 - 记忆可将部分近期任务和偏好加入后续请求。应用备注可能在相关应用处于前台或作为操作对象时发送。用本机模型时，也要单独检查语音、朗读、实时和安全检查的配置。
 - 演练会阻止实际执行。选择云模型演练时仍可能发出请求。想离线检查，请用[隔离自检](AGENT_START.md)。连按两次 Esc 停止操作，退出应用可结束当前共享。另行启动的服务由启动者管理。
-- 默认保留风险操作确认。开启免确认可能导致不可撤销的发送、删除或付款。识别到的名字和窗口可能有误。专用微信流程仅协助准备草稿，发送由你决定。通用接管能操作其他界面，使用时请留在电脑旁。
+- 默认保留风险操作确认。开启免确认可能导致不可撤销的发送、删除或付款。识别到的名字和窗口可能有误。微信和 QQ 的专用流程在你要求发送时默认请你核对一次。已主动开启免确认时，明确指令可能直接触发发送。起草请求只填草稿。通用接管对其他界面的识别取决于应用提供的信息和模型判断。结果不明时，先检查目标应用。
 
 ## What may be shared?
 
@@ -16,9 +18,13 @@ A running session can capture screen images, window details and accessible UI te
 
 Local speech recognition can keep audio on the Mac while sending transcripts to your selected model. Cloud transcription receives audio. Cloud speech output receives reply text. Live mode may continuously stream audio and screen content. Routing and safety checks can involve additional providers. Review the recipients shown in the disclosure.
 
+Names and groups are saved in the app’s settings on this Mac. Clear the field to remove them. The app uses the list for local Mandarin recognition and name suggestions. It does not import your contacts. The selected name is used in WeChat or QQ search. Drafts and search results can appear on a shared screen.
+
+Multi-step tasks can send the original request and prerequisite outputs to your selected model several times. Reading a view also shares an image. Concurrent analyses may process the same view separately and increase usage. The confirmation can display message content on screen.
+
 Enabled memory and per-app notes may add past requests, preferences and application instructions to prompts. Check all service choices even when the main model is local. Rehearsal suppresses actions but may still contact a selected cloud model. Use the [isolated self-test](AGENT_START.md) for an offline check.
 
-Press Esc twice to stop actions. Quit the app to end sharing. A separately started service has its own lifecycle. Leave confirmations on and supervise execution. Skipping confirmations may cause irreversible sends, deletions or payments. The dedicated WeChat shortcut prepares a draft. General desktop control can act in other interfaces.
+Press Esc twice to stop actions. Quit the app to end sharing. A separately started service has its own lifecycle. Leave confirmations on and supervise execution. Skipping confirmations may cause irreversible sends, deletions or payments. The WeChat and QQ shortcuts ask for review by default. Explicit delivery requests may send immediately if you opted out of confirmations. Draft requests only fill a draft. General controls depend on the app and model. Check the destination before retrying.
 
 ## 本机位置 · Local storage
 

@@ -54,6 +54,14 @@ struct PigDrawing: View {
     }
 }
 
+struct WordTarget: Equatable {
+    let windowID: Int
+    let name: String
+    let fullName: String
+    let pid: pid_t
+    let review: UUID
+}
+
 enum NativeDocument {
     enum Problem: Error { case unreadable, changed, unavailable, automation, uncertain }
     static func docx(_ body: String) throws -> Data {
@@ -61,7 +69,7 @@ enum NativeDocument {
         let data = try text.data(from: NSRange(location: 0, length: text.length),
                                  documentAttributes: [.documentType: NSAttributedString.DocumentType.officeOpenXML])
         let back = try NSAttributedString(data: data, options: [.documentType: NSAttributedString.DocumentType.officeOpenXML], documentAttributes: nil)
-        guard data.starts(with: [80, 75]), back.string.trimmingCharacters(in: .newlines) == body.trimmingCharacters(in: .newlines) else {
+        guard data.starts(with: [80, 75]), wordMatches(back.string, body: body) else {
             throw Problem.unreadable
         }
         return data
@@ -82,22 +90,46 @@ enum NativeDocument {
         return data
     }
 
-    // Both programs are constants. The transcript or file URL is an Apple
-    // event argument, never executable source. No shell or keystrokes.
-    static let word = """
-    on applydraft(plainText, bringForward)
+    // All automation programs are constant. Text and names travel as data.
+    static let wordApp = "com.microsoft.Word"
+    static let notesApp = "com.apple.Notes"
+    static let inspectWord = """
+    on applydraft()
         with timeout of 8 seconds
         tell application id "com.microsoft.Word"
             if (count of documents) is 0 then return "missing"
-            set targetDoc to active document
+            set targetWindow to active window
+            set targetID to id of targetWindow
+            set targetDoc to document of targetWindow
+            set original to content of text object of targetDoc
+            if original is not "" and original is not (ASCII character 13) then return "changed"
+            if (count of tables of targetDoc) > 0 or (count of inline shapes of targetDoc) > 0 or (count of shapes of targetDoc) > 0 then return "changed"
+            set docName to name of targetDoc
+            set docPath to full name of targetDoc
+            if (id of active window) is not targetID then return "changed"
+            return {targetID, docName, docPath}
+        end tell
+        end timeout
+    end applydraft
+    """
+    static let word = """
+    on applydraft(plainText, bringForward, expectedID, expectedName, expectedPath)
+        with timeout of 8 seconds
+        tell application id "com.microsoft.Word"
+            if (count of documents) is 0 then return "missing"
+            if (id of active window) is not expectedID then return "changed"
+            set targetDoc to document of window id expectedID
+            if (name of targetDoc) is not expectedName or (full name of targetDoc) is not expectedPath then return "changed"
             set original to content of text object of targetDoc
             if original is not "" and original is not (ASCII character 13) then return "changed"
             if (count of tables of targetDoc) > 0 or (count of inline shapes of targetDoc) > 0 or (count of shapes of targetDoc) > 0 then return "changed"
             if (content of text object of targetDoc) is not original then return "changed"
+            if (id of active window) is not expectedID then return "changed"
             set content of text object of targetDoc to plainText
-            if (content of text object of targetDoc) does not start with plainText then return "uncertain"
+            if (id of active window) is not expectedID then return "uncertain"
+            set readback to content of text object of targetDoc
             if bringForward then activate
-            return "ok"
+            return {"written", readback}
         end tell
         end timeout
     end applydraft
@@ -109,8 +141,12 @@ enum NativeDocument {
         tell application id "com.apple.Notes"
             set dest to default folder of default account
             set newNote to make new note at dest with properties {body:"<h1>小猪</h1>"}
+            set noteID to id of newNote
             set artwork to make new attachment at newNote with data pngFile
-            if (count of attachments of newNote) is 0 then return "uncertain"
+            set artworkID to id of artwork
+            if (count of attachments of newNote) is not 1 then return "uncertain"
+            if (id of attachment 1 of newNote) is not artworkID then return "uncertain"
+            if (id of newNote) is not noteID then return "uncertain"
             if bringForward then
                 show newNote
                 activate
@@ -121,79 +157,159 @@ enum NativeDocument {
     end applydraft
     """
 
-    static func apply(_ source: String, argument: String, activate: Bool) throws {
+    static func execute(_ source: String, _ parameters: [NSAppleEventDescriptor]) throws -> NSAppleEventDescriptor {
         let event = NSAppleEventDescriptor(eventClass: AEEventClass(kASAppleScriptSuite),
             eventID: AEEventID(kASSubroutineEvent), targetDescriptor: nil, returnID: AEReturnID(kAutoGenerateReturnID),
             transactionID: AETransactionID(kAnyTransactionID))
         event.setParam(NSAppleEventDescriptor(string: "applydraft"), forKeyword: AEKeyword(keyASSubroutineName))
         let args = NSAppleEventDescriptor.list()
-        args.insert(NSAppleEventDescriptor(string: argument), at: 1)
-        args.insert(NSAppleEventDescriptor(boolean: activate), at: 2)
+        for (index, value) in parameters.enumerated() { args.insert(value, at: index + 1) }
         event.setParam(args, forKeyword: AEKeyword(keyDirectObject))
         var error: NSDictionary?
         let result = NSAppleScript(source: source)?.executeAppleEvent(event, error: &error)
         if (error?["NSAppleScriptErrorNumber"] as? NSNumber)?.intValue == -1743 { throw Problem.automation }
-        let response: String = result?.stringValue ?? ""
-        switch response {
-        case "ok": return
+        guard error == nil, let result else { throw Problem.uncertain }
+        if result.descriptorType == typeAEList { return result }
+        switch result.stringValue {
+        case "ok": return result
         case "changed": throw Problem.changed
         case "missing": throw Problem.unavailable
         default: throw Problem.uncertain
         }
     }
+
+    static func blankWordTarget(for review: UUID) throws -> WordTarget {
+        let apps = NSRunningApplication.runningApplications(withBundleIdentifier: wordApp)
+        guard apps.count == 1, let app = apps.first else { throw Problem.unavailable }
+        let result = try execute(inspectWord, [])
+        guard result.numberOfItems == 3, let id = result.atIndex(1)?.int32Value, id != 0,
+              let name = result.atIndex(2)?.stringValue, !name.isEmpty,
+              let path = result.atIndex(3)?.stringValue, !path.isEmpty,
+              !app.isTerminated else { throw Problem.changed }
+        return WordTarget(windowID: Int(id), name: name, fullName: path, pid: app.processIdentifier, review: review)
+    }
+
+    static func wordMatches(_ readback: String, body: String) -> Bool {
+        // Word terminates the final paragraph with a carriage return.
+        func normalize(_ s: String) -> String {
+            s.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        }
+        let expected = normalize(body), actual = normalize(readback)
+        return actual == expected || actual == expected + "\n"
+    }
+
+    static func writeReviewedWord(_ target: WordTarget, body: String, review: UUID,
+                                  inspect: (UUID) throws -> WordTarget = blankWordTarget,
+                                  claim: () throws -> Void,
+                                  write: (WordTarget, String) throws -> Void = fillWord) throws {
+        guard target.review == review, try inspect(review) == target else { throw Problem.changed }
+        try claim()
+        try write(target, body)
+    }
+
+    static func fillWord(_ target: WordTarget, body: String) throws {
+        guard NSRunningApplication(processIdentifier: target.pid)?.bundleIdentifier == wordApp,
+              let windowID = Int32(exactly: target.windowID) else { throw Problem.changed }
+        let result = try execute(word, [.init(string: body), .init(boolean: false), .init(int32: windowID),
+                                        .init(string: target.name), .init(string: target.fullName)])
+        guard result.atIndex(1)?.stringValue == "written", let readback = result.atIndex(2)?.stringValue,
+              wordMatches(readback, body: body) else { throw Problem.uncertain }
+    }
 }
 
 extension AppState {
+    /// Reading an existing document is user-initiated. Keep the window identity
+    /// in memory only. Editing the draft or switching modes voids this review.
+    func reviewBlankWord() {
+        guard documentDraft?.kind == .existingBlankWord, !writeLocked, !localBusy else { return }
+        if let why = localDenial(for: NativeDocument.wordApp) { draftProblem(why); return }
+        let review = reviewVersion
+        do {
+            let target = try NativeDocument.blankWordTarget(for: review)
+            guard review == reviewVersion else { return }
+            localFeedback = nil
+            wordTarget = target
+        } catch {
+            wordTarget = nil
+            if case NativeDocument.Problem.automation = error {
+                draftProblem(tr("请检查系统设置中的 Word 自动化授权。未写入。", "Check Automation access to Word. Nothing written."))
+            } else {
+                draftProblem(tr("无法核对当前空白 Word 窗口。请在 Word 中选中空白文档后重试。", "Select a blank document in Word and check again. Nothing written."))
+            }
+        }
+    }
+
     func createDocument(_ doc: DocumentDraft) {
-        let app = doc.kind == .notesDrawing ? "com.apple.Notes" : "com.microsoft.Word"
-        guard doc == documentDraft else { return }
+        let app = doc.kind == .notesDrawing ? NativeDocument.notesApp : NativeDocument.wordApp
+        guard doc == documentDraft, !writeLocked, !localBusy else { return }
         if let why = localDenial(for: app) { draftProblem(why); return }
+        let reviewed = wordTarget
+        if doc.kind == .existingBlankWord && (reviewed == nil || doc.body.isEmpty) { return }
+        let review = reviewVersion
         let activate = effectiveMode == .drive
         let ticket = beginLocal(doc.kind == .notesDrawing ? tr("插入插图", "Inserting picture") : tr("处理 Word 文档", "Preparing document"))
         localJob = Task { @MainActor [weak self] in
             guard let self, self.localTicket == ticket, !Task.isCancelled else { return }
             do {
-                guard let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: app) else {
-                    throw NativeDocument.Problem.unavailable
-                }
+                let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: app)
                 let result: String
+                func claim() throws {
+                    guard self.documentDraft == doc, self.claimWrite(ticket: ticket, review: review, app: app) else {
+                        throw NativeDocument.Problem.changed
+                    }
+                }
                 switch doc.kind {
                 case .newWord:
                     let dir = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil,
                                                           create: true).appendingPathComponent("Skydiving/Drafts")
                     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                    let url = dir.appendingPathComponent("Skydiving-\(ticket.uuidString.prefix(8)).docx")
+                    let url = dir.appendingPathComponent("Skydiving-\(review.uuidString).docx")
+                    try claim()
                     try NativeDocument.writeDocx(doc.body, to: url)
                     self.lastDocument = url
-                    let config = NSWorkspace.OpenConfiguration()
-                    config.activates = activate
-                    let opened = try await NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: config)
-                    guard opened.bundleIdentifier == app else { throw NativeDocument.Problem.uncertain }
-                    result = activate ? tr("文档已交给 Word 打开", "Document opened with Word") : tr("文档已交给后台 Word", "Opened in Word in the background")
-                case .existingBlankWord:
-                    guard !doc.body.isEmpty, !NSRunningApplication.runningApplications(withBundleIdentifier: app).isEmpty else {
-                        throw NativeDocument.Problem.unavailable
+                    var launched = false
+                    if let appURL {
+                        let config = NSWorkspace.OpenConfiguration()
+                        config.activates = activate
+                        let opened = try? await NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: config)
+                        launched = opened?.bundleIdentifier == app
                     }
-                    try NativeDocument.apply(NativeDocument.word, argument: doc.body, activate: activate)
-                    result = tr("已写入 Word 并读回核对", "Word text verified")
+                    result = launched
+                        ? tr("已核对 DOCX 正文，文件已交给 Word。", "DOCX text verified. File handed to Word.")
+                        : tr("DOCX 已保存并核对，但 Word 未能打开。可在访达中查看文件。", "DOCX saved and verified. Word couldn’t open it. Reveal the file in Finder.")
+                case .existingBlankWord:
+                    guard let reviewed, self.wordTarget == reviewed else { throw NativeDocument.Problem.changed }
+                    try NativeDocument.writeReviewedWord(reviewed, body: doc.body, review: review, claim: claim)
+                    result = tr("已写入选定的 Word 文档并核对全文。", "Full text verified in the selected Word document.")
                 case .notesDrawing:
+                    guard appURL != nil else { throw NativeDocument.Problem.unavailable }
                     let url = FileManager.default.temporaryDirectory.appendingPathComponent("Skydiving-\(ticket.uuidString).png")
                     try NativeDocument.picture().write(to: url, options: .withoutOverwriting)
-                    self.lastDocument = url
-                    try NativeDocument.apply(NativeDocument.notes, argument: url.path, activate: activate)
-                    result = tr("新备忘录里已附上插图", "Illustration attached in Notes")
+                    defer { try? FileManager.default.removeItem(at: url) }
+                    try claim()
+                    let receipt = try NativeDocument.execute(NativeDocument.notes, [.init(string: url.path), .init(boolean: activate)])
+                    guard receipt.stringValue == "ok" else { throw NativeDocument.Problem.uncertain }
+                    result = tr("已核对新备忘录和 PNG 附件。笔画不可编辑。", "New note and PNG attachment verified. Strokes aren’t editable.")
                 }
                 guard self.localTicket == ticket else { return }
                 self.documentDraft = nil
                 self.endLocal(result, ok: true)
             } catch {
                 guard self.localTicket == ticket else { return }
+                self.wordTarget = nil
                 let why: String
                 switch error as? NativeDocument.Problem {
-                case .changed: why = tr("当前文档有内容，未覆盖。可以新建文档。", "This document isn't blank. Nothing overwritten.")
-                case .unavailable: why = tr("请检查目标 App 和空白文档是否可用。", "Check that the app and blank document are available.")
-                case .automation: why = tr("系统未允许自动化。请在隐私与安全性里检查 Skydiving 的授权。", "Check Skydiving in System Settings → Privacy & Security → Automation.")
-                default: why = tr("无法确认结果，已停止。请检查目标应用，未自动重试。", "Result unverified. Check the app. No retry was made.")
+                case .changed:
+                    self.writeLocked = false
+                    why = tr("文档、窗口或草稿有变化，未写入。请重新核对。", "Document, window or draft changed. Check again. Nothing written.")
+                case .unavailable:
+                    self.writeLocked = false
+                    why = tr("请检查目标 App 和空白文档是否可用。", "Check that the app and blank document are available.")
+                case .automation:
+                    self.writeLocked = false
+                    why = tr("系统未允许自动化。请检查 Skydiving 的授权。", "Check Skydiving in System Settings → Privacy & Security → Automation.")
+                default:
+                    why = tr("无法确认结果，已停止。请检查目标应用，未自动重试。", "Result unverified. Check the app. No retry was made.")
                 }
                 self.endLocal(why, ok: false)
             }

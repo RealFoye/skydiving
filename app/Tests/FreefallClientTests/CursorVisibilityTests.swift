@@ -143,6 +143,8 @@ import Testing
         let failure = ErrorEvent(code: "unverified", message: "Task ended without verification")
         Lang.$override.withValue(.chinese) {
             #expect(ClientSession.failureText(failure).contains("避免重复执行"))
+            #expect(ClientSession.failureText(ErrorEvent(code: "drawing_interrupted", message: "Stopped")).contains("留下的笔画"))
+            #expect(ClientSession.failureText(ErrorEvent(code: "drawing_unavailable", message: "Stopped")).contains("选中画笔"))
             #expect(ClientSession.failureText(ErrorEvent(code: "stuck", message: "Stopped")).contains("重复操作"))
         }
         Lang.$override.withValue(.english) {

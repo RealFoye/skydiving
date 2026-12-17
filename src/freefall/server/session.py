@@ -21,6 +21,7 @@ from ..audio.local_speech import LocalSpeechError
 from ..audio.stt import AudioTooLong, MissingSTTKey, make_stt, voice_stays_local
 from ..audio.utterance import clean_transcript, heard_speech, is_stop
 from ..brain import BrainConfig
+from ..brain.workflow import compound, native_drawing, run_workflow
 from ..brain.prompt import BACKGROUND_HINT
 from ..commands import PIXELS
 from ..config import split_spec
@@ -31,6 +32,7 @@ from ..commands import MAX_TYPE_CHARS, quote
 from ..decide import Question, get_decider
 from ..providers import get_provider
 from ..redact import redact
+from ..safety.delivery import Delivery
 from ..tasks import TaskStore
 from ..elements import ElementStore
 from ..types import Frame
@@ -347,6 +349,7 @@ class Session:
             # Speech-to-text runs on this Mac (whisper-local): the app says
             # "your voice stays on this Mac" only when its brain reports this.
             voice_local=voice_stays_local(self.cfg),
+            **({"dictation_review": True} if "dictation.review" in self.capabilities else {}),
         )
         await self.emit("computer.label.updated", label=self.status)
 
@@ -418,7 +421,10 @@ class Session:
     def guard_tripped(self):
         return self.frame_guard is not None and bool(self.frame_guard.tripped)
 
-    async def listen(self, pcm):
+    async def listen(self, pcm, dictation_id=None):
+        # A negotiated push-to-talk clip has exactly one owner. Return the
+        # final transcript for local routing. Never also start a planner turn.
+        reply = {"dictation_id": dictation_id} if dictation_id else {}
         try:
             # Silence is never transcribed (nor sent to a cloud speech service).
             text = await make_stt(self.cfg.stt, self.cfg).transcribe(pcm, 24000) if heard_speech(pcm, 24000) else ""
@@ -426,12 +432,20 @@ class Session:
             # those are not a request, so nothing is planned for them.
             text = clean_transcript(text)
             if not text:
-                await self.emit("error", code="audio", message="No speech heard")
+                await self.emit("error", code="audio", message="No speech heard", **reply)
                 return
             if is_stop(text):
                 # "stop", "arrête", "توقف" ...: stop like Esc twice, even while
                 # a task runs (a new task would only be refused as busy).
                 await self.stop()
+                if dictation_id:
+                    await self.emit("live.transcript", role="user", text="", final=True, stopped=True, **reply)
+                return
+            if dictation_id:
+                if self.guard_tripped():
+                    await self.emit("error", code="audio", message="Screen sharing stopped", **reply)
+                else:
+                    await self.emit("live.transcript", role="user", text=text, final=True, **reply)
                 return
             if not self.guard_tripped():
                 await self.start(text, user=True)  # spoken by the user
@@ -441,6 +455,7 @@ class Session:
                 "error",
                 code="audio",
                 message=f"Voice needs an API key for {exc.vendor_label}. You can still type.",
+                **reply,
             )
         except AudioTooLong as exc:
             # DeepSeek takes 120 s at most: say so instead of failing silently.
@@ -450,13 +465,14 @@ class Session:
                 code="audio",
                 message=f"That was {math.ceil(exc.seconds)} s of speech; {exc.vendor_label} transcribes at most "
                 f"{exc.limit_s:.0f} s at a time. Nothing was sent. Say it in shorter parts, or type it.",
+                **reply,
             )
         except LocalSpeechError as exc:
             self.last_error = str(exc)
-            await self.emit("error", code="audio", message=str(exc))
+            await self.emit("error", code="audio", message=str(exc), **reply)
         except Exception as exc:
             self.last_error = f"{type(exc).__name__}: {exc}"[:300]  # local only, for logs and benches
-            await self.emit("error", code="audio", message="Cannot transcribe or start task")
+            await self.emit("error", code="audio", message="Cannot transcribe or start task", **reply)
 
     async def receive(self, msg):
         if isinstance(msg, bytes):
@@ -478,6 +494,14 @@ class Session:
                             {k: d[k] for k in ("display", "scale", "changed_rect", "region", "windows") if k in d}
                         )
             case "input.audio.end":
+                clip = d.get("dictation_id")
+                if "dictation.review" in self.capabilities or "dictation_id" in d:
+                    if ("dictation.review" not in self.capabilities or not isinstance(clip, str)
+                            or not 1 <= len(clip) <= 64 or not clip.isascii() or not clip.replace("-", "").isalnum()):
+                        self.audio.clear()
+                        self.audio_overflow = False
+                        raise ValueError("invalid dictation id")
+                reply = {"dictation_id": clip} if clip else {}
                 if self.audio_overflow:
                     self.audio_overflow = False
                     self.audio.clear()
@@ -486,6 +510,7 @@ class Session:
                         code="audio",
                         message=f"That push to talk ran past {MAX_TALK_S} s, the most Skydiving transcribes at a "
                         "time. Nothing was sent. Say it in shorter parts, or type it.",
+                        **reply,
                     )
                     return
                 # Both are ordinary at the talk keys, not protocol errors: a
@@ -493,15 +518,16 @@ class Session:
                 # second utterance can end while the first is transcribing.
                 if self.transcription and not self.transcription.done():
                     self.audio.clear()  # never prepend it to the next utterance
-                    await self.emit("error", code="audio_busy", message="Still transcribing, try again")
+                    await self.emit("error", code="audio_busy", message="Still transcribing, try again", **reply)
                     return
                 if not self.audio:
-                    await self.emit("error", code="audio_empty", message="No audio: hold the talk keys")
+                    await self.emit("error", code="audio_empty", message="No audio: hold the talk keys", **reply)
                     return
                 # Where a spoken "click" lands: the pointer when the talk keys
                 # were released (instant commands).
-                self.request_pointer = _point(d.get("pointer"))
-                self.transcription = asyncio.create_task(self.listen(bytes(self.audio)))
+                if not clip:
+                    self.request_pointer = _point(d.get("pointer"))
+                self.transcription = asyncio.create_task(self.listen(bytes(self.audio), clip))
                 self.audio.clear()
             case "input.text.append":
                 self.request_pointer = _point(d.get("pointer"))
@@ -643,7 +669,7 @@ class Session:
             except Exception:
                 decision = None  # no key yet: the gate's offline checker answers
         sink = WireSink(self, scripted=planning and scripted(provider or cfg.provider))
-        sink.held.keys = list(self.state.get("held", []))
+        sink.sync_held()
         guide = self.mode == "guide"
         b = SessionBrain(
             provider=model or get_provider(provider or cfg.provider, cfg),
@@ -742,7 +768,7 @@ class Session:
         # Instant commands ("scroll down", "next tab", ...) run without a model.
         # A task re-activated from the list or sent to a named provider is
         # always planned by the model.
-        if key is None and provider is None:
+        if key is None and provider is None and not compound(text):
             intent = instant.match(text, last_scroll=self.last_scroll, now=self.clock.now(), platform=self.platform)
             if intent is not None:
                 return self.start_instant(text, intent, mode, decider, user=user)
@@ -764,7 +790,17 @@ class Session:
             self.user_tasks.add(t.id)
         self.stopped.discard(t.id)
         self.current = t.id
-        self.job = asyncio.create_task(self.plan(b, t))
+        direct = (user and key is None and not provider and not decider and not self.local
+                  and not b.cfg.guide and not scripted(self.cfg.provider))
+        if direct:
+            b.gate.delivery = Delivery.for_request(text)
+            if b.gate.delivery.requested:
+                b.cfg.early_done_threshold = None
+        if direct and self.mode == "drive" and self.consent and native_drawing(text):
+            b.cfg.native_pen = True
+            b.cfg.early_done_threshold = None
+        workflow = direct and compound(text)
+        self.job = asyncio.create_task(self.plan(b, t, workflow=workflow))
         return self.describe(t)
 
     async def fresh(self):
@@ -773,7 +809,7 @@ class Session:
                 raise ValueError("waiting for a fresh frame")
             self.fresh_after = None
 
-    async def plan(self, b, t):
+    async def plan(self, b, t, *, workflow=False):
         try:
             await self.publish_tasks()
             await self.label("Thinking")
@@ -781,7 +817,12 @@ class Session:
                 await self.fresh()
                 self.planning = b
                 try:
-                    result = await b.run(t.title)
+                    if workflow:
+                        result = await run_workflow(self, b, t,
+                                                    lambda: get_provider(self.cfg.provider, self.cfg),
+                                                    lambda: self.brain(planning=True))
+                    else:
+                        result = await b.run(t.title)
                 finally:
                     self.planning = None
             if b.cfg.guide:
@@ -807,7 +848,7 @@ class Session:
                 self.tasks.note(result.summary if result.status == "unverified" and result.summary else message, t.id)
                 self.stopped.add(t.id)
                 log(f"task {t.id} {result.status}: {message}")
-                await self.emit("error", code=result.status, message=message)
+                await self.emit("error", code=result.failure_code or result.status, message=message)
         except TimeoutError:
             message = "Task exceeded its time limit"
             self.stopped.add(t.id)

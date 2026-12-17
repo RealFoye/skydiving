@@ -12,6 +12,7 @@ public struct SessionConfig {
     public var captureMode: CaptureMode = .defaultMode
     /// Ask before sending, deleting, paying or entering credentials. Off: never ask.
     public var confirmations = true
+    public var reviewDictation = false
     /// How long the confirmation pill waits before answering no. The brain's
     /// countdown is a backstop (it keeps the request open longer); Settings
     /// picks this shorter one. 10 matches the old hard cap.
@@ -93,6 +94,7 @@ public struct SessionEvents {
     public var frame: (CapturedFrame) -> Void = { _ in }
     public var liveState: (LiveState) -> Void = { _ in }
     public var liveTranscript: (LiveTranscript) -> Void = { _ in }
+    public var dictation: (LiveTranscript) -> Void = { _ in }
     public var liveActivity: (LiveActivity) -> Void = { _ in }
     public var axQuery: (AXQuery, Int, Double) -> Void = { _, _, _ in }  // (query, elements, ms)
     /// A point or ink line was shown on the overlay.
@@ -116,6 +118,7 @@ public final class ClientSession {
     public let connection: BrainConnection
     public let overlay: OverlayController?
     public private(set) var sessionID: String?
+    public private(set) var reviewsDictation = false
     public private(set) var busy = false
     public private(set) var stopped = false
     private var planning = false
@@ -212,6 +215,7 @@ public final class ClientSession {
     /// What this client tells the brain it can do.
     var capabilities: [String] {
         var c = Freefall.capabilities
+        if config.reviewDictation { c.append("dictation.review") }
         if overlay != nil {
             c.append("draw")
             if config.drawingsVisible && config.captureMode == .screen && !config.isPrivate { c.append("draw.visible") }
@@ -402,9 +406,9 @@ public final class ClientSession {
 
     /// `replay: true` (History's replay) asks the brain to start it as a
     /// model task: the title may be model text, so it is never remembered.
-    public func sendText(_ text: String, replay: Bool = false) {
+    public func sendText(_ text: String, replay: Bool = false, pointer: ClientState.Point? = nil) {
         resumeInput()
-        send(EventType.inputTextAppend, InputTextAppend(text: text, replay: replay ? true : nil))
+        send(EventType.inputTextAppend, InputTextAppend(text: text, replay: replay ? true : nil, pointer: pointer))
     }
 
     public func sendAudio(_ chunk: Data, seq: UInt32) {
@@ -414,9 +418,12 @@ public final class ClientSession {
     /// Push to talk released. Carries the pointer at that moment, so a spoken
     /// "click" (an instant command) lands where the user points. Typed text
     /// carries none: the pointer is then on the popover, not on the app.
-    public func endAudio() {
+    @discardableResult
+    public func endAudio(dictationID: UUID? = nil) -> ClientState.Point {
         let p = Displays.pointer
-        send(EventType.inputAudioEnd, ["pointer": ClientState.Point(x: Double(p.x).rounded(), y: Double(p.y).rounded())])
+        let pointer = ClientState.Point(x: Double(p.x).rounded(), y: Double(p.y).rounded())
+        send(EventType.inputAudioEnd, InputAudioEnd(pointer: pointer, dictationID: dictationID?.uuidString))
+        return pointer
     }
 
     public func taskAction(_ type: String, id: String) { send(type, ["task_id": id]) }
@@ -651,6 +658,10 @@ public final class ClientSession {
     /// the user's language before suggesting another attempt.
     static func failureText(_ error: ErrorEvent) -> String {
         switch error.code {
+        case "drawing_interrupted":
+            return tr("绘制中断，已停止。请先检查画布上留下的笔画。", "Drawing stopped. Check the canvas for partial strokes.")
+        case "drawing_unavailable":
+            return tr("未确认画出笔画。请打开可绘制的空白画布，选中画笔后再试。", "No pen gesture confirmed. Open a blank canvas and select a pen first.")
         case "stuck":
             return tr("重复操作后仍未完成，已停止。可以把请求拆小，只说下一步要做什么。", error.message)
         case "unverified":
@@ -670,6 +681,7 @@ public final class ClientSession {
         case EventType.sessionCreated:
             if let c = try? env.payload(SessionCreated.self) {
                 sessionID = c.session
+                reviewsDictation = config.reviewDictation && c.dictation_review == true
                 events.connected(c)
             }
         case EventType.labelUpdated:
@@ -742,6 +754,10 @@ public final class ClientSession {
             }
         case EventType.liveTranscript:
             if let t = try? env.payload(LiveTranscript.self) {
+                if t.dictation_id != nil {
+                    if reviewsDictation && !stopped && t.final == true && t.role == "user" { events.dictation(t) }
+                    return
+                }
                 if t.role == "user" { overlay?.model.transcript(t.text) } else { overlay?.model.say(t.text) }
                 events.liveTranscript(t)
             }
@@ -755,6 +771,10 @@ public final class ClientSession {
             if let c = try? env.payload(ClockReport.self) { events.clock(c) }
         case EventType.error:
             if let e = try? env.payload(ErrorEvent.self) {
+                if e.dictation_id != nil {
+                    if reviewsDictation && !stopped { events.error(e) }
+                    return
+                }
                 if e.code == "insert" || e.code == "bad_event" { insertPending = false }  // that Insert will not come down
                 overlay?.model.showError(Self.failureText(e))
                 events.error(e)

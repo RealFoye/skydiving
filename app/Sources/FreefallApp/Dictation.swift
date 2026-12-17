@@ -16,7 +16,7 @@ extension AppState {
     /// here; a preference change cannot send locally buffered PCM to a server.
     func startListening(from trigger: TalkTrigger = .shortcut) {
         session?.stopSpeaking()
-        guard !localBusy, !recordingShortcut, !listening, !transcribing, !live, overlay.model.confirm == nil else { return }
+        guard !writeLocked, !localBusy, !recordingShortcut, !listening, !transcribing, !live, overlay.model.confirm == nil else { return }
         guard disclosureAccepted else { needsDisclosure = true; showDisclosure(); return }
         guard micPermission() == .authorized else {
             if micPermission() == .notDetermined {
@@ -40,7 +40,11 @@ extension AppState {
         session?.resumeInput()
         let id = UUID()
         dictationID = id
+        dictationPointer = nil
         talkTrigger = trigger
+        speechRetry = false
+        recognitionElapsedMS = nil
+        floatingNotice = nil
         voiceFeedback = nil
         localFeedback = nil
         mic.onLevel = { [weak self] level in
@@ -82,8 +86,15 @@ extension AppState {
         closeMicrophone()
         speechTimeout?.cancel()
         guard let clip = activeClip else {
-            dictationID = nil
-            session?.endAudio()
+            if let session, session.reviewsDictation {
+                transcribing = true
+                recognitionStarted = .now
+                dictationPointer = session.endAudio(dictationID: id)
+                scheduleSpeechTimeout(id: id, seconds: 40)
+            } else {
+                dictationID = nil
+                session?.endAudio()
+            }
             overlay.model.set(state: .thinking)
             return
         }
@@ -93,6 +104,7 @@ extension AppState {
             voiceError(MandarinSpeech.Failure.empty.message)
             return
         }
+        recognitionStarted = .now
         transcribing = true
         overlay.model.set(state: .thinking, text: tr("正在识别普通话", "Transcribing Mandarin"))
         scheduleSpeechTimeout(id: id, seconds: 20)
@@ -107,6 +119,7 @@ extension AppState {
             self.recognition = nil
             self.dictationID = nil
             self.transcribing = false
+            self.recognitionElapsedMS = self.recognitionStarted.map(Self.elapsedMS)
             switch result {
             case .success(let words):
                 self.submitTranscript(words)
@@ -117,7 +130,31 @@ extension AppState {
         }
     }
 
-    func submitTranscript(_ words: String) {
+    /// An ordinary Live transcript, a partial result, an old session or a
+    /// duplicate reply may never enter the local action router.
+    func receiveDictation(_ result: LiveTranscript) {
+        guard result.role == "user", result.final == true,
+              let clip = result.dictation_id, let point = dictationPointer,
+              finishRemoteDictation(clip) else { return }
+        if result.stopped == true {
+            overlay.model.set(state: .paused, text: tr("已停止", "Stopped"))
+            return
+        }
+        submitTranscript(result.text, pointer: point)
+    }
+
+    func finishRemoteDictation(_ clip: String) -> Bool {
+        guard transcribing, !listening, !macMandarin, !live, dictationPointer != nil,
+              clip == dictationID?.uuidString else { return false }
+        speechTimeout?.cancel()
+        dictationID = nil
+        dictationPointer = nil
+        transcribing = false
+        recognitionElapsedMS = recognitionStarted.map(Self.elapsedMS)
+        return true
+    }
+
+    func submitTranscript(_ words: String, pointer: ClientState.Point? = nil) {
         let text = words.trimmingCharacters(in: .whitespacesAndNewlines)
         let key = text.trimmingCharacters(in: .punctuationCharacters).lowercased()
         guard key.rangeOfCharacter(from: .alphanumerics) != nil else {
@@ -141,7 +178,7 @@ extension AppState {
         overlay.model.transcript(text)
         overlay.model.set(state: .thinking)
         // The same consent checks, queue and safety policy as keyboard input.
-        ask(text, preserveDraft: true)
+        ask(text, preserveDraft: true, pointer: pointer)
     }
 
     private func closeMicrophone() {
@@ -158,7 +195,8 @@ extension AppState {
     /// on cancellation: that would turn a partial recording into a command.
     func cancelDictation(notify: Bool = true) {
         guard dictationID != nil else { return }
-        let streaming = listening && activeClip == nil
+        let streaming = (listening && activeClip == nil) || dictationPointer != nil
+        dictationPointer = nil
         dictationID = nil
         speechTimeout?.cancel()
         recognition?.cancel()
@@ -181,12 +219,19 @@ extension AppState {
     func expireDictation(_ id: UUID) {
         guard id == dictationID else { return }
         let recording = listening
+        let remote = dictationPointer != nil
         cancelDictation()
+        if remote {
+            voiceError(tr("语音识别超时，已取消。请重试。", "Speech recognition timed out. Please try again."))
+            return
+        }
         voiceError(recording ? tr("录音超时，已取消。请按住说话，松开发送。", "Recording timed out. Hold to talk and release to send.")
                              : tr("本机识别超时，已取消。", "Local transcription timed out."))
     }
 
     func voiceError(_ message: String) {
+        speechRetry = true
+        if hasDraft { localFeedback = message }
         voiceFeedback = message
         if overlay.model.confirm == nil { overlay.model.showError(message) }
     }

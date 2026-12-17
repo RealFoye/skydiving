@@ -14,6 +14,31 @@ struct Step: Identifiable, Codable, Equatable {
     var status: Status
     var ok = true
     var via = ""
+    // Older history has no failureCode. Never persist arbitrary executor
+    // details here, which can contain text from another app.
+    var failureCode: String?
+    static func safeFailureCode(_ raw: String?) -> String? {
+        guard let code = raw?.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).first else { return nil }
+        switch code {
+        case "stale_target", "target_changed", "no_frame_mapping", "off_target_app", "off_target_element",
+             "no_target_app", "open_not_found", "mode_unavailable", "element_disabled", "post_failed",
+             "bad_command", "ax_focus_failed": return String(code)
+        default: return nil
+        }
+    }
+    var failureText: String {
+        switch failureCode {
+        case "stale_target", "target_changed": return tr("画面或目标已变化，已跳过这一步", "Screen or target changed. Step skipped.")
+        case "no_frame_mapping": return tr("无法定位画面中的位置", "Could not locate the point on screen.")
+        case "no_target_app", "open_not_found": return tr("未找到目标应用或窗口", "Could not find the target app or window.")
+        case "off_target_app", "off_target_element": return tr("操作超出所选应用范围", "Action outside the selected app.")
+        case "mode_unavailable": return tr("当前模式不能执行这一步", "Action unavailable in this mode.")
+        case "element_disabled", "ax_focus_failed": return tr("控件不可用或无法聚焦", "Control unavailable or could not be focused.")
+        case "post_failed": return tr("未能提交操作，请先核对应用状态", "Could not post input. Check the app first.")
+        case "bad_command": return tr("无法识别这一步操作", "Invalid action.")
+        default: return tr("操作失败", "Action failed")
+        }
+    }
     var see: Double?, send: Double?, think: Double?, act: Double?, app: Double?, check: Double?
     var waitedMs: Double?  // confirmation wait inside Act
     var totalMs: Double { [see, send, think, act, app, check].compactMap { $0 }.reduce(0, +) }
@@ -41,7 +66,7 @@ struct TaskRecord: Identifiable, Codable, Equatable {
         return notes.joined(separator: " ")
     }
     func caption(for step: Step) -> String {
-        guard step.ok else { return tr("操作失败", "Action failed") }
+        guard step.ok else { return step.failureText }
         guard isRehearsal || step.via == "dry-run" else { return step.text }
         if case .open(let name) = CommandParser.parse(step.line)?.command {
             return tr("模拟打开 \(name) · 未执行", "Would open \(name) · Preview")
@@ -140,7 +165,7 @@ final class AppState: ObservableObject {
     @Published var mode: InputMode {
         didSet {
             defaults.set(mode.rawValue, forKey: "mode")
-            if mode != oldValue { cancelLocalAction(); cancelDictation() }
+            if mode != oldValue { wordTarget = nil; cancelLocalAction(); cancelDictation() }
             if mode != oldValue, let active = session {
                 active.close()
                 session = nil
@@ -194,8 +219,37 @@ final class AppState: ObservableObject {
         }
     }
     var barChanged: (() -> Void)?
-    @Published var chatDraft: ChatDraft?
-    @Published var documentDraft: DocumentDraft?
+    @Published var chatDraft: ChatDraft? {
+        didSet {
+            if oldValue?.recipient != chatDraft?.recipient || oldValue?.kind != chatDraft?.kind || oldValue?.channel != chatDraft?.channel {
+                refreshSuggestions()
+            }
+            if oldValue != chatDraft { reviewVersion = UUID() }
+        }
+    }
+    @Published var documentDraft: DocumentDraft? {
+        didSet {
+            if oldValue != documentDraft {
+                reviewVersion = UUID()
+                wordTarget = nil
+            }
+        }
+    }
+    @Published var wordTarget: WordTarget?
+    @Published var nameSuggestions: [String] = []
+    @Published var nameChosen = false
+    @Published var writeLocked = false
+    @Published var deliveryRequested = false
+    @Published var workflowStatus: String?
+    @Published var reviewInput: String?
+    @Published var speechRetry = false
+    var reviewVersion = UUID()
+    var savedNames: [RecipientHint] = []
+    var localStarted: ContinuousClock.Instant?
+    @Published var localElapsedMS: Int?
+    @Published var writeReadyMS: Int?
+    var recognitionStarted: ContinuousClock.Instant?
+    @Published var recognitionElapsedMS: Int?
     @Published var floatingNotice: FloatingNotice?
     var shortcutRecording: ((Bool) -> Void)?
     var canRegister: ((Shortcut) -> Bool)?
@@ -382,16 +436,17 @@ final class AppState: ObservableObject {
     var talkTrigger: TalkTrigger = .shortcut
     var activeClip: VoiceClip?
     var dictationID: UUID?
+    var dictationPointer: ClientState.Point?
     var speechTimeout: Task<Void, Never>?
     var recognition: Task<Void, Never>?
     @Published var speechVocabulary = "" {
-        didSet { defaults.set(speechVocabulary, forKey: "localSpeechVocabulary") }
+        didSet {
+            defaults.set(speechVocabulary, forKey: "localSpeechVocabulary")
+            savedNames = RecipientHint.parse(speechVocabulary)
+            refreshSuggestions()
+        }
     }
-    var vocabulary: [String] {
-        speechVocabulary.components(separatedBy: CharacterSet(charactersIn: ",，、;；\n"))
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty && $0.count <= 60 }
-    }
+    var vocabulary: [String] { savedNames.map(\.name) }
     var recognizeMandarin: ((Data) async throws -> String)?
     var startMicrophone: (() throws -> Void)?
     var stopMicrophone: (() -> Void)?
@@ -486,7 +541,9 @@ final class AppState: ObservableObject {
         voiceLanguage = d.string(forKey: "voiceLanguage") ?? ""
         // Preserve deliberately configured local engines. Otherwise prefer the
         // Mac's Mandarin recognizer for spoken Chinese, independently of later UI changes.
-        speechVocabulary = d.string(forKey: "localSpeechVocabulary") ?? ""
+        let savedVocabulary = d.string(forKey: "localSpeechVocabulary") ?? ""
+        speechVocabulary = savedVocabulary
+        savedNames = RecipientHint.parse(savedVocabulary)
         let spoken = d.string(forKey: "voiceLanguage") ?? ""
         let preferChinese = spoken == "zh" || (spoken.isEmpty && Lang.isChinese)
         macMandarin = d.object(forKey: "macMandarin") as? Bool
@@ -618,6 +675,7 @@ final class AppState: ObservableObject {
     /// A capture change takes effect on a fresh session.
     func captureChanged(_ changed: Bool) {
         guard changed else { return }
+        wordTarget = nil
         cancelLocalAction()
         guard session != nil else { return }
         connect()
@@ -800,6 +858,7 @@ final class AppState: ObservableObject {
         session?.close()
         var cfg = SessionConfig()
         cfg.brainURL = url
+        cfg.reviewDictation = true
         cfg.mode = effectiveMode
         cfg.driveConsent = driveConsent
         cfg.captureMode = captureMode
@@ -854,8 +913,13 @@ final class AppState: ObservableObject {
             guard let self, let s, self.session === s else { return }
             if !self.macMandarin { self.cancelDictation(notify: false) }
             self.status = .unreachable(why)
+            self.workflowStatus = nil
             self.failPending(why)
             if self.live { self.endLive(notify: false) }
+        }
+        s.events.dictation = { [weak self, weak s] result in
+            guard let self, let s, self.session === s else { return }
+            self.receiveDictation(result)
         }
         s.events.liveState = { [weak self, weak s] l in
             guard let self, let s, self.session === s else { return }
@@ -869,6 +933,8 @@ final class AppState: ObservableObject {
         s.events.label = { [weak self, weak s] l in
             guard let self, let s, self.session === s else { return }
             self.label = BuddyState(label: l.label)
+            if let phase = self.phaseLabel(l.detail) { self.workflowStatus = phase }
+            if ["Listening", "Idle", "Paused"].contains(l.label) { self.workflowStatus = nil }
             if l.label == "Listening" && self.listening && self.overlay.model.confirm == nil {
                 self.overlay.model.set(state: .listening, text: self.recordingHint)
             } else if l.label == "Listening" && self.transcribing && self.overlay.model.confirm == nil {
@@ -883,6 +949,9 @@ final class AppState: ObservableObject {
         s.events.error = { [weak self, weak s] e in
             guard let self, let s, self.session === s else { return }
             if ["audio", "audio_empty", "audio_busy"].contains(e.code) {
+                if let clip = e.dictation_id {
+                    guard self.finishRemoteDictation(clip) else { return }
+                }
                 let note = Self.audioError(e.message)
                 self.voiceError(note)
             }
@@ -898,20 +967,32 @@ final class AppState: ObservableObject {
     /// `replay`: History's "Replay in Dry-run". The title may have been written
     /// by the model or the Live model, so the brain starts it as a model task
     /// (origin "model") and it never becomes a remembered task or preference.
-    func ask(_ text: String, replay: Bool = false, preserveDraft: Bool = false) {
+    func ask(_ text: String, replay: Bool = false, preserveDraft: Bool = false, pointer: ClientState.Point? = nil) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty, !localBusy else { return }
+        if writeLocked && hasDraft {
+            draftProblem(tr("上次写入的结果尚未核实。请先检查目标应用，关闭原草稿后再下新指令。", "Check the previous write in the target app and dismiss that draft before a new request."))
+            return
+        }
+        speechRetry = false
+        if !preserveDraft { recognitionElapsedMS = nil }
+        writeReadyMS = nil
+        localElapsedMS = nil
         localFeedback = nil
         floatingNotice = nil
         lastDocument = nil
         if !preserveDraft { voiceFeedback = nil }
         if !replay && forcedMode == nil && routeDraft(t) {
+            reviewInput = preserveDraft ? t : nil
             if !preserveDraft { draft = "" }
+            if let chatDraft, automaticallyDelivers(chatDraft, input: t) {
+                prepareChat(chatDraft, send: true)
+            }
             return
         }
         discardDraft()
         if let session, status == .connected, disclosureAccepted {
-            session.sendText(t, replay: replay)  // also resumes input after a stop
+            session.sendText(t, replay: replay, pointer: pointer)  // also resumes input after a stop
         } else {
             // Sent once the session is up (the brain may take a few seconds to start).
             pendingText.append(PendingText(text: t, replay: replay))
@@ -977,6 +1058,7 @@ final class AppState: ObservableObject {
     }
 
     func stop() {
+        workflowStatus = nil
         cancelLocalAction()
         overlay.model.hideCursor()
         cancelDictation(notify: false)
@@ -989,7 +1071,7 @@ final class AppState: ObservableObject {
     /// Live on: the mic streams continuously to the live model, which watches
     /// the screen and acts through the same safety gate and modes.
     func setLive(_ on: Bool) {
-        if on == live || (on && localBusy) { return }
+        if on == live || (on && (localBusy || writeLocked)) { return }
         if !on { wantsLive = false; endLive(notify: true); return }
         // Live streams the mic to its model: refused while the voice stays on
         // this Mac (the brain refuses it too), before asking for any consent.
@@ -1119,6 +1201,10 @@ final class AppState: ObservableObject {
 
     func commandDone(_ c: WireCommand, _ out: ExecOutcome) {
         var s = Step(id: c.cmd_id, line: c.line, text: out.ok ? Step.words(for: c.line) : tr("操作失败", "Action failed"), status: out.ok ? .done : .failed, ok: out.ok, via: out.via)
+        if !out.ok {
+            s.failureCode = Step.safeFailureCode(out.error)
+            s.text = s.failureText
+        }
         if let w = confirmStarted.removeValue(forKey: c.cmd_id) { s.waitedMs = Date().timeIntervalSince(w) * 1000 }
         TaskBook.record(s, session: brainSession, in: &tasks)
     }

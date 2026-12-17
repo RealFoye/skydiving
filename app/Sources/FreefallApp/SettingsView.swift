@@ -433,12 +433,12 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: 20) {
             PaperGroup(tr("语音输入", "Dictation")) {
                 MandarinChoice(state: state)
-                if state.macMandarin {
+                Group {
                     VStack(alignment: .leading, spacing: 6) {
                         Text(tr("常用人名和群名", "Names and groups")).font(.headline)
                         TextField(tr("输入准确的微信备注或群名，用逗号分隔", "Exact contact and group names, separated by commas"), text: $state.speechVocabulary)
                             .textFieldStyle(.roundedBorder)
-                        Text(tr("保存在这台 Mac 上，给本机听写提供提示。不会自动替换相似人名。", "Stored locally as hints for dictation. Similar names are never automatically substituted.")).font(T.callout).foregroundStyle(P.ink2)
+                        Text(tr("最多 80 个，只存在本机。例如「联系人：小林，群聊：周末骑行群」。为本机普通话提供提示，相似名称由你选。", "Up to 80 local hints, e.g. 联系人：小林，群聊：周末骑行群. You choose between similar names.")).font(T.callout).foregroundStyle(P.ink2)
                     }
                 }
             }

@@ -45,6 +45,18 @@ enum LocalWorkflowCheck {
               state.chatDraft == ChatDraft(kind: .group, recipient: "周末骑行群", body: "明天见") else {
             throw Failure.group
         }
+        state.speechVocabulary = "群聊：周末骑行群"
+        try request("给周某奇行群发消息说明天见")
+        guard state.requiresNameChoice, state.nameSuggestions == ["周末骑行群"],
+              state.chatDraft?.recipient == "周某奇行群" else { throw Failure.group }
+        state.chooseRecipient("周末骑行群")
+        guard !state.requiresNameChoice, state.chatDraft == ChatDraft(kind: .group, recipient: "周末骑行群", body: "明天见")
+        else { throw Failure.group }
+        try request("用 QQ 给研发群发消息说明天见")
+        guard state.deliveryRequested, state.chatDraft?.channel == .qq,
+              state.chatDraft?.recipient == "研发群", !state.localBusy else { throw Failure.group }
+        guard !state.routeDraft("先查订单，同时拟问候，再把两者汇总，最后把结果发给研发群"),
+              !state.routeDraft("用飞书在研发群里发消息说开会") else { throw Failure.unexpectedAction }
         state.discardDraft()
         guard !bar.hasDetails else { throw Failure.unexpectedAction }
         return ["word_docx", "notes_png", "wechat_draft"]

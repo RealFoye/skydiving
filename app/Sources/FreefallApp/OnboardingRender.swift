@@ -132,7 +132,13 @@ enum OnboardingRender {
                 TaskRecord(id: "2", title: tr("把这页网页存成 PDF 放到桌面", "Save this page as a PDF on the Desktop"), state: "done", started: Date(timeIntervalSince1970: 33020), mode: "background")
             ]
             let chat = AppState(store: state.defaults)
+            chat.deliveryRequested = true
             chat.chatDraft = ChatDraft(kind: .group, recipient: tr("周末骑行群", "Weekend riders"), body: tr("明早九点见！", "See you at nine!"))
+            let correction = AppState(store: state.defaults)
+            correction.deliveryRequested = true
+            correction.chatDraft = ChatDraft(kind: .group, recipient: tr("周某奇行群", "Weekend ryders"), body: tr("明天见", "See you tomorrow"))
+            correction.reviewInput = tr("给周某奇行群发消息说明天见", "Message Weekend ryders, see you tomorrow")
+            correction.nameSuggestions = [tr("周末骑行群", "Weekend riders")]
             let speaking = AppState(store: state.defaults)
             speaking.listening = true
             speaking.talkTrigger = .button
@@ -146,7 +152,7 @@ enum OnboardingRender {
                 ("floating-wechat", AnyView(FloatingBar(state: chat).padding(10))),
                 ("floating-notes", AnyView(FloatingBar(state: notes).padding(10))),
                 ("notes-detail", AnyView(FloatingDetail(state: notes))),
-                ("wechat-detail", AnyView(FloatingDetail(state: chat))),
+                ("wechat-detail", AnyView(FloatingDetail(state: correction))),
                 ("wechat", AnyView(DraftEditor(state: chat).frame(width: 550).padding(16).background(OB.surface))),
                 ("pig", AnyView(PigDrawing().frame(width: 480, height: 390))),
                 ("shortcuts", AnyView(SettingsView(state: state, pane: .shortcuts))),

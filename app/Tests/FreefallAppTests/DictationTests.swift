@@ -55,7 +55,9 @@ private func dictationState() -> AppState {
     s.expireDictation(first)
     #expect(!s.listening && s.overlay.model.state == .error)
     #expect(s.activeClip == nil && s.pendingText.isEmpty)
-    s.startListening()
+    #expect(s.speechRetry && FloatingBar(state: s).hasDetails)
+    s.startListening(from: .button)
+    #expect(!s.speechRetry)
     s.expireDictation(first)
     #expect(s.listening)
     s.overlay.model.onStop?()
@@ -188,4 +190,73 @@ func mandarinClipReachesTheRequestQueueWithoutAServer() async throws {
     s.startMicrophone = { throw AVError(.deviceNotConnected) }
     s.startListening()
     #expect(s.overlay.model.state == .error && s.activeClip == nil && !s.listening)
+}
+
+/// Opt-in system speech synthesis files. No recording, remote model or app interaction.
+@MainActor
+@Test(.enabled(if: ProcessInfo.processInfo.environment["SKYDIVING_DRAFT_FIXTURES"] != nil))
+func mandarinAudioReachesLocalDraftReview() async throws {
+    let path = try #require(ProcessInfo.processInfo.environment["SKYDIVING_DRAFT_FIXTURES"])
+    for item in ["group", "word"] {
+        let state = dictationState()
+        state.mode = .background
+        state.speechVocabulary = "群聊：周末骑行群"
+        let file = try AVAudioFile(forReading: URL(fileURLWithPath: path + "/" + item + ".aiff"))
+        let audio = try #require(AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length)))
+        try file.read(into: audio)
+        state.startListening()
+        state.mic.handle(audio)
+        state.stopListening()
+        await state.recognition?.value
+        #expect(!state.listening && !state.transcribing && !state.localBusy && state.session == nil)
+        #expect(state.pendingText.isEmpty && state.reviewInput != nil && state.recognitionElapsedMS != nil)
+        let heard = state.reviewInput ?? state.pendingText.first?.text ?? "-"
+        if item == "group" {
+            if state.chatDraft?.recipient != "周末骑行群" {
+                #expect(state.requiresNameChoice && state.nameSuggestions == ["周末骑行群"], "\(heard)")
+                state.chooseRecipient("周末骑行群")
+            }
+            #expect(state.chatDraft?.kind == .group && state.chatDraft?.recipient == "周末骑行群", "\(heard)")
+            #expect(state.chatDraft?.body == "明天见")
+        } else {
+            #expect(state.documentDraft?.kind == .newWord, "\(heard)")
+            let body = try #require(state.documentDraft?.body)
+            #expect(body.contains("明天") && body.contains("开会"))
+        }
+    }
+}
+
+@MainActor
+@Test func onlyTheCurrentFinalServerClipCanPrepareOneDraft() throws {
+    let state = onboardingState()
+    state.mode = .background
+    state.status = .connecting
+    state.macMandarin = false
+    let clip = UUID()
+    state.dictationID = clip
+    state.dictationPointer = .init(x: 10, y: 20)
+    state.transcribing = true
+    func payload(_ id: UUID, final: Bool = true, role: String = "user") throws -> LiveTranscript {
+        let message = Envelope(type: EventType.liveTranscript, ts: 0, data: [
+            "dictation_id": .string(id.uuidString), "text": "给周末骑行群发消息说明天见",
+            "role": .string(role), "final": .bool(final)])
+        return try message.payload(LiveTranscript.self)
+    }
+    state.receiveDictation(try payload(UUID()))
+    state.receiveDictation(try payload(clip, final: false))
+    state.receiveDictation(try payload(clip, role: "agent"))
+    #expect(state.transcribing && !state.hasDraft)
+    state.receiveDictation(try payload(clip))
+    #expect(state.chatDraft == ChatDraft(kind: .group, recipient: "周末骑行群", body: "明天见"))
+    #expect(!state.transcribing && state.dictationID == nil && state.dictationPointer == nil)
+    state.discardDraft()
+    state.receiveDictation(try payload(clip))
+    #expect(!state.hasDraft && state.pendingText.isEmpty)
+    let late = UUID()
+    state.dictationID = late
+    state.dictationPointer = .init(x: 11, y: 20)
+    state.transcribing = true
+    state.expireDictation(late)
+    state.receiveDictation(try payload(late))
+    #expect(!state.hasDraft && !state.transcribing && state.speechRetry && state.pendingText.isEmpty)
 }

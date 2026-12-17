@@ -193,6 +193,9 @@ class Command:
     # The line as the model wrote it, when `raw` was rewritten (coordinates
     # converted from the model's grid). Shown back to that model.
     source: str | None = None
+    # Internal identity and pixel coordinates of one fully parsed gesture.
+    # Not part of the line protocol or accepted from raw client commands.
+    pen_path: tuple[tuple[int, int], ...] | None = field(default=None, repr=False, compare=False)
 
     def summary(self) -> str:
         return self.raw
@@ -631,6 +634,8 @@ class LineParser:
     prose: list[str] = field(default_factory=list)
     space: str = PIXELS
     elements: Any = None  # the element table shown to the model this turn
+    native_pen: bool = False
+    _paths: int = 0
 
     def __post_init__(self) -> None:
         if self.space not in COORDINATE_SPACES:
@@ -652,6 +657,28 @@ class LineParser:
         line, self.buffer = self.buffer, ""
         return self._line(line) if line.strip() else []
 
+    def _stroke(self, line: str) -> list[Parsed]:
+        # Planner shorthand only. No new wire verb, permission or execution
+        # path. Check the whole polyline before producing even a mouse move.
+        coords = line.split()[1:]
+        if (self._paths >= 6 or not 4 <= len(coords) <= 48 or len(coords) % 2
+                or not all(re.fullmatch(r"[0-9]{1,5}", n) for n in coords)):
+            return [Rejected(line, "penpath requires 2-24 points, up to six paths", self.count)]
+        points = list(zip(coords[::2], coords[1::2]))
+        limits = (GRID + 1, GRID + 1) if self.space == NORM1000 else (self.width, self.height)
+        if not all(size and int(n) < size for point in points for n, size in zip(point, limits)):
+            return [Rejected(line, "penpath outside frame", self.count)]
+        self._paths += 1
+        moves = [f"move {x} {y}" for x, y in points]
+        lines = [moves[0], "hold mouse left", *moves[1:], "release mouse"]
+        commands = [command for part in lines for command in self._line(part)]
+        if not all(isinstance(c, Command) for c in commands):
+            return [Rejected(line, "invalid penpath", self.count)]
+        path = tuple((c.args["x"], c.args["y"]) for c in commands if c.verb == "move")
+        for cmd in commands:
+            cmd.pen_path = path
+        return commands
+
     def _line(self, line: str) -> list[Parsed]:
         stripped = line.strip()
         if stripped.startswith("```"):
@@ -661,6 +688,8 @@ class LineParser:
             if not rest or re.fullmatch(r"[A-Za-z0-9_-]+", rest) and rest.lower() not in VERBS:
                 return []
             line = rest
+        if self.native_pen and line.strip().startswith("penpath "):
+            return self._stroke(line.strip())
         if self.space == NORM1000:
             # Validate on the grid (0..1000 inclusive), then convert.
             p = parse_line(line, width=GRID + 1, height=GRID + 1, index=self.count, elements=self.elements)

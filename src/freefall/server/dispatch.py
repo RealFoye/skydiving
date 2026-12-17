@@ -4,15 +4,17 @@ import base64
 import uuid
 from io import BytesIO
 
-from PIL import Image
+from PIL import Image, ImageChops, ImageDraw
 from .. import draw
 from ..act.quartz import DryRunBackend
 from ..act.executor import Executor, ExecResult
+from ..act.keys import KEY_CODES
 from ..brain.loop import Brain
 from ..clock import ActionTiming
 from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Command, describe_command, parse_line
 from ..elements import _clean_text
-from ..safety.gate import MODIFIER_KEYS, SafetyGate
+from ..safety.delivery import BUTTON_REASON, search_field, send_target
+from ..safety.gate import MODIFIER_KEYS, SafetyGate, Verdict
 
 
 def target(cmd, frame):
@@ -73,6 +75,54 @@ def stale(cmd, frame, latest, now):
     return pixels(frame) != pixels(latest)
 
 
+class PenStroke:
+    """Validate the next move against the planner's view, allowing only
+    already acknowledged ink from adjacent penpaths in this turn."""
+
+    def __init__(self, path, frame, front, now, previous=()):
+        self.path, self.frame, self.front, self.start = path, frame, front, now
+        self.previous = previous
+        self.index = 1
+        self.released = False
+        self.checked = None
+
+    def matches(self, latest, front, now, *, starting=False):
+        if (latest is None or now - self.start > 1.5 or self.front != front
+                or any(self.frame.meta.get(k) != latest.meta.get(k) for k in ("windows", "region", "scale", "display"))
+                or (self.frame.width, self.frame.height) != (latest.width, latest.height)):
+            return False
+        if latest is self.checked or self.frame.jpeg == latest.jpeg:
+            return True
+        xs, ys = zip(*self.path)
+        box = (max(0, min(xs) - 48), max(0, min(ys) - 48),
+               min(self.frame.width, max(xs) + 49), min(self.frame.height, max(ys) + 49))
+        try:
+            with Image.open(BytesIO(self.frame.jpeg)) as a, Image.open(BytesIO(latest.jpeg)) as b:
+                if a.size != b.size or a.size != (self.frame.width, self.frame.height):
+                    return False
+                delta = ImageChops.difference(a.crop(box).convert("RGB"), b.crop(box).convert("RGB"))
+        except (ValueError, OSError):
+            return False
+        # Tolerate JPEG bleed near the actual polyline, never the connecting
+        # distance between two strokes or any not-yet-executed segments.
+        mask = ImageDraw.Draw(delta)
+        paths = self.previous if starting else (*self.previous, self.path[:self.index])
+        for segment in paths:
+            drawn = [(x - box[0], y - box[1]) for x, y in segment]
+            mask.line(drawn, fill=0, width=25)
+            for x, y in drawn:
+                mask.ellipse((x - 12, y - 12, x + 12, y + 12), fill=0)
+        if any(peak > 16 for _, peak in delta.getextrema()):
+            return False
+        self.checked = latest
+        return True
+
+    def accepts(self, command, latest, front, now):
+        return (command.pen_path is self.path and self.index < len(self.path)
+                and (command.args["x"], command.args["y"]) == self.path[self.index]
+                and self.matches(latest, front, now))
+
+
 class WireGate(SafetyGate):
     def __init__(self, session, decider):
         self.s = session
@@ -95,6 +145,8 @@ class WireGate(SafetyGate):
         )
 
         self.held = session.held
+        self.delivery = None  # scoped to one direct request, shared by its desktop steps
+        self._search_keys = {}
 
     def reported_held(self) -> set[str]:
         """Keys the client says are down (client.state `held`), named as the
@@ -128,6 +180,8 @@ class WireGate(SafetyGate):
             else (verdict.reason if verdict.reason.startswith("the focused element") else "")
         )
         what = f"{cmd.raw} ({target})" if target else describe_command(cmd)
+        if self.delivery and verdict.reason == "delivery review":
+            what = self.delivery.review()
         approved = await s.request(
             key,
             "confirm.request",
@@ -140,7 +194,20 @@ class WireGate(SafetyGate):
         await s.label("Working")
         return approved is True
 
+    async def assess(self, cmd, *args, **kwargs):
+        v = await super().assess(cmd, *args, **kwargs)
+        targets = kwargs.get("targets", ())
+        if self.delivery and cmd.verb == "press" and targets and all(search_field(el) for el in targets):
+            self._search_keys[id(cmd)] = cmd
+        if self.delivery and v.action != "deny" and send_target(cmd, targets):
+            return Verdict("confirm", BUTTON_REASON, v.risk, v.decision_ms, v.backend)
+        return v
+
     async def finalize(self, cmd, v):
+        sending = False
+        if self.delivery:
+            search = self._search_keys.pop(id(cmd), None) is cmd
+            v, sending = self.delivery.check(cmd, v, self.keys_down(cmd), search=search)
         v = self.ordered_verdict(cmd, v)
         s = self.s
         await s.emit(
@@ -150,7 +217,16 @@ class WireGate(SafetyGate):
             risk=v.risk,
             reason=v.reason,
         )
-        return await super().finalize(cmd, v)
+        verdict = await super().finalize(cmd, v)
+        if self.delivery and verdict.action == "allow":
+            if sending:
+                self.delivery.submitted = True  # even if client acknowledgement is lost
+            if cmd.verb in ("type", "el_type"):
+                self.delivery.typed = "" if search_field(cmd.args.get("element")) else cmd.args["text"]
+            elif not sending and cmd.verb in ("press", "hold") and self.delivery.typed:
+                # A keystroke may have edited or moved away from the body.
+                self.delivery.typed = ""
+        return verdict
 
 
 class DryRunOnly(ValueError):
@@ -180,6 +256,17 @@ class WireSink(Executor):
         # Set when a scripted planner drives this sink: its lines never leave dry-run.
         self.scripted = scripted
         self.clipboard_said = False
+        self.pen_stroke = None
+
+    def sync_held(self):
+        """Mirror client.state without treating mouse_left as a keyboard key.
+
+        The remote executor uses a dry backend. This state is for planning and
+        local cleanup only. WireGate still checks the original client report.
+        """
+        names = self.s.state.get("held") or []
+        self.held.keys = [name for name in names if name in KEY_CODES]
+        self.held.button = next((n[6:] for n in names if n in ("mouse_left", "mouse_right", "mouse_middle")), None)
 
     async def execute(self, cmd, frame):
         s = self.s
@@ -197,8 +284,51 @@ class WireSink(Executor):
             if cmd.verb == "scroll" and res.error is None:
                 s.last_scroll = (s.clock.now(), cmd.args["dx"], cmd.args["dy"])
             return res
+        if cmd.pen_path and cmd.verb != "release" and (s.mode != "drive" or not s.consent):
+            return ExecResult(cmd, error="mode_unavailable")
         s.validate_mode(s.mode)
-        if stale(cmd, frame, s.ring.newest(), s.clock.now()):
+        latest = s.ring.newest()
+        # Swift sends the JPEG followed by its geometry in a second message.
+        # Wait briefly for that metadata, never on a release. Missing or
+        # changed geometry still fails the check below.
+        if (cmd.pen_path and cmd.verb != "release" and latest is not None
+                and "scale" in frame.meta and "scale" not in latest.meta):
+            seq = latest.seq
+            await s.ring.wait_for(lambda f: f.seq >= seq and "scale" in f.meta, 0.075, poll=0.005)
+            latest = s.ring.newest()
+            if (s.stopping or s.mode != "drive" or not s.consent or s.guard_tripped()
+                    or (s.planning and (s.planning.killswitch.stopped or s.planning.interrupted.is_set()))
+                    or latest is None or "scale" not in latest.meta):
+                return ExecResult(cmd, error="stale_target")
+            s.validate_mode(s.mode)
+        front = s.state.get("frontmost_app")
+        stroke = self.pen_stroke
+        if not cmd.pen_path or s.mode != "drive":
+            self.pen_stroke = None
+        elif cmd.verb == "move":
+            now = s.clock.now()
+            if stroke is None or stroke.released:
+                if (cmd.args["x"], cmd.args["y"]) != cmd.pen_path[0]:
+                    return ExecResult(cmd, error="stale_target")
+                previous = ()
+                if stroke and stroke.frame is frame:
+                    if (stroke.front != front or now - stroke.start > 1.5 or len(stroke.previous) >= 5):
+                        return ExecResult(cmd, error="stale_target")
+                    previous = (*stroke.previous, stroke.path)
+                stroke = PenStroke(cmd.pen_path, frame, front, now, previous)
+                if previous:
+                    if not stroke.matches(latest, front, now, starting=True):
+                        return ExecResult(cmd, error="stale_target")
+                    frame = latest
+            else:
+                if stroke.frame is not frame or not stroke.accepts(cmd, latest, front, now):
+                    return ExecResult(cmd, error="stale_target")
+                frame = latest
+        elif cmd.verb == "hold":
+            if (stroke is None or stroke.frame is not frame or stroke.path is not cmd.pen_path
+                    or not stroke.matches(latest, front, s.clock.now(), starting=True)):
+                return ExecResult(cmd, error="stale_target")
+        if stale(cmd, frame, latest, s.clock.now()):
             return ExecResult(cmd, error="stale_target")
         if cmd.verb == "inspect":
             await s.emit("ink.draw", shape="rect", params=cmd.args, color="#4285ff", ttl_ms=1200)
@@ -232,6 +362,16 @@ class WireSink(Executor):
         reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
         if not reply or reply.get("ok") is not True:
             return ExecResult(cmd, error=(reply or {}).get("error") or "no acknowledgement")
+        # A point counts as ink only after its client acknowledgement.
+        if cmd.pen_path and stroke is not None and s.mode == "drive":
+            if cmd.verb == "move":
+                if stroke is self.pen_stroke:
+                    stroke.index += 1
+                self.pen_stroke = stroke
+            elif cmd.verb == "release":
+                stroke.released = stroke.path is cmd.pen_path and stroke.index == len(stroke.path)
+                if not stroke.released:
+                    self.pen_stroke = None
         if cmd.verb in MUTATING:
             acked = s.clock.now()
             s.acted.append((acked, cmd.verb, cmd.raw))
@@ -297,6 +437,9 @@ def client_to_session(at, frame):
 
 class SessionBrain(Brain):
     _recoveries = 0
+    _pen_dragged = False
+    _pen_released = False
+    _pen_interrupted = False
     stops_on_refused_line = False  # _dispatch below stops or recovers on each line
 
     def frontmost_app(self):
@@ -367,7 +510,7 @@ class SessionBrain(Brain):
         if self.refuses_draw(cmd, timing, assessment):
             return  # over a limit or not drawable on this client: no command id, the run goes on
         if not s.local:
-            self.executor.held.keys = list(s.state.get("held", []))
+            self.executor.sync_held()
         s.serial += 1
         s.cmd_id = f"c_{s.serial:012d}"
         await s.emit("computer.safety.started", cmd_id=s.cmd_id)
@@ -387,7 +530,15 @@ class SessionBrain(Brain):
             # A previous click may have succeeded. Its screen cannot verify the refused step.
             self._refused_turn = True
             self.interrupt("command rejected")
-            if error == "stale_target":
+            if (self.cfg.native_pen and not self._releasing
+                    and (self._held_at is not None or (cmd.pen_path and self._pen_released))):
+                # Do not wait for the planner stream or retry a partial line.
+                # Release now. The normal exit cleanup is idempotent.
+                self._pen_interrupted = True
+                why = "target changed" if error == "stale_target" else "pen gesture refused"
+                self.killswitch.trigger(f"drawing interrupted ({why}). Check the canvas for partial strokes.")
+                await self._let_go_bounded("drawing interrupted")
+            elif error == "stale_target" and not self._releasing:
                 if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
                     self.killswitch.trigger("no fresh frame")
             elif (hint := recoverable(error, s.mode)) and self._recoveries < MAX_RECOVERIES:
@@ -399,6 +550,13 @@ class SessionBrain(Brain):
                 self.killswitch.trigger("command failed or denied")
         elif cmd.verb == "note":
             await s.publish_tasks()
+        elif self.cfg.native_pen and cmd.verb == "move" and self._held_at is not None:
+            self._pen_dragged = True
+        elif self.cfg.native_pen and cmd.verb == "release" and cmd.args["key"] in ("mouse", "all"):
+            self._pen_released |= self._pen_dragged
+            self._pen_dragged = False
+        elif self.cfg.native_pen and cmd.verb == "drag":
+            self._pen_released = True
         elif cmd.verb in MUTATING:
             self._recoveries = 0
 
@@ -427,13 +585,30 @@ class SessionBrain(Brain):
                 t.extra["reported"] = (t.app_response_t, t.feedback_t)
 
     async def _turn(self, turn):
+        self.executor.pen_stroke = None
         result = await super()._turn(turn)
+        if self.cfg.native_pen and self._held_at is not None and not self.killswitch.stopped:
+            self._pen_interrupted = True
+            self.killswitch.trigger("incomplete pen gesture. Check the canvas for partial strokes.")
         await self.report_updates()
         return result
 
     async def run(self, task):
         result = await super().run(task)
         await self.report_updates()
+        if result.status == "stopped" and self._pen_interrupted:
+            result.failure_code = "drawing_interrupted"
+        if result.status == "done" and not self.cfg.dry_run:
+            delivery = getattr(self.gate, "delivery", None)
+            missing = ""
+            if self.cfg.native_pen and not self._pen_released:
+                missing = "No completed pen gesture in the target app."
+                result.failure_code = "drawing_unavailable"
+            elif delivery and delivery.requested and delivery.in_step and not delivery.submitted:
+                missing = "No verified Send action. Check the destination and draft."
+            if missing:
+                result.status, result.summary, result.error = "unverified", "", missing
+                result.verified_p = None
         return result
 
     async def raw(self, lines):

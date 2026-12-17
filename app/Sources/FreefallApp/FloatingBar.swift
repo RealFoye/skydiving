@@ -35,12 +35,18 @@ struct FloatingBar: View {
 
     var title: String {
         guard hasDetails else { return "Skydiving" }
-        if state.chatDraft != nil {
-            return state.localFeedback == nil ? tr("微信 · 未发送", "WeChat · Unsent") : tr("微信 · 请检查", "Check WeChat")
+        if state.writeLocked { return tr("请核对结果", "Check result") }
+        if let chat = state.chatDraft, state.requiresNameChoice { return chat.channel.title + tr(" · 选择名称", " · Choose") }
+        if let chat = state.chatDraft {
+            return chat.channel.title + (state.localFeedback == nil ? tr(" · 未发送", " · Unsent") : tr(" · 请检查", " · Check"))
         }
         if let doc = state.documentDraft {
             if state.localFeedback != nil { return tr("操作未完成", "Not completed") }
-            return doc.kind == .notesDrawing ? tr("暂不支持画笔", "Pen unavailable") : tr("Word · 待确认", "Review Word")
+            if doc.kind == .notesDrawing {
+                return state.effectiveMode == .background ? tr("后台暂不支持画笔", "Use Take over")
+                    : tr("小猪图片", "Pig picture")
+            }
+            return tr("Word · 待确认", "Review Word")
         }
         switch state.floatingNotice {
         case .failure: return tr("操作未完成", "Not completed")
@@ -53,12 +59,15 @@ struct FloatingBar: View {
         if state.listening { return state.talkTrigger == .button ? tr("再点麦克风发送", "Tap mic to send") : tr("松开发送", "Release to send") }
         if state.transcribing { return tr("正在识别", "Transcribing") }
         if state.localBusy { return tr("正在处理", "Working") }
+        if let phase = state.workflowStatus, busy { return phase }
         if state.menuBarActivity.isActive { return state.menuBarActivity.displayLabel.word }
         if busy { return tr("正在处理", "Working") }
         if state.hasDraft {
+            if state.writeLocked { return tr("已暂停 · 防止重复 ›", "Check before retry ›") }
+            if state.requiresNameChoice { return tr("发现相似名称 ›", "Similar names ›") }
             if state.localFeedback != nil { return tr("查看原因和草稿 ›", "Review issue ›") }
-            if state.chatDraft != nil { return tr("核对对象和草稿 ›", "Review draft ›") }
-            if state.documentDraft?.kind == .notesDrawing { return tr("可插入小猪图片 ›", "Preview picture ›") }
+            if state.chatDraft != nil { return state.deliveryRequested ? tr("核对并发送 ›", "Review & send ›") : tr("核对对象和草稿 ›", "Review draft ›") }
+            if state.documentDraft?.kind == .notesDrawing { return tr("接管可画 · 小猪图片 ›", "Preview picture ›") }
             return tr("查看草稿 ›", "Review draft ›")
         }
         switch state.floatingNotice {
@@ -124,7 +133,7 @@ struct FloatingBar: View {
                     .frame(width: 40, height: 40)
                     .background(state.listening ? Color(red: 0.72, green: 0.16, blue: 0.12) : Color(red: 0.14, green: 0.36, blue: 0.94), in: Circle())
             }
-            .disabled(state.live || state.transcribing || state.localBusy || state.recordingShortcut)
+            .disabled(state.live || state.transcribing || state.localBusy || state.writeLocked || state.recordingShortcut)
             .accessibilityLabel(state.listening ? tr("结束听写并发送", "Finish and send") : tr("点击说话", "Click to talk"))
         }
         .buttonStyle(.plain).foregroundStyle(.white).font(.system(size: 16))
@@ -159,11 +168,19 @@ struct FloatingDetail: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text(state.hasDraft ? tr("查看草稿", "Review draft") : tr("任务详情", "Task details"))
+                Text(state.hasDraft
+                     ? (state.deliveryRequested ? tr("核对后发送", "Review before sending") : tr("查看草稿", "Review draft"))
+                     : tr("任务详情", "Task details"))
                     .font(T.headline)
                 Spacer()
                 Button(action: close) { Image(systemName: "xmark.circle.fill") }
                     .buttonStyle(.plain).accessibilityLabel(tr("收起", "Close"))
+            }
+            if state.speechRetry {
+                Button(tr("重新听写", "Try dictation again")) {
+                    close()
+                    state.startListening(from: .button)
+                }.buttonStyle(OBSecondaryButton())
             }
             if state.hasDraft {
                 if let note = state.localFeedback {
@@ -180,6 +197,24 @@ struct FloatingDetail: View {
                     state.floatingNotice = nil
                     close()
                 }.buttonStyle(LinkButton())
+            }
+            if let file = state.lastDocument {
+                Button(tr("在访达中显示文件", "Reveal file in Finder")) {
+                    NSWorkspace.shared.activateFileViewerSelecting([file])
+                }.buttonStyle(LinkButton())
+            }
+            if state.hasDraft || state.localFeedback != nil {
+                HStack {
+                    if let ms = state.recognitionElapsedMS {
+                        Text(tr("听写 \(ms) 毫秒", "Speech \(ms) ms"))
+                    }
+                    if let ms = state.writeReadyMS {
+                        Text(tr("写入前 \(ms) 毫秒", "Before write \(ms) ms"))
+                    }
+                    if let ms = state.localElapsedMS {
+                        Text(tr("操作共 \(ms) 毫秒", "Action total \(ms) ms"))
+                    }
+                }.font(T.caption).foregroundStyle(OB.ink2)
             }
         }
         .foregroundStyle(OB.ink).padding(14).frame(width: 414).background(OB.surface)

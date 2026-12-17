@@ -37,17 +37,19 @@ For screen tasks, Skydiving gives your chosen model the current screen and avail
 
 ![Opening a WeChat draft from the floating bar to review the group and message](docs/media/walkthrough.gif)
 
-*UI walkthrough with sample data. Click the left side of the bar to review details. You decide when to send the message in WeChat.* [English still](docs/media/preview-en.png)
+*UI walkthrough with sample data. Click the left side of the bar to review details. Delivery asks for review by default. With confirmations turned off, an explicit request may send immediately.* [English still](docs/media/preview-en.png)
 
-Here are a few examples. WeChat, Word and Notes have dedicated local previews for Chinese requests.
+Here are a few examples. WeChat, QQ, Word and Notes have dedicated local previews for Chinese requests.
 
 | Say this in Chinese | What you can review |
 | --- | --- |
 | 微信在周末骑行群里发送一条消息说明天见 | A WeChat group named “周末骑行群” and the message “明天见”. Filling a draft requires one exact match in the chosen category. The flow stops if the chat cannot be verified. |
 | 新建一个 Word 文档，输入明天上午九点开会 | A new Word draft containing “明天上午九点开会”. Edit the text before choosing **Create and open in Word**. |
-| 在备忘录里用画笔画小猪 | A fixed pig illustration for a new Apple Notes attachment. It is a PNG with no editable pen strokes. |
+| 在备忘录里用画笔画小猪 | A fixed pig illustration for a new Apple Notes attachment. In Take over mode a vision model can also try to draw on the canvas with the pointer. |
 
-Offline tests cover the previews. Writing to an app depends on its version, permissions and the selected mode. If the result is unclear, check the app before trying again.
+Multi-step requests can use earlier results. Independent text or screen analyses can run concurrently, while desktop inputs run in sequence. Parallel analysis can increase model usage. Other applications use the general desktop planner.
+
+Offline tests cover the previews. Live WeChat and QQ delivery and drawing inside Notes still need device testing. Writing to an app depends on its version, permissions and the selected mode. If the result is unclear, check the app before trying again.
 
 ## Install it yourself
 

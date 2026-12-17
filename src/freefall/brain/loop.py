@@ -1077,7 +1077,11 @@ up to 6 paths per turn). Each path moves the pointer, holds the left button, dra
 Use penpath for each stroke, not separate press/move/release lines. Keep each stroke inside the
 visible canvas and away from the palette. Use simple shapes for the outline, then add details.
 Do not mix paths with navigation in a turn. Check the actual marks on a fresh view before done.
-Do not repeat a partial drawing. If no marks appeared, stop and explain what you can see.
+Do not repeat a partial drawing. Six paths is a per-turn limit, not a completion signal.
+With marks visible, check which requested parts are still missing on the next image. Keep drawing
+ONLY the missing parts with new penpath lines. Never restart or create a second note. A progress
+report alone ends the interaction: reserve say for a real question or blocker. Do not claim done
+until the entire drawing is visible. If no marks appeared, stop and explain what you can see.
 If no native pen, target or blank region can be verified, stop and tell the user what is missing."""
         messages = [Message("system", prompt), Message("user", context)]
         self.print(

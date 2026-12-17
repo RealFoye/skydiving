@@ -165,7 +165,7 @@ final class AppState: ObservableObject {
     @Published var mode: InputMode {
         didSet {
             defaults.set(mode.rawValue, forKey: "mode")
-            if mode != oldValue { wordTarget = nil; cancelLocalAction(); cancelDictation() }
+            if mode != oldValue { awaitingTaskStart = false; wordTarget = nil; cancelLocalAction(); cancelDictation() }
             if mode != oldValue, let active = session {
                 active.close()
                 session = nil
@@ -203,10 +203,14 @@ final class AppState: ObservableObject {
     @Published var lastDocument: URL?
     var localJob: Task<Void, Never>?
     var localTicket = UUID()
+    var writingReview: UUID?
+    var writingSent = false
 
     func cancelLocalAction() {
         guard localBusy else { return }
         localTicket = UUID()
+        writingReview = nil
+        writingSent = false
         localJob?.cancel()
         endLocal(tr("停止后续操作。已交给外部应用的操作请自行核对。", "Stopped. Check any requests already sent to other apps."), ok: false)
     }
@@ -414,6 +418,9 @@ final class AppState: ObservableObject {
     @Published var label: BuddyState = .idle
     @Published var tasks: [TaskRecord] = []
     @Published var draft = ""
+    @Published var pendingCorrection: String?
+    var dictationIsCorrection = false
+    var awaitingTaskStart = false
     @Published var listening = false
     @Published var transcribing = false
     @Published var voiceFeedback: String?
@@ -740,6 +747,8 @@ final class AppState: ObservableObject {
 
     /// Start the local brain if needed (and allowed), then open the session.
     func connect() {
+        awaitingTaskStart = false
+        if writingSent { writingUnavailable() }
         cancelDictation()
         let attempt = UUID()
         connectionAttempt = attempt
@@ -844,6 +853,7 @@ final class AppState: ObservableObject {
     }
 
     func failPending(_ why: String) {
+        writingUnavailable()
         if !pendingText.isEmpty && !transcribing && overlay.model.confirm == nil {
             overlay.model.showError(why)
         }
@@ -859,6 +869,7 @@ final class AppState: ObservableObject {
         var cfg = SessionConfig()
         cfg.brainURL = url
         cfg.reviewDictation = true
+        cfg.writingDrafts = true
         cfg.mode = effectiveMode
         cfg.driveConsent = driveConsent
         cfg.captureMode = captureMode
@@ -900,7 +911,9 @@ final class AppState: ObservableObject {
             self.sendMemory()  // before any queued request, so its plan gets it
             let queued = self.pendingText
             self.pendingText.removeAll()
+            self.awaitingTaskStart = !queued.isEmpty
             queued.forEach { self.session?.sendText($0.text, replay: $0.replay) }
+            self.sendWritingIfReady()
             // A reconnect keeps Live on, unless the voice now stays on this Mac.
             if self.live && !self.voiceKeptLocal && !self.voiceStaysLocal {
                 s.startLive(provider: LiveProviders.forApp(self.liveProvider))
@@ -913,9 +926,14 @@ final class AppState: ObservableObject {
             guard let self, let s, self.session === s else { return }
             if !self.macMandarin { self.cancelDictation(notify: false) }
             self.status = .unreachable(why)
+            self.awaitingTaskStart = false
             self.workflowStatus = nil
             self.failPending(why)
             if self.live { self.endLive(notify: false) }
+        }
+        s.events.writing = { [weak self, weak s] result in
+            guard let self, let s, self.session === s else { return }
+            self.finishWriting(result)
         }
         s.events.dictation = { [weak self, weak s] result in
             guard let self, let s, self.session === s else { return }
@@ -926,13 +944,15 @@ final class AppState: ObservableObject {
             self.liveDetail = l.error ?? l.provider.map { "\($0.split(separator: ":").last ?? "") · \(Int((l.fps ?? 1).rounded())) fps" }
             if !l.on && self.live { self.endLive(notify: false) }
         }
-        s.events.say = { [weak self] text in
+        s.events.say = { [weak self, weak s] text in
+            guard let s, self?.session === s else { return }
             self?.demoSaid = text
             self?.showAnswer(text)
         }
         s.events.label = { [weak self, weak s] l in
             guard let self, let s, self.session === s else { return }
             self.label = BuddyState(label: l.label)
+            if l.label == "Paused" { self.awaitingTaskStart = false }
             if let phase = self.phaseLabel(l.detail) { self.workflowStatus = phase }
             if ["Listening", "Idle", "Paused"].contains(l.label) { self.workflowStatus = nil }
             if l.label == "Listening" && self.listening && self.overlay.model.confirm == nil {
@@ -941,13 +961,17 @@ final class AppState: ObservableObject {
                 self.overlay.model.set(state: .thinking, text: tr("正在识别普通话", "Transcribing Mandarin"))
             }
         }
-        s.events.task = { [weak self] t in self?.taskUpdated(t) }
+        s.events.task = { [weak self, weak s] t in
+            guard let s, self?.session === s else { return }
+            self?.taskUpdated(t)
+        }
         s.events.commandDone = { [weak self] c, out in
             if c.line.hasPrefix("type ") { self?.insertFinished(ok: out.ok, dryRun: c.mode == InputMode.dryRun.rawValue) }
             self?.commandDone(c, out)
         }
         s.events.error = { [weak self, weak s] e in
             guard let self, let s, self.session === s else { return }
+            if e.code == "bad_event" { self.awaitingTaskStart = false }
             if ["audio", "audio_empty", "audio_busy"].contains(e.code) {
                 if let clip = e.dictation_id {
                     guard self.finishRemoteDictation(clip) else { return }
@@ -970,6 +994,13 @@ final class AppState: ObservableObject {
     func ask(_ text: String, replay: Bool = false, preserveDraft: Bool = false, pointer: ClientState.Point? = nil) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty, !localBusy else { return }
+        if !replay && forcedMode == nil && !live && !writeLocked &&
+            (pendingCorrection != nil || activeDesktopTask || (!pendingText.isEmpty && Self.explicitCorrection(t))) {
+            holdCorrection(t)
+            if !preserveDraft { draft = "" }
+            return
+        }
+        guard pendingCorrection == nil else { return }
         if writeLocked && hasDraft {
             draftProblem(tr("上次写入的结果尚未核实。请先检查目标应用，关闭原草稿后再下新指令。", "Check the previous write in the target app and dismiss that draft before a new request."))
             return
@@ -985,6 +1016,7 @@ final class AppState: ObservableObject {
         if !replay && forcedMode == nil && routeDraft(t) {
             reviewInput = preserveDraft ? t : nil
             if !preserveDraft { draft = "" }
+            if documentDraft?.instruction != nil { startWriting() }
             if let chatDraft, automaticallyDelivers(chatDraft, input: t) {
                 prepareChat(chatDraft, send: true)
             }
@@ -992,6 +1024,7 @@ final class AppState: ObservableObject {
         }
         discardDraft()
         if let session, status == .connected, disclosureAccepted {
+            awaitingTaskStart = true
             session.sendText(t, replay: replay, pointer: pointer)  // also resumes input after a stop
         } else {
             // Sent once the session is up (the brain may take a few seconds to start).
@@ -1058,6 +1091,8 @@ final class AppState: ObservableObject {
     }
 
     func stop() {
+        awaitingTaskStart = false
+        pendingCorrection = nil
         workflowStatus = nil
         cancelLocalAction()
         overlay.model.hideCursor()
@@ -1189,6 +1224,7 @@ final class AppState: ObservableObject {
     // MARK: - Task bookkeeping
 
     func taskUpdated(_ t: TaskUpdated) {
+        if t.state == "active" { awaitingTaskStart = false }
         TaskBook.update(t, session: brainSession, mode: effectiveMode.rawValue, in: &tasks)
         // Task ids restart with each brain session; this set is cleared on connect.
         if MemoryPolicy.remembers(t, memoryOn: companion.memoryEnabled, firstRun: forcedMode != nil),

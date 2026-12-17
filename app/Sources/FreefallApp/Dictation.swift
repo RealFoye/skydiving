@@ -37,8 +37,18 @@ extension AppState {
             voiceError(tr("模型服务还没连接，请连接后再按住说话。", "Wait for a connection, then hold the talk keys again."))
             return
         }
-        session?.resumeInput()
         let id = UUID()
+        dictationIsCorrection = activeDesktopTask || pendingCorrection != nil || !pendingText.isEmpty
+        if dictationIsCorrection {
+            pendingText.removeAll()
+            awaitingTaskStart = false
+            session?.interruptForDictation(id)
+            guard macMandarin || session?.reviewsDictation == true else {
+                dictationIsCorrection = false
+                voiceError(tr("已请求停止。当前服务不支持核对插话，请改用键盘。", "Stop requested. Use the keyboard to correct this task with this service."))
+                return
+            }
+        } else { session?.resumeInput() }
         dictationID = id
         dictationPointer = nil
         talkTrigger = trigger
@@ -137,6 +147,8 @@ extension AppState {
               let clip = result.dictation_id, let point = dictationPointer,
               finishRemoteDictation(clip) else { return }
         if result.stopped == true {
+            dictationIsCorrection = false
+            pendingCorrection = nil
             overlay.model.set(state: .paused, text: tr("已停止", "Stopped"))
             return
         }
@@ -155,6 +167,8 @@ extension AppState {
     }
 
     func submitTranscript(_ words: String, pointer: ClientState.Point? = nil) {
+        let interrupted = dictationIsCorrection
+        dictationIsCorrection = false
         let text = words.trimmingCharacters(in: .whitespacesAndNewlines)
         let key = text.trimmingCharacters(in: .punctuationCharacters).lowercased()
         guard key.rangeOfCharacter(from: .alphanumerics) != nil else {
@@ -172,6 +186,10 @@ extension AppState {
         }
         guard disclosureAccepted, !live else {
             voiceError(tr("共享设置已变更，未发送这次语音。", "Sharing changed. Your request was discarded."))
+            return
+        }
+        if interrupted {
+            holdCorrection(text, alreadyStopped: true)
             return
         }
         voiceFeedback = tr("识别结果 · ", "Heard · ") + text
@@ -195,6 +213,7 @@ extension AppState {
     /// on cancellation: that would turn a partial recording into a command.
     func cancelDictation(notify: Bool = true) {
         guard dictationID != nil else { return }
+        dictationIsCorrection = false
         let streaming = (listening && activeClip == nil) || dictationPointer != nil
         dictationPointer = nil
         dictationID = nil

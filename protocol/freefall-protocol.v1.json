@@ -23,7 +23,7 @@
   },
   "x-modes": ["dry-run", "background", "drive", "guide"],
   "x-default-mode": "dry-run",
-  "x-capabilities": ["ax.query", "ax.elements", "live", "voice.out", "draw", "draw.visible", "dictation.review"],
+  "x-capabilities": ["ax.query", "ax.elements", "live", "voice.out", "draw", "draw.visible", "dictation.review", "writing.draft"],
   "x-client-errors": ["stale_target", "no_frame_mapping", "no_target_app", "off_target_window", "off_target_element", "element_disabled", "bad_command", "draw_limit", "draw_secure_field", "draw_paused"],
   "x-observed-via": ["ax-press", "ax-focus", "ax-insert", "ax-value", "ax-confirm", "pid-events", "hid-events", "dry-run", "noop", "overlay"],
   "x-draw": {
@@ -71,7 +71,7 @@
       "additionalProperties": false,
       "properties": {
         "type": {"enum": [
-          "session.create", "input.text.append", "input.audio.end", "computer.command.results", "computer.input.nack",
+          "session.create", "writing.request", "writing.result", "input.text.append", "input.audio.end", "computer.command.results", "computer.input.nack",
           "task.activate", "task.dismiss", "task.finish", "confirm.reply", "client.state", "media.frame.meta",
           "live.start", "live.stop", "ax.result", "ax.elements", "memory.set", "answer.insert", "draw.event",
           "session.created", "computer.label.updated", "computer.commands", "computer.safety.started",
@@ -85,6 +85,8 @@
       },
       "allOf": [
         {"if": {"properties": {"type": {"const": "session.create"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/SessionCreate"}}}},
+        {"if": {"properties": {"type": {"const": "writing.request"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/WritingRequest"}}}},
+        {"if": {"properties": {"type": {"const": "writing.result"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/WritingResult"}}}},
         {"if": {"properties": {"type": {"const": "input.text.append"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/InputTextAppend"}}}},
         {"if": {"properties": {"type": {"const": "input.audio.end"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/InputAudioEnd"}}}},
         {"if": {"properties": {"type": {"const": "computer.command.results"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/CommandResults"}}}},
@@ -176,6 +178,22 @@
         "origin": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}
       },
       "examples": [{"id": 1, "width_pt": 1920, "height_pt": 1080, "scale": 1.25, "origin": [-1920, 0]}]
+    },
+    "WritingRequest": {
+      "x-events": ["writing.request"], "x-direction": "client-to-brain", "x-swift": "WritingRequest",
+      "description": "Negotiated writing.draft. Compose text from the instruction only. No desktop actions.",
+      "type": "object", "required": ["request_id", "instruction"], "additionalProperties": false,
+      "properties": {"request_id": {"$ref": "#/$defs/DictationID"}, "instruction": {"type": "string", "minLength": 1, "maxLength": 2000}},
+      "examples": [{"request_id": "draft-1", "instruction": "Write a short invitation"}]
+    },
+    "WritingResult": {
+      "x-events": ["writing.result"], "x-direction": "brain-to-client", "x-swift": "WritingResult",
+      "description": "Inert draft for review, never a task or a command. Discard stale replies.",
+      "type": "object", "required": ["request_id"], "additionalProperties": false,
+      "oneOf": [{"required": ["text"]}, {"required": ["problem"]}],
+      "properties": {"request_id": {"$ref": "#/$defs/DictationID"}, "text": {"type": "string", "minLength": 1, "maxLength": 8000},
+                     "problem": {"enum": ["busy", "timeout", "failed"]}},
+      "examples": [{"request_id": "draft-1", "text": "Please join us!"}, {"request_id": "draft-2", "problem": "busy"}]
     },
     "InputTextAppend": {
       "x-events": ["input.text.append"], "x-direction": "client-to-brain", "x-swift": "InputTextAppend",
@@ -347,6 +365,7 @@
         "brain": {"type": "string"},
         "provider": {"type": ["string", "null"]},
         "decider": {"type": ["string", "null"]},
+        "writing_draft": {"type": "boolean"},
         "dictation_review": {"type": "boolean"},
         "voice_local": {"type": "boolean", "description": "speech-to-text runs on this Mac (whisper-local); Live is refused"}
       },

@@ -12,6 +12,7 @@ public struct SessionConfig {
     public var captureMode: CaptureMode = .defaultMode
     /// Ask before sending, deleting, paying or entering credentials. Off: never ask.
     public var confirmations = true
+    public var writingDrafts = false
     public var reviewDictation = false
     /// How long the confirmation pill waits before answering no. The brain's
     /// countdown is a backstop (it keeps the request open longer); Settings
@@ -94,6 +95,7 @@ public struct SessionEvents {
     public var frame: (CapturedFrame) -> Void = { _ in }
     public var liveState: (LiveState) -> Void = { _ in }
     public var liveTranscript: (LiveTranscript) -> Void = { _ in }
+    public var writing: (WritingResult) -> Void = { _ in }
     public var dictation: (LiveTranscript) -> Void = { _ in }
     public var liveActivity: (LiveActivity) -> Void = { _ in }
     public var axQuery: (AXQuery, Int, Double) -> Void = { _, _, _ in }  // (query, elements, ms)
@@ -118,6 +120,7 @@ public final class ClientSession {
     public let connection: BrainConnection
     public let overlay: OverlayController?
     public private(set) var sessionID: String?
+    public private(set) var supportsWriting = false
     public private(set) var reviewsDictation = false
     public private(set) var busy = false
     public private(set) var stopped = false
@@ -215,6 +218,7 @@ public final class ClientSession {
     /// What this client tells the brain it can do.
     var capabilities: [String] {
         var c = Freefall.capabilities
+        if config.writingDrafts { c.append("writing.draft") }
         if config.reviewDictation { c.append("dictation.review") }
         if overlay != nil {
             c.append("draw")
@@ -399,7 +403,18 @@ public final class ClientSession {
         connection.send(Envelope(type: type, session: sessionID, ts: clock.now(), data: data))
     }
 
+    private var correctionClip: String?
+
+    /// Allow one reviewed transcription without re-enabling the old turn's
+    /// desktop commands. The ordered escape precedes the new audio stream.
+    public func interruptForDictation(_ id: UUID) {
+        userStop()
+        correctionClip = id.uuidString
+        tap?.resetKillSwitch()
+    }
+
     public func resumeInput() {
+        correctionClip = nil
         stopped = false
         tap?.resetKillSwitch()
     }
@@ -409,6 +424,13 @@ public final class ClientSession {
     public func sendText(_ text: String, replay: Bool = false, pointer: ClientState.Point? = nil) {
         resumeInput()
         send(EventType.inputTextAppend, InputTextAppend(text: text, replay: replay ? true : nil, pointer: pointer))
+    }
+
+    public func requestWriting(_ request: WritingRequest) -> Bool {
+        guard supportsWriting else { return false }
+        resumeInput()
+        send(EventType.writingRequest, request)
+        return true
     }
 
     public func sendAudio(_ chunk: Data, seq: UInt32) {
@@ -469,8 +491,7 @@ public final class ClientSession {
     /// Start the always-on live session (voice + screen). Audio then goes to
     /// the live model continuously via `sendAudio`; no `endAudio` needed.
     public func startLive(provider: String? = nil) {
-        stopped = false
-        tap?.resetKillSwitch()
+        resumeInput()
         send(EventType.liveStart, LiveStart(provider: provider, speak: speakLive))
     }
 
@@ -677,12 +698,24 @@ public final class ClientSession {
     // MARK: - Incoming
 
     func handle(_ env: Envelope) {
+        if stopped {
+            switch env.type {
+            case EventType.commands, EventType.confirmRequest, EventType.inkDraw, EventType.say, EventType.axQuery:
+                return  // In transit before Escape. Never post, confirm or speak a superseded turn.
+            default: break  // Still consume task completion, pause and correlated transcription.
+            }
+        }
         switch env.type {
         case EventType.sessionCreated:
             if let c = try? env.payload(SessionCreated.self) {
                 sessionID = c.session
+                supportsWriting = config.writingDrafts && c.writing_draft == true
                 reviewsDictation = config.reviewDictation && c.dictation_review == true
                 events.connected(c)
+            }
+        case EventType.writingResult:
+            if supportsWriting, !stopped, let result = try? env.payload(WritingResult.self) {
+                events.writing(result)
             }
         case EventType.labelUpdated:
             if let l = try? env.payload(LabelUpdated.self) {
@@ -755,7 +788,7 @@ public final class ClientSession {
         case EventType.liveTranscript:
             if let t = try? env.payload(LiveTranscript.self) {
                 if t.dictation_id != nil {
-                    if reviewsDictation && !stopped && t.final == true && t.role == "user" { events.dictation(t) }
+                    if reviewsDictation && (!stopped || correctionClip == t.dictation_id) && t.final == true && t.role == "user" { events.dictation(t) }
                     return
                 }
                 if t.role == "user" { overlay?.model.transcript(t.text) } else { overlay?.model.say(t.text) }
@@ -772,7 +805,7 @@ public final class ClientSession {
         case EventType.error:
             if let e = try? env.payload(ErrorEvent.self) {
                 if e.dictation_id != nil {
-                    if reviewsDictation && !stopped { events.error(e) }
+                    if reviewsDictation && (!stopped || correctionClip == e.dictation_id) { events.error(e) }
                     return
                 }
                 if e.code == "insert" || e.code == "bad_event" { insertPending = false }  // that Insert will not come down
@@ -1187,6 +1220,7 @@ public final class ClientSession {
         queue.removeAll()
         insertPending = false
         if scope == .escape {
+            correctionClip = nil
             events.cancelDictation(false) // this halt already sends an escape
             voice.flush()
             escapePressed()

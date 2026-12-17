@@ -35,7 +35,7 @@ from ..redact import redact
 from ..safety.delivery import Delivery
 from ..tasks import TaskStore
 from ..elements import ElementStore
-from ..types import Frame
+from ..types import Frame, Message
 from .dispatch import DryRunOnly, SessionBrain, WireGate, WireSink, scripted
 
 HEADER = struct.Struct(">BdI")
@@ -349,6 +349,7 @@ class Session:
             # Speech-to-text runs on this Mac (whisper-local): the app says
             # "your voice stays on this Mac" only when its brain reports this.
             voice_local=voice_stays_local(self.cfg),
+            **({"writing_draft": True} if "writing.draft" in self.capabilities else {}),
             **({"dictation_review": True} if "dictation.review" in self.capabilities else {}),
         )
         await self.emit("computer.label.updated", label=self.status)
@@ -474,6 +475,33 @@ class Session:
             self.last_error = f"{type(exc).__name__}: {exc}"[:300]  # local only, for logs and benches
             await self.emit("error", code="audio", message="Cannot transcribe or start task", **reply)
 
+    async def compose(self, request, instruction):
+        """Plain document text only. No planner, screen, history, tools or task events."""
+        try:
+            async with asyncio.timeout(45):
+                model = get_provider(self.cfg.provider, self.cfg)
+                prompt = ("Write only the requested document body in the user's language. "
+                          "No preamble, markdown fences or descriptions of actions. "
+                          "Never operate apps or claim to have saved or sent anything. "
+                          "Use placeholders for missing facts. Keep it concise, under 3000 characters.")
+                body = ""
+                async for piece in model.stream([Message("system", prompt), Message("user", instruction)],
+                                                images=(), tools=(), max_tokens=4096):
+                    body += piece
+                    if len(body) > 8000:
+                        raise ValueError("oversized draft")
+                body = body.strip()
+                if not body or any(ord(c) < 32 and c not in "\n\r\t" for c in body):
+                    raise ValueError("invalid draft")
+                body.encode("utf-8")
+                result = {"text": body}
+        except TimeoutError:
+            result = {"problem": "timeout"}
+        except Exception:
+            # Provider exceptions can contain the user's prompt and credentials.
+            result = {"problem": "failed"}
+        await self.emit("writing.result", request_id=request, **result)
+
     async def receive(self, msg):
         if isinstance(msg, bytes):
             self.media(msg)
@@ -529,6 +557,17 @@ class Session:
                     self.request_pointer = _point(d.get("pointer"))
                 self.transcription = asyncio.create_task(self.listen(bytes(self.audio), clip))
                 self.audio.clear()
+            case "writing.request":
+                request, instruction = d.get("request_id"), d.get("instruction")
+                if ("writing.draft" not in self.capabilities or set(d) != {"request_id", "instruction"}
+                        or not isinstance(request, str) or not 1 <= len(request) <= 64
+                        or not request.isascii() or not request.replace("-", "").isalnum()
+                        or not isinstance(instruction, str) or not instruction.strip() or len(instruction) > 2000):
+                    raise ValueError("invalid writing request")
+                if self.turn_busy() or self.live is not None:
+                    await self.emit("writing.result", request_id=request, problem="busy")
+                else:
+                    self.job = asyncio.create_task(self.compose(request, instruction))
             case "input.text.append":
                 self.request_pointer = _point(d.get("pointer"))
                 replay = d.get("replay", False)
@@ -800,6 +839,8 @@ class Session:
             b.cfg.native_pen = True
             b.cfg.early_done_threshold = None
         workflow = direct and compound(text)
+        if b.cfg.native_pen and not workflow:
+            b.cfg.max_turns = self.cfg.drawing_turns
         self.job = asyncio.create_task(self.plan(b, t, workflow=workflow))
         return self.describe(t)
 
@@ -818,9 +859,13 @@ class Session:
                 self.planning = b
                 try:
                     if workflow:
+                        # Fixed phase names, numeric counters only. No text, app names or screenshots.
+                        def timing(phase, index, ms):
+                            log(f"workflow step={index} phase={phase} ms={ms}")
+
                         result = await run_workflow(self, b, t,
                                                     lambda: get_provider(self.cfg.provider, self.cfg),
-                                                    lambda: self.brain(planning=True))
+                                                    lambda: self.brain(planning=True), timing=timing)
                     else:
                         result = await b.run(t.title)
                 finally:
@@ -842,6 +887,9 @@ class Session:
             # "asked": the model put a question to the user (spoken as a say
             # line); the user answers with a new request. Not a failure.
             if result.status in ("done", "asked"):
+                if result.status == "asked" and getattr(b.cfg, "native_pen", False):
+                    # Preserve the question, but do not mark a partial drawing as complete.
+                    self.stopped.add(t.id)
                 self.tasks.note(result.summary or result.status, t.id)
             else:
                 message = failure_message(result)

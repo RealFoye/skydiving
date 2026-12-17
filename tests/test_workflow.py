@@ -69,6 +69,30 @@ def test_newly_ready_step_does_not_wait_for_an_unrelated_sibling():
     asyncio.run(run())
 
 
+def test_long_chain_starts_even_when_three_unrelated_leaves_would_block_all_slots():
+    async def run():
+        start = []
+        release = asyncio.Event()
+
+        async def work(i, step, inputs):
+            start.append(i)
+            if i <= 3:
+                await release.wait()
+            elif i == 5:
+                assert inputs == {4: "4"}
+            elif i == 6:
+                assert inputs == {5: "5"}
+                release.set()
+            return RunResult("done", str(i))
+
+        steps = [Step("independent", "think", ())] * 3 + [
+            Step("collect", "read", ()), Step("transform", "think", (4,)), Step("format", "think", (5,))]
+        result = await asyncio.wait_for(schedule(steps, work), 2)
+        assert set(start[:3]) == {1, 2, 4} and start.index(6) < start.index(3)
+        assert result.summary == "1\n2\n3\n6"
+    asyncio.run(run())
+
+
 def test_shared_screen_barriers_and_concurrency_limit():
     async def run():
         active = set()
@@ -125,7 +149,7 @@ def test_missing_or_uncertain_result_stops_dependents_and_cancels_pending_work(r
 
 
 @pytest.mark.parametrize("platform", ["macos", "windows"])
-def test_real_session_routes_parallel_analysis_and_keeps_data_out_of_commands(monkeypatch, platform):
+def test_real_session_routes_parallel_analysis_and_keeps_data_out_of_commands(monkeypatch, platform, capsys):
     as_brain_host(monkeypatch, platform)
     async def run():
         ws = FakeWS()
@@ -151,6 +175,11 @@ def test_real_session_routes_parallel_analysis_and_keeps_data_out_of_commands(mo
         merge = json.loads(providers[-1].calls[0]["messages"][-1].content)
         assert merge["inputs"] == {"1": values[0], "2": values[1]}
         assert any(ev["data"].get("detail") == "steps:0/3/2" for ev in ws.text)
+        import re
+        logs = [line for line in capsys.readouterr().err.splitlines() if line.startswith("workflow ")]
+        assert all(re.fullmatch(r"workflow step=[0-3] phase=[a-z_]+ ms=\d+", line) for line in logs)
+        assert sorted(line.split()[2] for line in logs) == [
+            "phase=plan", "phase=read", "phase=schedule", "phase=think", "phase=think", "phase=wait_initial"]
     asyncio.run(run())
 
 
@@ -176,7 +205,15 @@ def test_action_depends_on_observed_result_no_replay_on_stale_view(state):
 
         b.run = AsyncMock(side_effect=execute)
         p = FakeProvider(script=['{"ok":true,"value":"summary"}', '{"ok":true,"value":"title"}'])
-        final = await run_workflow(s, b, task, lambda: p, lambda: pytest.fail("replayed"))
+        metrics = []
+        final = await run_workflow(s, b, task, lambda: p, lambda: pytest.fail("replayed"),
+                                   timing=lambda phase, step, ms: metrics.append((phase, step, ms)))
+        phases = [phase for phase, _, _ in metrics]
+        assert all(ms >= 0 for _, _, ms in metrics)
+        if state == "ok":
+            assert phases == ["plan", "act", "wait_update", "think", "wait_initial", "read", "schedule"]
+        if state == "stale":
+            assert phases == ["plan", "act", "wait_update", "schedule"]
         b.run.assert_awaited_once_with(task.title if state == "bad-plan" else items[0]["text"])
         if state == "ok":
             assert final.summary == "title"
@@ -600,3 +637,182 @@ def test_pen_guard_stops_before_dispatch_on_changed_target(monkeypatch, change):
             s.stopping = False
             await s.close()
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("case", [
+    "progress", "english", "partial_done", "question", "blocked", "no_progress", "stale",
+    "popup", "switch", "held", "duplicate", "new_note", "no_ink", "explicit_limit", "stop",
+    "false_done", "blocked_done", "no_last_ink", "late_switch", "no_ack", "delayed_frame",
+])
+def test_drawing_continues_only_after_verified_progress(monkeypatch, case):
+    """Offline reproduction: 3 setup turns, a stale first move, 6 pen
+    releases, then a progress report on turn 6. No real apps or input."""
+    from io import BytesIO
+    from PIL import Image, ImageDraw
+    from freefall.config import load_config
+    from freefall.decide.fake import FakeDecider
+
+    as_brain_host(monkeypatch, "macos")
+    progress = 'say "已画出部分笔画，但图案尚未完成。"'
+    partial = {
+        "question": 'say "还没画完，要继续吗？"',
+        "blocked": 'say "还没画完，请先重新选择画笔。"',
+        "blocked_done": 'done "还没画完，请先选择画笔。"',
+        "english": 'say "The drawing is not finished yet."',
+        "partial_done": 'done "只画了部分，还没画完。"',
+    }.get(case, progress)
+    batch = "\n".join("penpath " + " ".join(f"{x} {y}" for x, y in path) for path in PIG_PATHS)
+    next_line = {
+        "duplicate": batch.splitlines()[0],
+        "new_note": "press cmd+n",
+        "no_progress": progress,
+        "false_done": 'done "画好了"',
+    }.get(case, "penpath 92 132 120 140 148 132")
+    script = ['open "Notes"', "press cmd+n", "click 20 20", "penpath 18 20 26 20",
+              batch, partial, next_line, 'done "画好并已检查"']
+
+    async def run():
+        ws = FakeWS()
+        cfg = Config(provider="offline-test", decider="fake", app_response_timeout_s=0.01)
+        if case == "explicit_limit":
+            cfg = load_config(overrides={"provider": "offline-test", "decider": "fake",
+                                         "app_response_timeout_s": 0.01, "max_turns": 6})
+        s = Session(cfg, ws)
+        await s.create(dict(mode="drive", drive_consent=True, modes=["drive"], platform="macos"))
+        s.state["frontmost_app"] = "Notes"
+        provider = FakeProvider(script=script)
+        monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: provider)
+        monkeypatch.setattr("freefall.server.session.get_decider", lambda *_: FakeDecider({"risk": 0, "step_done": 1}))
+        if case == "late_switch":
+            original = provider.stream
+
+            async def switched(*args, **kwargs):
+                async for part in original(*args, **kwargs):
+                    if len(provider.calls) == 7:
+                        s.state["frontmost_app"] = "Other"
+                    yield part
+
+            provider.stream = switched
+        seq = 0
+        canvas = Image.new("RGB", (240, 170), "white")
+        ink = ImageDraw.Draw(canvas)
+
+        def capture():
+            nonlocal seq
+            seq += 1
+            buf = BytesIO()
+            canvas.save(buf, "JPEG")
+            s.media(HEADER.pack(1, 0.5, seq) + buf.getvalue())
+
+        capture()
+        sent, lines, releases = [], [], 0
+        # The delayed case publishes the first post-release frame only
+        # when the planner actually waits for it, independent of CPU load.
+        wait_for = s.ring.wait_for
+        delivered = False
+
+        async def delayed_frame(predicate, *args, **kwargs):
+            nonlocal delivered
+            if not delivered and lines and lines[-1] == partial:
+                delivered = True
+                capture()
+            return await wait_for(predicate, *args, **kwargs)
+
+        if case == "delayed_frame":
+            monkeypatch.setattr(s.ring, "wait_for", delayed_frame)
+        await s.start("在备忘录用画笔手绘一幅图", user=True)
+        try:
+            async with asyncio.timeout(5):
+                while True:
+                    ev = await ws.queue.get()
+                    d = ev["data"]
+                    if ev["type"] == "computer.commands":
+                        cmd, = d["cmds"]
+                        line = cmd["line"]
+                        lines.append(line)
+                        refused = line == "move 18 20"
+                        reply = dict(cmd_id=cmd["cmd_id"], ok=not refused, at=1.0)
+                        if refused:
+                            reply["error"] = "stale_target"
+                            capture()
+                        if line == "release mouse":
+                            releases += 1
+                            if case == "no_ack" and releases == 6:
+                                reply.update(ok=False, error="no acknowledgement")
+                            if case != "no_ink" and not (case == "no_last_ink" and releases > 6):
+                                path = PIG_PATHS[releases - 1] if releases <= 6 else ((92, 132), (120, 140), (148, 132))
+                                ink.line(path, width=3, fill="black")
+                            if case != "stale" and releases < 6:
+                                capture()
+                        if line == 'done "画好并已检查"':
+                            capture()
+                        if line == partial:
+                            if case not in ("stale", "delayed_frame"):
+                                capture()
+                            if case == "switch":
+                                s.state["frontmost_app"] = "Other"
+                            if case == "held":
+                                s.state["held"] = ["mouse_left"]
+                            if case == "popup":
+                                ink.rectangle((65, 65, 190, 124), fill="gray")
+                                capture()
+                            if case == "stop":
+                                await s.stop()
+                                break
+                        await client_says(s, "computer.command.results", sent, results=[reply])
+                    if d.get("label") == "Listening" and lines:
+                        break
+                if case != "stop":
+                    await s.job
+            updates = [ev["data"] for ev in ws.text if ev["type"] == "task.updated"]
+            assert lines.count("press cmd+n") == 1
+            assert lines.count("hold mouse left") == releases - int(case == "no_ack")
+            assert lines.count("move 67 54") == 2  # both ends of the outline, never redrawn
+            if case in ("progress", "english", "partial_done", "delayed_frame"):
+                assert releases == 7
+                assert len(provider.calls) == 8
+                assert "6 acknowledged" in provider.calls[6]["messages"][1].content
+                assert updates[-1]["state"] == "done"
+                assert not any(ev["type"] == "error" for ev in ws.text)
+            else:
+                assert releases == (7 if case in ("no_last_ink", "no_ack") else 6)
+                assert updates[-1]["state"] == "stopped"
+                expected = 7 if case in ("no_progress", "duplicate", "new_note", "false_done", "late_switch") else 6
+                assert len(provider.calls) == {"no_last_ink": 8, "no_ack": 5}.get(case, expected)
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+def test_drawing_budget_keeps_explicit_limits_even_if_six(tmp_path, monkeypatch):
+    from freefall.config import load_config
+
+    monkeypatch.delenv("FREEFALL_MAX_TURNS", raising=False)
+    path = tmp_path / "config.toml"
+    path.write_text("", encoding="utf-8")
+    assert load_config(path).max_turns == 6
+    assert load_config(path).drawing_turns == 10
+    assert load_config(path, {"max_turns": 4}).drawing_turns == 4
+    assert load_config(path, {"max_turns": 6}).drawing_turns == 6
+    monkeypatch.setenv("FREEFALL_MAX_TURNS", "6")
+    assert load_config(path).drawing_turns == 6
+    monkeypatch.delenv("FREEFALL_MAX_TURNS")
+    path.write_text("max-turns = 6\n", encoding="utf-8")
+    assert load_config(path).drawing_turns == 6
+
+
+def test_a_drawing_never_restarts_on_repeated_progress(monkeypatch):
+    from freefall.server.pen import PenProgress
+
+    pen = PenProgress()
+    monkeypatch.setattr(pen, "visible", lambda _: True)
+    assert not pen.request(None)
+    for i in range(3):
+        pen.paths.add(((10, i), (50, i)))
+        assert pen.request(None) == (i < 2)
+        assert not pen.request(None)
+    reversed_path = LineParser(width=128, height=96, native_pen=True).feed("penpath 50 1 10 1\n")
+    assert not pen.allows(reversed_path[0])
+    assert not pen.allows(parse_line("click 30 30"))
+    assert not pen.allows(parse_line("press cmd+n"))

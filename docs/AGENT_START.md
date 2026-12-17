@@ -138,9 +138,9 @@ open -g -n -W "$PWD/app/build/Skydiving.app" --args --self-test "$out"
 cat "$out/result.json"
 ```
 
-确认 `ok`、`disclosure_gate_held` 为 `true`，`demo` 为 `done`，`planned_steps` 大于 0，`brain_executable` 位于本次安装的 `.venv`。检查 `meeting.docx` 与 `pig.png`。结果包含本机路径，请勿直接上传。
+确认 `ok`、`disclosure_gate_held` 为 `true`，`demo` 为 `done`，`planned_steps` 大于 0，`brain_executable` 位于本次安装的 `.venv`。检查 `meeting.docx`、`meeting.txt` 与 `pig.png`。结果包含本机路径，请勿直接上传。
 
-Look for `ok: true`, `demo: done`, a positive step count, a local interpreter and the three `local_workflows`. Keep the receipt private because it includes local paths.
+Look for `ok: true`, `demo: done`, a positive step count, a local interpreter and all six `local_workflows` (DOCX, PNG, message draft, UTF-8 text, draft guard and interruption review). Keep the receipt private because it includes local paths.
 
 ## 使用提示 · Using this build
 

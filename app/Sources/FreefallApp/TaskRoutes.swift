@@ -66,12 +66,16 @@ struct ChatDraft: Equatable {
 }
 
 struct DocumentDraft: Equatable {
-    enum Kind { case newWord, existingBlankWord, notesDrawing }
+    enum Kind { case newWord, newText, existingBlankWord, notesDrawing }
     var kind: Kind
     var body: String
 
+    var instruction: String? = nil
+
     static func parse(_ text: String) -> Self? {
         guard text.count <= 2000 else { return nil }
+        if let match = writing(text) { return match }
+        guard !RequestRouting.compound(text) else { return nil }
         let insert = text.range(of: #"(?:输入|写入|写下|写上|内容是|内容为|打上|键入)"#, options: .regularExpression)
         let command = text[..<(insert?.lowerBound ?? text.endIndex)].lowercased()
         guard !["不要", "别帮", "别打开", "发送", "删除", "发给"].contains(where: command.contains),
@@ -82,6 +86,10 @@ struct DocumentDraft: Equatable {
         guard command.range(of: #"(?<![a-z])(?:word(?![a-z])|(?:沃德|ward)\s*文档)"#, options: .regularExpression) != nil else { return nil }
         let new = ["新建", "新开", "新的", "创建", "打开一个"].contains(where: command.contains)
         guard new || insert != nil else { return nil }
+        // Don't turn a request for composed text or a later operation into a blank document.
+        if insert == nil && command.range(of: #"写|起草|生成|拟|查找|打印|保存|转发|如果|别|取消"#, options: .regularExpression) != nil {
+            return nil
+        }
         var body = insert.map { String(text[$0.upperBound...]) } ?? ""
         body = body.trimmingCharacters(in: CharacterSet(charactersIn: " ，,：:。"))
         body = body.replacingOccurrences(of: #"(?:这几个字|这几个文字|这些字|这句话)$"#, with: "", options: .regularExpression)
@@ -103,7 +111,6 @@ extension AppState {
     func routeDraft(_ text: String) -> Bool {
         guard effectiveMode != .guide, demo != .running else { return false }
         guard !writeLocked || !hasDraft else { return true }
-        guard !RequestRouting.compound(text) else { return false }
         if let doc = DocumentDraft.parse(text) {
             // In Take over, native drawing is a real desktop task. An
             // attachment remains available by explicitly asking for a PNG.
@@ -137,7 +144,7 @@ extension AppState {
             return tr("仅预览。要执行，请选后台或接管并使用非演示模型。", "Preview only. Select Background or Take over and a non-demo model.")
         }
         if captureMode == .app {
-            let names = ["com.microsoft.Word": ["microsoft word", "word"], "com.apple.Notes": ["备忘录", "notes"],
+            let names = [NativeDocument.textApp: ["文本编辑", "文本编辑器", "textedit"], "com.microsoft.Word": ["microsoft word", "word"], "com.apple.Notes": ["备忘录", "notes"],
                          "com.tencent.xinWeChat": ["微信", "wechat"], "com.tencent.qq": ["qq", "腾讯qq"]]
             guard let target = sharedApp, names[app]?.contains(target.lowercased()) == true else {
                 return tr("私密模式限制了目标应用。请先检查分享范围。", "Private mode limits the target. Check the selected app.")
@@ -150,7 +157,7 @@ extension AppState {
         return nil
     }
 
-    func beginLocal(_ label: String) -> UUID {
+    func beginLocal(_ label: String, showCursor: Bool = true) -> UUID {
         localStarted = .now
         writeReadyMS = nil
         localElapsedMS = nil
@@ -159,7 +166,7 @@ extension AppState {
         localBusy = true
         overlay.model.onStop = { [weak self] in self?.stop() }
         overlay.model.set(state: .working, text: label)
-        overlay.model.indicateAction()
+        if showCursor { overlay.model.indicateAction() }
         return localTicket
     }
 
@@ -175,7 +182,7 @@ extension AppState {
         if let chatDraft {
             matches = app == chatDraft.channel.bundle && chatDraft.valid && !requiresNameChoice
         } else if let documentDraft {
-            matches = app == (documentDraft.kind == .notesDrawing ? NativeDocument.notesApp : NativeDocument.wordApp)
+            matches = app == documentDraft.bundle && documentDraft.instruction == nil
         } else { return false }
         guard matches, localBusy, localTicket == ticket, review == reviewVersion,
               localDenial(for: app, continuing: true) == nil else { return false }
@@ -281,8 +288,12 @@ struct DraftEditor: View {
                         Text(tr("要用原生画笔，请切换到接管模式后再说一次，绘制时会使用鼠标。也可以把这张静态插图放入新备忘录，笔画不可编辑。", "For pen strokes, ask again in Take over mode. Drawing uses your pointer. You can also insert this static image into a new note."))
                             .font(T.body).fixedSize(horizontal: false, vertical: true)
                     }
+                } else if let instruction = doc.wrappedValue.instruction {
+                    Text(instruction).font(T.body).lineLimit(4)
+                    Text(tr("只把写作要求交给模型。正文经你核对后再写入。", "Only the writing request goes to the model. Review the draft before writing.")).font(T.caption)
                 } else {
-                    Text(doc.wrappedValue.kind == .newWord ? tr("Word · 新建文档", "Word · New document") : tr("Word · 只写入当前空白文档", "Word · Current blank document only")).font(T.headline)
+                    Text(doc.wrappedValue.kind == .newText ? tr("文本编辑 · 新建纯文本", "TextEdit · New text file") :
+                         doc.wrappedValue.kind == .newWord ? tr("Word · 新建文档", "Word · New document") : tr("Word · 只写入当前空白文档", "Word · Current blank document only")).font(T.headline)
                     TextField(tr("输入正文，留空可新建空白文档", "Document text, or leave blank for a new file"), text: doc.body, axis: .vertical).lineLimit(1...4)
                 }
                 let existing = doc.wrappedValue.kind == .existingBlankWord
@@ -291,10 +302,14 @@ struct DraftEditor: View {
                     Text(target.name).font(T.headline).lineLimit(2).truncationMode(.middle)
                     Text(target.fullName).lineLimit(2).truncationMode(.middle).font(T.caption).textSelection(.enabled)
                 }
-                let action = doc.wrappedValue.kind == .notesDrawing ? tr("插入新备忘录", "Insert in new note") :
+                let compose = doc.wrappedValue.instruction != nil
+                let action = compose ? tr("重新生成正文", "Retry drafting") :
+                    doc.wrappedValue.kind == .newText ? tr("创建并用文本编辑打开", "Create and open in TextEdit") :
+                    doc.wrappedValue.kind == .notesDrawing ? tr("插入新备忘录", "Insert in new note") :
                     doc.wrappedValue.kind == .newWord ? tr("创建并打开 Word 文档", "Create and open in Word") : state.wordTarget == nil ? tr("核对当前空白文档", "Check blank document") : tr("写入已核对的文档", "Write to checked document")
-                actions(title: action, disabled: doc.wrappedValue.kind == .existingBlankWord && doc.wrappedValue.body.isEmpty) {
-                    if existing && state.wordTarget == nil { state.reviewBlankWord() }
+                actions(title: action, disabled: !compose && existing && doc.wrappedValue.body.isEmpty) {
+                    if compose { state.startWriting() }
+                    else if existing && state.wordTarget == nil { state.reviewBlankWord() }
                     else { state.createDocument(doc.wrappedValue) }
                 }
             }

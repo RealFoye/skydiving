@@ -4,7 +4,8 @@ import base64
 import uuid
 from io import BytesIO
 
-from PIL import Image, ImageChops, ImageDraw
+from PIL import Image
+from .pen import PenProgress, PenStroke, needs_user, unfinished_drawing
 from .. import draw
 from ..act.quartz import DryRunBackend
 from ..act.executor import Executor, ExecResult
@@ -73,54 +74,6 @@ def stale(cmd, frame, latest, now):
             return im.crop(box).tobytes()
 
     return pixels(frame) != pixels(latest)
-
-
-class PenStroke:
-    """Validate the next move against the planner's view, allowing only
-    already acknowledged ink from adjacent penpaths in this turn."""
-
-    def __init__(self, path, frame, front, now, previous=()):
-        self.path, self.frame, self.front, self.start = path, frame, front, now
-        self.previous = previous
-        self.index = 1
-        self.released = False
-        self.checked = None
-
-    def matches(self, latest, front, now, *, starting=False):
-        if (latest is None or now - self.start > 1.5 or self.front != front
-                or any(self.frame.meta.get(k) != latest.meta.get(k) for k in ("windows", "region", "scale", "display"))
-                or (self.frame.width, self.frame.height) != (latest.width, latest.height)):
-            return False
-        if latest is self.checked or self.frame.jpeg == latest.jpeg:
-            return True
-        xs, ys = zip(*self.path)
-        box = (max(0, min(xs) - 48), max(0, min(ys) - 48),
-               min(self.frame.width, max(xs) + 49), min(self.frame.height, max(ys) + 49))
-        try:
-            with Image.open(BytesIO(self.frame.jpeg)) as a, Image.open(BytesIO(latest.jpeg)) as b:
-                if a.size != b.size or a.size != (self.frame.width, self.frame.height):
-                    return False
-                delta = ImageChops.difference(a.crop(box).convert("RGB"), b.crop(box).convert("RGB"))
-        except (ValueError, OSError):
-            return False
-        # Tolerate JPEG bleed near the actual polyline, never the connecting
-        # distance between two strokes or any not-yet-executed segments.
-        mask = ImageDraw.Draw(delta)
-        paths = self.previous if starting else (*self.previous, self.path[:self.index])
-        for segment in paths:
-            drawn = [(x - box[0], y - box[1]) for x, y in segment]
-            mask.line(drawn, fill=0, width=25)
-            for x, y in drawn:
-                mask.ellipse((x - 12, y - 12, x + 12, y + 12), fill=0)
-        if any(peak > 16 for _, peak in delta.getextrema()):
-            return False
-        self.checked = latest
-        return True
-
-    def accepts(self, command, latest, front, now):
-        return (command.pen_path is self.path and self.index < len(self.path)
-                and (command.args["x"], command.args["y"]) == self.path[self.index]
-                and self.matches(latest, front, now))
 
 
 class WireGate(SafetyGate):
@@ -257,6 +210,7 @@ class WireSink(Executor):
         self.scripted = scripted
         self.clipboard_said = False
         self.pen_stroke = None
+        self.pen_progress = PenProgress()
 
     def sync_held(self):
         """Mirror client.state without treating mouse_left as a keyboard key.
@@ -305,9 +259,13 @@ class WireSink(Executor):
         stroke = self.pen_stroke
         if not cmd.pen_path or s.mode != "drive":
             self.pen_stroke = None
+            if cmd.verb in MUTATING:
+                self.pen_progress.last = None
         elif cmd.verb == "move":
             now = s.clock.now()
             if stroke is None or stroke.released:
+                if self.pen_progress.retries and stroke is None and not self.pen_progress.visible(s):
+                    return ExecResult(cmd, error="stale_target")
                 if (cmd.args["x"], cmd.args["y"]) != cmd.pen_path[0]:
                     return ExecResult(cmd, error="stale_target")
                 previous = ()
@@ -370,7 +328,9 @@ class WireSink(Executor):
                 self.pen_stroke = stroke
             elif cmd.verb == "release":
                 stroke.released = stroke.path is cmd.pen_path and stroke.index == len(stroke.path)
-                if not stroke.released:
+                if stroke.released:
+                    self.pen_progress.record(stroke, s.clock.now())
+                else:
                     self.pen_stroke = None
         if cmd.verb in MUTATING:
             acked = s.clock.now()
@@ -495,7 +455,17 @@ class SessionBrain(Brain):
             el["dialog"] = context
         return el
 
+    def _stop_drawing(self, reason):
+        self._pen_interrupted = True
+        self.killswitch.trigger(f"drawing interrupted ({reason}). Check the canvas for partial strokes.")
+
     async def _dispatch(self, cmd, timing, frame, assessment=None):
+        if self.cfg.native_pen and not self._releasing and not self.executor.pen_progress.allows(cmd):
+            self._not_run(cmd)
+            if assessment:
+                assessment.cancel()
+            self._stop_drawing("repeated stroke or unrelated action during continuation")
+            return
         if cmd.verb == "point" or self.refuses(cmd):
             # Not sent to the client: the pointer lane returns lines, and each
             # one comes back through this method (cmd id, gate, client ack).
@@ -534,9 +504,7 @@ class SessionBrain(Brain):
                     and (self._held_at is not None or (cmd.pen_path and self._pen_released))):
                 # Do not wait for the planner stream or retry a partial line.
                 # Release now. The normal exit cleanup is idempotent.
-                self._pen_interrupted = True
-                why = "target changed" if error == "stale_target" else "pen gesture refused"
-                self.killswitch.trigger(f"drawing interrupted ({why}). Check the canvas for partial strokes.")
+                self._stop_drawing("target changed" if error == "stale_target" else "pen gesture refused")
                 await self._let_go_bounded("drawing interrupted")
             elif error == "stale_target" and not self._releasing:
                 if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
@@ -584,12 +552,55 @@ class SessionBrain(Brain):
                 await self.report(t)
                 t.extra["reported"] = (t.app_response_t, t.feedback_t)
 
+    def _asked(self):
+        return super()._asked() and not (self.cfg.native_pen and self.executor.pen_progress.pending)
+
+    async def _wait_for_pen_frame(self, pen):
+        # _settle waits for a change after mouse-down, possibly before the
+        # final stroke. A progress report can beat the post-release image.
+        if pen.last is None or pen.released_at is None:
+            return False
+        newer = await self.ring.wait_for(
+            lambda f: f.t > pen.released_at and ("scale" not in pen.last.frame.meta or "scale" in f.meta),
+            self.cfg.app_response_timeout_s,
+        )
+        return newer is not None and not self.killswitch.stopped and not self.interrupted.is_set()
+
     async def _turn(self, turn):
         self.executor.pen_stroke = None
+        pen = self.executor.pen_progress
+        pen.pending = False
+        before = len(self.said)
         result = await super()._turn(turn)
-        if self.cfg.native_pen and self._held_at is not None and not self.killswitch.stopped:
-            self._pen_interrupted = True
-            self.killswitch.trigger("incomplete pen gesture. Check the canvas for partial strokes.")
+        if self.cfg.native_pen and not self.killswitch.stopped:
+            # Only a clear statement of partial progress can request another
+            # observation. A genuine question still hands back to the user.
+            statement = self._done_summary
+            if super()._asked() and len(self.said) == before + 1 and not needs_user(self.said[-1]):
+                statement = self.said[-1]
+            if self._held_at is not None:
+                self._stop_drawing("incomplete pen gesture")
+            elif unfinished_drawing(statement):
+                self._done_summary = None
+                if (turn < self.cfg.max_turns and not self.interrupted.is_set() and not self._refused_turn
+                        and not needs_user(statement) and not any(needs_user(s) for s in self.said[before:])
+                        and await self._wait_for_pen_frame(pen) and pen.request(self.executor.s)):
+                    self.feedback.append(
+                        f"{len(pen.paths)} acknowledged pen strokes so far. The drawing is unfinished. "
+                        "Inspect the latest view. Continue ONLY the missing details using new penpath lines "
+                        "on the same visible canvas with the active pen. Never repeat earlier strokes. "
+                        "If the target is uncertain, ask the user and stop."
+                    )
+                else:
+                    self._stop_drawing("no safe continuation or no progress")
+            elif self._done_summary and pen.retries:
+                if len(pen.paths) <= pen.previous_count:
+                    self._stop_drawing("missing strokes were not added")
+                else:
+                    # A receipt only proves an event ran. Before accepting
+                    # done, also require a new frame showing the added ink.
+                    if not await self._wait_for_pen_frame(pen) or not pen.visible(self.executor.s):
+                        self._stop_drawing("new strokes were not visible on the canvas")
         await self.report_updates()
         return result
 

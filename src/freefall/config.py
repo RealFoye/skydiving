@@ -247,6 +247,15 @@ class Config:
     key_envs: dict[str, list[str]] = field(default_factory=lambda: {k: list(v) for k, v in DEFAULT_KEY_ENVS.items()})
     base_urls: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_BASE_URLS))
 
+    # Loaded from TOML, environment or CLI even when explicitly set to 6.
+    _explicit_turn_limit = False
+
+    @property
+    def drawing_turns(self) -> int:
+        # Leave room for setup, a partial batch and visual verification.
+        # Respect a user's configured cap and keep the same time limit.
+        return 10 if self.max_turns == Config.max_turns and not self._explicit_turn_limit else self.max_turns
+
     # ---- secrets (never stored, read from env at call time) ----
     def api_key(self, vendor: str) -> str | None:
         for name in self.key_envs.get(vendor, []):
@@ -355,6 +364,8 @@ def _apply(cfg: Config, data: dict[str, Any]) -> None:
             cfg.ollama.update(_checked_ollama(value))
         elif key in names:
             setattr(cfg, key, _checked(key, getattr(cfg, key), value))
+            if key == "max_turns":
+                cfg._explicit_turn_limit = True
 
 
 def _coerce(current: Any, raw: str) -> Any:
@@ -419,6 +430,8 @@ def load_config(path: str | Path | None = None, overrides: dict[str, Any] | None
         raw = os.environ.get(f"FREEFALL_{f.name.upper()}")
         if raw is not None and not isinstance(getattr(cfg, f.name), dict):
             setattr(cfg, f.name, _coerce(getattr(cfg, f.name), raw))
+            if f.name == "max_turns":
+                cfg._explicit_turn_limit = True
     for env, name in FREEFALL_ENVS.items():
         if os.environ.get(env):
             setattr(cfg, name, _coerce(getattr(cfg, name), os.environ[env]))

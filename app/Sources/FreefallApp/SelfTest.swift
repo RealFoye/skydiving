@@ -104,7 +104,7 @@ enum SelfTest {
         switch state.demo {
         case .done(let planned, let said):
             result["ok"] = result["disclosure_gate_held"] as? Bool == true &&
-                (result["local_workflows"] as? [String])?.count == 3 && planned > 0
+                (result["local_workflows"] as? [String]) == LocalWorkflowCheck.expected && planned > 0
             result["demo"] = "done"
             result["planned_steps"] = planned
             result["said"] = said

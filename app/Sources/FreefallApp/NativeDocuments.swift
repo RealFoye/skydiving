@@ -76,7 +76,10 @@ enum NativeDocument {
     }
 
     static func writeDocx(_ body: String, to url: URL) throws {
-        let data = try docx(body)
+        try writeVerified(docx(body), to: url)
+    }
+
+    static func writeVerified(_ data: Data, to url: URL) throws {
         try data.write(to: url, options: .withoutOverwriting)
         guard try Data(contentsOf: url) == data else { throw Problem.uncertain }
     }
@@ -91,6 +94,7 @@ enum NativeDocument {
     }
 
     // All automation programs are constant. Text and names travel as data.
+    static let textApp = "com.apple.TextEdit"
     static let wordApp = "com.microsoft.Word"
     static let notesApp = "com.apple.Notes"
     static let inspectWord = """
@@ -240,14 +244,14 @@ extension AppState {
     }
 
     func createDocument(_ doc: DocumentDraft) {
-        let app = doc.kind == .notesDrawing ? NativeDocument.notesApp : NativeDocument.wordApp
-        guard doc == documentDraft, !writeLocked, !localBusy else { return }
+        let app = doc.bundle
+        guard doc == documentDraft, doc.instruction == nil, !writeLocked, !localBusy else { return }
         if let why = localDenial(for: app) { draftProblem(why); return }
         let reviewed = wordTarget
         if doc.kind == .existingBlankWord && (reviewed == nil || doc.body.isEmpty) { return }
         let review = reviewVersion
         let activate = effectiveMode == .drive
-        let ticket = beginLocal(doc.kind == .notesDrawing ? tr("插入插图", "Inserting picture") : tr("处理 Word 文档", "Preparing document"))
+        let ticket = beginLocal(doc.kind == .notesDrawing ? tr("插入插图", "Inserting picture") : tr("处理文档", "Preparing document"))
         localJob = Task { @MainActor [weak self] in
             guard let self, self.localTicket == ticket, !Task.isCancelled else { return }
             do {
@@ -259,13 +263,15 @@ extension AppState {
                     }
                 }
                 switch doc.kind {
-                case .newWord:
+                case .newWord, .newText:
+                    let plain = doc.kind == .newText
                     let dir = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil,
                                                           create: true).appendingPathComponent("Skydiving/Drafts")
                     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                    let url = dir.appendingPathComponent("Skydiving-\(review.uuidString).docx")
+                    let url = dir.appendingPathComponent("Skydiving-\(review.uuidString)").appendingPathExtension(plain ? "txt" : "docx")
                     try claim()
-                    try NativeDocument.writeDocx(doc.body, to: url)
+                    if plain { try NativeDocument.writeVerified(Data(doc.body.utf8), to: url) }
+                    else { try NativeDocument.writeDocx(doc.body, to: url) }
                     self.lastDocument = url
                     var launched = false
                     if let appURL {
@@ -274,9 +280,15 @@ extension AppState {
                         let opened = try? await NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: config)
                         launched = opened?.bundleIdentifier == app
                     }
-                    result = launched
-                        ? tr("已核对 DOCX 正文，文件已交给 Word。", "DOCX text verified. File handed to Word.")
-                        : tr("DOCX 已保存并核对，但 Word 未能打开。可在访达中查看文件。", "DOCX saved and verified. Word couldn’t open it. Reveal the file in Finder.")
+                    if plain {
+                        result = launched
+                            ? tr("已核对纯文本，文件已交给文本编辑。", "Text verified. File handed to TextEdit.")
+                            : tr("纯文本已保存并核对，文本编辑未能打开。可在访达中查看文件。", "Text saved and verified. TextEdit couldn’t open it. Reveal it in Finder.")
+                    } else {
+                        result = launched
+                            ? tr("已核对 DOCX 正文，文件已交给 Word。", "DOCX text verified. File handed to Word.")
+                            : tr("DOCX 已保存并核对，但 Word 未能打开。可在访达中查看文件。", "DOCX saved and verified. Word couldn’t open it. Reveal the file in Finder.")
+                    }
                 case .existingBlankWord:
                     guard let reviewed, self.wordTarget == reviewed else { throw NativeDocument.Problem.changed }
                     try NativeDocument.writeReviewedWord(reviewed, body: doc.body, review: review, claim: claim)

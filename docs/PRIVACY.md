@@ -7,6 +7,8 @@
 - 连接后，应用可以采集屏幕图像、窗口信息与辅助功能文字。按所选范围和模型，这些内容会交给本机服务处理，部分可能随请求发给模型提供方。优先选择单个应用，先关掉敏感内容。
 - 麦克风用于语音。普通话本机听写或本地 Whisper 可在本机转写，文字仍可能发给云模型。云端听写会发送音频，云端朗读会发送回复文字。实时模式可能持续传输声音和画面。安全检查和模型路由也可能涉及其他服务，请阅读共享说明中的接收方。
 - “常用人名和群名”保存在这台 Mac 的应用设置里，可随时清空。应用用它提示本机普通话识别并在本地推荐近似名称。专用流程不扫描通讯录。选定的名称会用于微信或 QQ 搜索，正文会写入对应应用，相关内容仍可能出现在共享画面中。
+- Word 和文本编辑专用写作流程会把本次写作要求交给所选模型，可能产生用量。这个请求不附加屏幕图像、历史或记忆。直接指定正文时不调用写作模型。正常会话的屏幕共享设置仍然有效，草稿也可能出现在画面里。生成的正文需要核对后才能写入。新文件保存在下方的 Drafts 目录。
+- 普通任务执行时用按键说话插入新指令，应用会请求停止旧任务。请检查外部应用的实际状态，只提交剩余操作。已产生的效果无法由停止操作撤销。
 - 对多步骤请求，所选模型可能多次收到原始指令和所依赖的上一步结果。读取屏幕时还会收到画面。同一画面的独立分析可以并行，可能增加模型用量。确认框可以显示将发送的正文，请留意旁人和屏幕共享。
 - 记忆可将部分近期任务和偏好加入后续请求。应用备注可能在相关应用处于前台或作为操作对象时发送。用本机模型时，也要单独检查语音、朗读、实时和安全检查的配置。
 - 演练会阻止实际执行。选择云模型演练时仍可能发出请求。想离线检查，请用[隔离自检](AGENT_START.md)。连按两次 Esc 停止操作，退出应用可结束当前共享。另行启动的服务由启动者管理。
@@ -20,6 +22,10 @@ Local speech recognition can keep audio on the Mac while sending transcripts to 
 
 Names and groups are saved in the app’s settings on this Mac. Clear the field to remove them. The app uses the list for local Mandarin recognition and name suggestions. It does not import your contacts. The selected name is used in WeChat or QQ search. Drafts and search results can appear on a shared screen.
 
+For recognized Word and TextEdit drafting requests, the writing model receives the current writing instruction without added screenshots, history or memory. Literal document text skips generation. The normal session can still share the screen, including visible drafts. Review the proposed body before writing. New files go in the Drafts subfolder below.
+
+Interrupting a regular task with push-to-talk requests a stop. Check what happened in other apps and submit only the remaining work. Stopping cannot undo prior actions.
+
 Multi-step tasks can send the original request and prerequisite outputs to your selected model several times. Reading a view also shares an image. Concurrent analyses may process the same view separately and increase usage. The confirmation can display message content on screen.
 
 Enabled memory and per-app notes may add past requests, preferences and application instructions to prompts. Check all service choices even when the main model is local. Rehearsal suppresses actions but may still contact a selected cloud model. Use the [isolated self-test](AGENT_START.md) for an offline check.
@@ -31,7 +37,7 @@ Press Esc twice to stop actions. Quit the app to end sharing. A separately start
 | 位置 / Location | 用途 / Contents |
 | --- | --- |
 | macOS Keychain | 在应用中保存的 API 密钥 / Keys saved in the app |
-| `~/Library/Application Support/Skydiving/` | 服务路径、任务历史及 Word 草稿 / Service pointer, history, Word drafts |
+| `~/Library/Application Support/Skydiving/` | 服务路径、任务历史及 Drafts 内的 DOCX 和 TXT / Service pointer, history, DOCX and TXT in Drafts |
 | `~/Library/Logs/Skydiving/brain.log` | 本机服务诊断 / Local service diagnostics |
 | `~/.skydiving/` | 记忆、应用备注、模型、任务和本地控制通道 / Memory, app notes, models, tasks and control channel |
 | `~/.config/skydiving/config.toml` | 可选本机配置 / Optional service configuration |

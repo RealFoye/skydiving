@@ -5,6 +5,7 @@ import FreefallCore
 /// Exercise the real local routing and writers with fixed public samples.
 /// No consent is granted, and no action in another app is requested.
 enum LocalWorkflowCheck {
+    static let expected = ["word_docx", "notes_png", "wechat_draft", "text_utf8", "draft_guard", "interrupt_review"]
     enum Failure: Error { case setup, word, picture, group, unexpectedAction }
 
     @MainActor static func run(in output: URL) throws -> [String] {
@@ -34,6 +35,19 @@ enum LocalWorkflowCheck {
         let readback = try NSAttributedString(data: Data(contentsOf: word),
             options: [.documentType: NSAttributedString.DocumentType.officeOpenXML], documentAttributes: nil)
         guard readback.string.trimmingCharacters(in: .newlines) == doc.body else { throw Failure.word }
+        try request("用文本编辑新建文档，然后输入“先检查，然后开会。”")
+        guard let plain = state.documentDraft, plain.kind == .newText, plain.body == "先检查，然后开会。" else {
+            throw Failure.word
+        }
+        try NativeDocument.writeVerified(Data(plain.body.utf8), to: output.appendingPathComponent("meeting.txt"))
+        try request("新建 Word 文档，然后帮我写一份活动通知")
+        guard state.documentDraft?.instruction == "写一份活动通知", state.lastDocument == nil,
+              state.localFeedback != nil else { throw Failure.unexpectedAction } // Demo must not write an empty file.
+        state.discardDraft()
+        state.awaitingTaskStart = true
+        state.ask("改成打开日历")
+        guard state.pendingCorrection == "改成打开日历", state.pendingText.isEmpty, !expanded else { throw Failure.unexpectedAction }
+        state.stop()
         try request("在备忘录里用画笔画小猪")
         guard state.documentDraft?.kind == .notesDrawing else { throw Failure.picture }
         let image = output.appendingPathComponent("pig.png")
@@ -59,6 +73,6 @@ enum LocalWorkflowCheck {
               !state.routeDraft("用飞书在研发群里发消息说开会") else { throw Failure.unexpectedAction }
         state.discardDraft()
         guard !bar.hasDetails else { throw Failure.unexpectedAction }
-        return ["word_docx", "notes_png", "wechat_draft"]
+        return expected
     }
 }

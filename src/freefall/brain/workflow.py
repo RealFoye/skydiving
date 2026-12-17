@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 from dataclasses import dataclass
 
 from ..types import Message
@@ -141,16 +142,27 @@ async def schedule(steps, perform, progress=None):
         elif step.kind == "read":
             reads.append(i)
         barriers[i] = waits
+    # A short independent leaf should not occupy the last slot while a
+    # whole chain waits. Prefer the longest remaining path, then a
+    # continuation over an untouched leaf, then original request order.
+    # Keep ready actions in their original slots, including all screen barriers.
+    depth = dict.fromkeys(pending, 1)
+    for i in reversed(barriers):
+        for parent in barriers[i]:
+            depth[parent] = max(depth[parent], depth[i] + 1)
     try:
         while pending or running:
-            for i in sorted(pending):
+            ready = sorted(i for i in pending if barriers[i] <= results.keys())
+            analysis = (i for i in ready if steps[i - 1].kind != "act")
+            pure = iter(sorted(analysis, key=lambda i: (-depth[i], not barriers[i], i)))
+            for slot in ready:
+                i = slot if steps[slot - 1].kind == "act" else next(pure)
                 if len(running) == MAX_CONCURRENT:
                     break
-                if barriers[i] <= results.keys():
-                    step = steps[i - 1]
-                    inputs = {k: results[k].summary for k in step.needs}
-                    running[asyncio.create_task(perform(i, step, inputs))] = i
-                    pending.remove(i)
+                step = steps[i - 1]
+                inputs = {k: results[k].summary for k in step.needs}
+                running[asyncio.create_task(perform(i, step, inputs))] = i
+                pending.remove(i)
             if not running:
                 raise ValueError("No eligible step")
             if progress:
@@ -176,7 +188,7 @@ async def schedule(steps, perform, progress=None):
             await asyncio.gather(*running, return_exceptions=True)
 
 
-async def run_workflow(session, brain, task, provider_for_step, action_brain):
+async def run_workflow(session, brain, task, provider_for_step, action_brain, *, timing=None):
     """Called inside the existing session timeout, cancellation and mode boundary."""
     text = task.title
     mode = session.mode
@@ -184,17 +196,25 @@ async def run_workflow(session, brain, task, provider_for_step, action_brain):
     initial = True
     snapshot = None
 
+    async def timed(phase, index, work):
+        started = time.perf_counter()
+        try:
+            return await work
+        finally:
+            if timing:
+                timing(phase, index, round((time.perf_counter() - started) * 1000))
+
     def valid():
         return (not session.stopping and session.current == task.id and not session.guard_tripped()
                 and session.mode == mode and (mode != "drive" or session.consent))
 
-    plan = await json_reply(brain.provider, PLAN, text, budget=brain.cfg.max_tokens)
+    plan = await timed("plan", 0, json_reply(brain.provider, PLAN, text, budget=brain.cfg.max_tokens))
     if not valid():
         return RunResult("stopped")
     steps = parse_steps(text, plan)
     if not steps:
         # No actions have been submitted. Only the original request can run.
-        return await brain.run(text)
+        return await timed("fallback", 0, brain.run(text))
 
     async def progress(completed, total, active):
         if not valid() or session.status == "Waiting for you":
@@ -216,12 +236,13 @@ async def run_workflow(session, brain, task, provider_for_step, action_brain):
                 if snapshot is None:
                     # wait_first returns the oldest buffered frame. Use the
                     # newest and share it across sibling reads of this view.
-                    await session.ring.wait_first()
+                    await timed("wait_initial", index, session.ring.wait_first())
                     snapshot = snapshot or session.ring.newest()
                 if snapshot is None or not valid():
                     return RunResult("unverified", error="No current screen for this step")
                 images = (snapshot,)
-            answer = await json_reply(provider, ANALYZE, data, images=images, budget=brain.cfg.max_tokens)
+            answer = await timed(step.kind, index, json_reply(provider, ANALYZE, data, images=images,
+                                                               budget=brain.cfg.max_tokens))
             if not valid():
                 return RunResult("stopped")
             if (not isinstance(answer, dict) or answer.get("ok") is not True or
@@ -247,7 +268,7 @@ async def run_workflow(session, brain, task, provider_for_step, action_brain):
         operator.hints.append(hint)
         operator.private_hints.append(hint)
         session.planning = operator
-        result = await operator.run(step.text)
+        result = await timed("act", index, operator.run(step.text))
         remaining -= max(result.turns, 1)
         if result.status != "done":
             return result
@@ -261,11 +282,12 @@ async def run_workflow(session, brain, task, provider_for_step, action_brain):
             # Verification may already have observed the post-action view.
             # A static desktop need not deliver another frame after that.
             last_input = getattr(operator, "_last_dispatch_t", None)
-            if last_input is not None and not await session.ring.wait_for(lambda f: f.t > last_input, 5):
+            if last_input is not None and not await timed(
+                    "wait_update", index, session.ring.wait_for(lambda f: f.t > last_input, 5)):
                 return RunResult("unverified", error="Waiting for the updated screen")
         return result
 
-    result = await schedule(steps, perform, progress)
+    result = await timed("schedule", 0, schedule(steps, perform, progress))
     if result.status == "done" and valid() and result.summary and any(s.kind != "act" for s in steps):
         await session.emit("say", text=result.summary)
     return result

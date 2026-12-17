@@ -57,7 +57,8 @@ struct PopoverView: View {
                     NSWorkspace.shared.activateFileViewerSelecting([url])
                 }.buttonStyle(LinkButton())
             }
-            if state.chatDraft != nil || state.documentDraft != nil { DraftEditor(state: state) }
+            if state.pendingCorrection != nil { CorrectionEditor(state: state, close: dismiss) }
+            else if state.chatDraft != nil || state.documentDraft != nil { DraftEditor(state: state) }
             if let note = state.brainNote, state.status != .connected { brainProblem(note) }
             if state.status == .connected { sending }
             if state.chatDraft == nil && state.documentDraft == nil, let offer = state.modelOffer { modelOffer(offer) }

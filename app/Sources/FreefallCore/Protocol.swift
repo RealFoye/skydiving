@@ -4,6 +4,7 @@ import Foundation
 public enum EventType {
     // client -> brain
     public static let sessionCreate = "session.create"
+    public static let writingRequest = "writing.request"
     public static let inputTextAppend = "input.text.append"
     public static let inputAudioEnd = "input.audio.end"
     public static let commandResults = "computer.command.results"
@@ -25,6 +26,7 @@ public enum EventType {
     /// The user cleared, dismissed or paused drawings, or one moved (docs/draw.md).
     public static let drawEvent = "draw.event"
     // brain -> client
+    public static let writingResult = "writing.result"
     public static let liveState = "live.state"
     public static let liveTranscript = "live.transcript"
     public static let liveActivity = "live.activity"
@@ -378,6 +380,26 @@ public struct InputAudioEnd: Codable, Equatable, Sendable {
 /// A typed request. `replay: true` (History's "Replay in Dry-run") starts it
 /// as a model task (origin "model"): a replayed title may be model text, so
 /// it never becomes a remembered task or preference. Absent = typed by the user.
+public struct WritingRequest: Codable, Equatable, Sendable {
+    public var request_id: String
+    public var instruction: String
+    public init(request_id: String, instruction: String) {
+        self.request_id = request_id
+        self.instruction = instruction
+    }
+}
+
+public struct WritingResult: Codable, Equatable, Sendable {
+    public var request_id: String
+    public var text: String?
+    public var problem: String?
+    public init(request_id: String, text: String? = nil, problem: String? = nil) {
+        self.request_id = request_id
+        self.text = text
+        self.problem = problem
+    }
+}
+
 public struct InputTextAppend: Codable, Equatable, Sendable {
     public var text: String
     public var replay: Bool?
@@ -477,6 +499,7 @@ public struct SessionCreated: Codable, Equatable, Sendable {
     public var decider: String?
     /// The brain's speech-to-text runs on this Mac (whisper-local). Absent from older brains.
     public var voice_local: Bool?
+    public var writing_draft: Bool?
     public var dictation_review: Bool?
 }
 

@@ -27,7 +27,7 @@ struct FloatingBar: View {
     static let size = CGSize(width: 304, height: 58)
     var busy: Bool { state.localBusy || state.menuBarActivity.isActive || TaskBook.activeIndex(session: state.brainSession, in: state.tasks) != nil || state.transcribing || state.listening }
 
-    var hasDetails: Bool { !busy && (state.hasDraft || state.floatingNotice != nil) }
+    var hasDetails: Bool { !busy && (state.pendingCorrection != nil || state.hasDraft || state.floatingNotice != nil) }
 
     func openStatus(review: () -> Void) {
         if hasDetails { review() } else { expand() }
@@ -35,6 +35,7 @@ struct FloatingBar: View {
 
     var title: String {
         guard hasDetails else { return "Skydiving" }
+        if state.pendingCorrection != nil { return tr("新指令待核对", "Review request") }
         if state.writeLocked { return tr("请核对结果", "Check result") }
         if let chat = state.chatDraft, state.requiresNameChoice { return chat.channel.title + tr(" · 选择名称", " · Choose") }
         if let chat = state.chatDraft {
@@ -46,6 +47,7 @@ struct FloatingBar: View {
                 return state.effectiveMode == .background ? tr("后台暂不支持画笔", "Use Take over")
                     : tr("小猪图片", "Pig picture")
             }
+            if doc.kind == .newText { return tr("文本编辑 · 待确认", "Review text") }
             return tr("Word · 待确认", "Review Word")
         }
         switch state.floatingNotice {
@@ -58,10 +60,12 @@ struct FloatingBar: View {
     var status: String {
         if state.listening { return state.talkTrigger == .button ? tr("再点麦克风发送", "Tap mic to send") : tr("松开发送", "Release to send") }
         if state.transcribing { return tr("正在识别", "Transcribing") }
+        if state.localBusy && state.writingReview != nil { return tr("正在起草正文", "Drafting text") }
         if state.localBusy { return tr("正在处理", "Working") }
         if let phase = state.workflowStatus, busy { return phase }
         if state.menuBarActivity.isActive { return state.menuBarActivity.displayLabel.word }
         if busy { return tr("正在处理", "Working") }
+        if state.pendingCorrection != nil { return tr("编辑或丢弃 ›", "Edit or discard ›") }
         if state.hasDraft {
             if state.writeLocked { return tr("已暂停 · 防止重复 ›", "Check before retry ›") }
             if state.requiresNameChoice { return tr("发现相似名称 ›", "Similar names ›") }
@@ -182,7 +186,9 @@ struct FloatingDetail: View {
                     state.startListening(from: .button)
                 }.buttonStyle(OBSecondaryButton())
             }
-            if state.hasDraft {
+            if state.pendingCorrection != nil {
+                CorrectionEditor(state: state, close: close)
+            } else if state.hasDraft {
                 if let note = state.localFeedback {
                     Text(note).font(T.callout).fixedSize(horizontal: false, vertical: true)
                 }

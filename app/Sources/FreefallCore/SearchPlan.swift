@@ -79,11 +79,11 @@ public struct SearchIntent: Equatable, Sendable {
 
     private static let quotation = #"“[^”]*”|「[^」]*」|『[^』]*』|"[^"]*"|‘[^’]*’|(?<![a-z])'[^']*'(?![a-z])"#
     private static let urlPattern = #"https?://[a-z0-9_~:/?#\[\]@!$&'()*+%.,=\-]+"#
-    private static let sitePattern = #"官网|官網|官方网站|官方網站|站内|站內|校网|校網|网站|網站|网页|網頁|本(?:站|页)|当前(?:页面|站点|窗口|标签)|这个(?:页面|站点|窗口|标签)|原窗口|https?://|(?:[a-z0-9-]+\.)+(?:edu|gov|cn|org|com|net)(?![a-z])|\b(?:on|within|inside|at)\s+(?:this|the|our|current)\s+(?:(?:school['’]?s?|university|official|current|college)\s+){0,3}(?:website|site|page)\b|\b(?:site search|on[- ]site|official (?:website|site))\b"#
-    private static let marker = #"搜索(?!结果|結果|框|栏|欄|按钮|按鈕|引擎|页|頁)|搜寻|搜尋|检索(?!结果|結果)|檢索(?!结果|結果)|搜一搜|搜(?!索|尋|寻|狗)|查一下|查一查|查找|查询|查詢|查(?!询|詢|找|收|看|阅|閱|到|得|完|证|證)|百度一下|谷歌一下|\b(?:search(?:ing)?(?!\s+(?:results?|box|engine|page|bar|button)\b)|look up|find)\b"#
+    private static let sitePattern = #"官网|官網|官方网站|官方網站|站内|站內|校网|校網|网站|網站|网页|網頁|本(?:站|页)|当前(?:页面|站点|窗口|标签)|这个(?:页面|站点|窗口|标签)|原窗口|https?://|(?:[a-z0-9-]+\.)+(?:edu|gov|cn|org|com|net)(?![a-z])|\b(?:on|within|inside|at)\s+(?:this|the|our|current)\s+(?:(?:school['’]?s?|university|official|current|college)\s+){0,3}(?:website|site|page)\b|\b(?:search this (?:website|site) for|site search|on[- ]site|official (?:website|site))\b"#
+    private static let marker = #"搜索(?!结果|結果|框|栏|欄|按钮|按鈕|引擎|页|頁)|搜寻|搜尋|检索(?!结果|結果)|檢索(?!结果|結果)|搜一搜|搜(?!索|尋|寻|狗)|找一下|找一找|查一下|查一查|查找|查询|查詢|查(?!询|詢|找|收|看|阅|閱|到|得|完|证|證)|百度一下|谷歌一下|\b(?:search(?:ing)?(?!\s+(?:results?|box|engine|page|bar|button)\b)|look up|find)\b"#
     private static let browser = #"Safari|Chrome|Firefox|Edge\b|Brave|火狐|谷歌浏览器|原窗口|当前窗口|当前标签|这个窗口|这个标签|已登录|登录态|登入|已打开|existing (?:window|tab)|current (?:window|tab)|signed[- ]in|logged[- ]in"#
     private static let document = #"(?<![a-z])(?:word|docx|txt|textedit)(?![a-z])|沃德文档|文本编辑|文本文档|纯文本|純文字|text file|(?:写|填|记|存|保存|放|整理|写入|录入)[^，,；;。]{0,10}文档"#
-    private static let forbidden = #"不要|别(?:搜|查|打开|写|用)|取消|不必|不用|发给|发送给|群发|上传|转发|发邮件|下载|付款|支付|删除|清空|覆盖|替换|原有|现有|已有|旧的|原来(?:的)?文档|当前(?:的)?文档|剪贴板|密码是|验证码是|\b(?:do not|don't|cancel|delete|replace|overwrite|upload|email|send|download|existing document|existing word|clipboard)\b"#
+    private static let forbidden = #"不要|不许|(?<!分)别(?:搜|查|找|打开|写|用)|取消|不必|不用|发给|发送给|群发|上传|转发|发邮件|下载|付款|支付|删除|清空|覆盖|替换|原有|现有|已有|旧的|原来(?:的)?文档|当前(?:的)?文档|剪贴板|密码是|验证码是|\b(?:do not|don't|cancel|delete|replace|overwrite|upload|email|send|download|existing document|existing word|clipboard)\b"#
 
     /// Operates only on direct user text. Quoted data and URL paths cannot
     /// supply verbs, destinations, output types or extra operations.
@@ -110,6 +110,11 @@ public struct SearchIntent: Equatable, Sendable {
         if chosen.isEmpty, masked.searchMatches(#"\bsearch(?:ing)?\s+(?:baidu|bing|google)\s+for\b"#) {
             chosen = engines.compactMap { masked.searchMatches($0.1) ? $0.0 : nil }
         }
+        // A find-in-page request belongs to the original window. Do not
+        // promote the visible page to a whole-site public query.
+        let localPage = header.searchMatches(#"本页|本頁|(?:这个|這個|当前|當前|此)(?:页面|頁面|网页|網頁)"#)
+        if localPage && sites.isEmpty && !header.searchMatches(#"官网|官網|站内|站內|网站|網站|本站"#) &&
+            chosen.isEmpty && !hasDocument { return nil }
         let namedSite = !sites.isEmpty || header.searchMatches(sitePattern) ||
             chosen.isEmpty && masked.searchMatches(sitePattern)
         let explicitBrowser = masked.searchMatches(browser)
@@ -134,7 +139,8 @@ public struct SearchIntent: Equatable, Sendable {
             for (i, verb) in verbs.enumerated() {
                 let end = i + 1 < verbs.count ? verbs[i + 1].location : (input as NSString).length
                 let segment = (input as NSString).substring(with: NSRange(location: NSMaxRange(verb), length: end - NSMaxRange(verb)))
-                guard let queries = term(segment, isLast: i + 1 == verbs.count, splitList: list, hasOutput: hasDocument || masked.searchMatches(#"写成.{0,5}报告"#)),
+                let shortVerb = ["搜", "查"].contains((input as NSString).substring(with: verb))
+                guard let queries = term(segment, shortVerb: shortVerb, isLast: i + 1 == verbs.count, splitList: list, hasOutput: hasDocument || masked.searchMatches(#"写成.{0,5}报告"#)),
                       queries.allSatisfy(SearchPlan.validTerm), terms.count + queries.count <= SearchPlan.maximum else {
                     terms.removeAll()
                     break
@@ -148,11 +154,12 @@ public struct SearchIntent: Equatable, Sendable {
                             needsTerms: terms.isEmpty, fixedSite: validatedSite != nil)
     }
 
-    private static func term(_ raw: String, isLast: Bool, splitList: Bool, hasOutput: Bool) -> [String]? {
+    private static func term(_ raw: String, shortVerb: Bool, isLast: Bool, splitList: Bool, hasOutput: Bool) -> [String]? {
         guard raw.utf8.count <= 1500, !raw.searchMatches(#"\s{24}"#) else { return nil }
         let trim = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "，,；;。！？!?:："))
         var s = raw.trimmingCharacters(in: trim)
-        s = s.searchRemoving(#"^(?:一下|一下子|下|关键词(?:是|为)?|關鍵詞|关键字|内容为|(?:baidu|google|bing|(?:the|this|our|current)\s+(?:(?:school|university|official|current|college)\s+){0,3}(?:website|site|page))\s+for\b|(?:again\s+)?for\b)\s*[：:]?\s*"#)
+        if shortVerb { s = s.searchRemoving(#"^下(?![周学月年午一个载半旬届班雨])"#) }
+        s = s.searchRemoving(#"^(?:一下子|一下|关键词(?:是|为)?|關鍵詞|关键字|内容为|(?:baidu|google|bing|(?:the|this|our|current)\s+(?:(?:school|university|official|current|college)\s+){0,3}(?:website|site|page))\s+for\b|(?:again\s+)?for\b)\s*[：:]?\s*"#)
         if !isLast {
             s = s.searchRemoving(#"(?:[\s，,；;。]*)(?:(?:然后再|接着再|然后|接着|之后|随后|再|还要|也|又|并且|并|最后|and then|then|and)\s*)?(?:(?:用|通过|在)?(?:百度|必应|必應|谷歌|baidu|google|bing|本站|官网|站内|当前网站)(?:上|里)?\s*)?$"#)
         }
@@ -160,7 +167,7 @@ public struct SearchIntent: Equatable, Sendable {
             .replacingOccurrences(of: "寫", with: "写").replacingOccurrences(of: "進", with: "进")
             .replacingOccurrences(of: "檢", with: "检").replacingOccurrences(of: "尋", with: "索")
             .replacingOccurrences(of: "結", with: "结").replacingOccurrences(of: "將", with: "将")
-        let write = #"[，,；;。\s]*(?:然后|接着|之后|并且|并|先|再|也|都|一并|一起|把|将|并把|再把|然后把|然后将|再将|把两个|把这些|把两次|and then|and|then)?\s*(?:把|将)?(?:第[一1]个|两个|两次|本次|这些|对应的|所有|第一个搜索)?(?:搜索|检索|查询|查到的)?(?:结果|内容|信息|资料|摘要|答案)?(?:和摘要|和来源|的摘要)?(?:也|都|一并|一起|分别)?(?:写(?:入|到|道|进|进去|下|在|至|上|成)|记(?:到|下|入)|填(?:到|入|进)|保存|存到|放(?:在|到|入|进)|整理(?:到|成|进|在)|复制到|粘贴到|新建|创建|生成(?:一份|一个)?(?:新的?)?(?:word|txt|文档)|\b(?:write|save|put|append|record|copy|create)\b)"#
+        let write = #"[，,；;。\s]*(?:然后|接着|之后|并且|并|先|再|也|都|一并|一起|把|将|并把|再把|然后把|然后将|再将|把两个|把这些|把两次|and then|and|then)?\s*(?:把|将)?(?:第[一1]个|两个|两次|本次|这些|对应的|所有|第一个搜索)?(?:搜索|检索|查询|查到的)?(?:结果|内容|信息|资料|摘要|答案)?(?:和摘要|和来源|的摘要)?(?:也|都|一并|一起|分别)?(?:写(?:入|到|道|进|进去|下|在|至|上|成)|记(?:到|下|入)|填(?:到|入|进)|保存|存到|放(?:在|到|入|进)|整理(?:到|成|进|在)|做成|复制到|粘贴到|新建|创建|生成(?:一份|一个)?(?:新的?)?(?:word|txt|文档)|\b(?:write|save|put|append|record|copy|create)\b)"#
         if hasOutput, let r = mask.searchRanges(write).first {
             s = (s as NSString).substring(to: r.location)
         }

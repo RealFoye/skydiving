@@ -30,3 +30,32 @@ none	-	-	新建 Word 输入“百度搜甲”
 none	-	-	打开百度
 none	-	-	搜索甲
 none	-	-	给微信张三发消息，内容是百度搜甲
+site	read	奖学金	在这所大学的官网上帮我搜一下奖学金
+site	read	新生报到时间	帮我在这所大学的网站查一查新生报到时间
+site	read	奖助政策	在这个学校的网站里搜下奖助政策
+site	read	医保报销	请在这个站点查下医保报销
+site	read	课程安排	在学校官网找一下课程安排
+site	read	开学日期	在校官网的搜索框搜一下开学日期
+site	read	课程设置|学费|奖学金	在当前网站分别搜课程设置、学费、奖学金
+site	read	挂号流程	帮我在这家医院的网站上搜一下挂号流程
+site	read	下周活动	在学校官网搜下周活动
+site	read	下学期课表	在学校官网查下学期课表
+site	read	优惠	用谷歌浏览器在当前网站查优惠
+site	read	admission deadlines	search this website for admission deadlines
+site	read	scholarships	look up scholarships on the official website
+baidu	word	新能源汽车|储能	用百度分别搜新能源汽车和储能，写到一份Word里
+baidu	word	火星|木星	在百度搜火星，再搜木星，整理到一份新 Word
+baidu	word	月球|火星	先百度搜月球，然后再百度搜火星，把两次结果放进同一个 Word
+baidu	word	苹果|香蕉	帮我用百度搜下苹果，写到新Word里面，再搜下香蕉也写进去
+baidu	word	绿茶|红茶	用百度搜一下绿茶，把结果写入一份新的Word，再查一下红茶，接着写进去
+baidu	word	风力发电|核电	百度搜索“风力发电”和“核电”，做成一份新的 Word
+bing	word	甲|乙|丙	请用必应搜甲，接着搜乙，最后搜丙，写到一份Word里
+site	read	百度|谷歌	在官网搜“百度”和“谷歌”
+unclear	-	-	在学校官网查“课程安排”，不要打开百度
+unclear	-	-	在学校官网别搜甲
+unclear	-	-	在官网分别搜甲和乙，别搜丙
+unclear	-	-	在学校官网搜甲。如果没有就去百度搜乙
+none	-	-	就在本页查找奖学金
+none	-	-	在这个页面里搜索退换货流程
+none	-	-	只在当前网页搜一下“压缩文件”
+none	-	-	把“在学校官网搜甲”输入文档

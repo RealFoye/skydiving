@@ -20,6 +20,7 @@ def cmd(verb, role="field", title="Search", value="admissions", **other):
     "在学校官网里面搜索关键词", "在这个网站查找校历", "只在官網搜尋招生", "在 example.edu.cn 上查找指南",
     "Find admissions on campus.edu", "Search within this website for dates", "在学校官网查校历",
     "先在本站检索报名表，再写入同一份文档",
+    "在学校官网找一下课程安排", "帮我在这所大学的网站查一查新生报到时间", "请在这个站点查下医保报销",
 ])
 def test_user_scope_limits_even_downstream_search(request_text):
     scope = RequestScope.from_text(request_text)
@@ -38,7 +39,7 @@ def test_user_scope_limits_even_downstream_search(request_text):
     assert not intent.refusal(cmd("scroll"), set())
 
 
-@pytest.mark.parametrize("source", ["当前表格", "这个工作簿", "文件夹中", "此窗口", "this project", "selected document"])
+@pytest.mark.parametrize("source", ["当前表格", "这个工作簿", "文件夹中", "此窗口", "this project", "selected document", "本页", "当前页", "本頁"])
 def test_local_find_shortcut_is_limited_to_non_site_scope(source):
     intent = StepIntent.for_step("find 2024 in " + source)
     assert intent.search and not intent.scope.site

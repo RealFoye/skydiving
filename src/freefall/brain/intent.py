@@ -13,16 +13,16 @@ from dataclasses import dataclass, field
 from ..commands import MUTATING, element_name
 
 _PAIRS = {"「": "」", "『": "』", "“": "”", "‘": "’", '"': '"', "'": "'", chr(96): chr(96)}
-_SEARCH = re.compile(r"搜(?:索|尋|寻|一下|一搜|下)?|查找|查询|查詢|检索|檢索|(?:官网|官網|站内|站內|网站|網站)(?:上|里|裡)?查(?!看)|\b(?:look up|find|search|query)\b")
+_SEARCH = re.compile(r"搜(?:索|尋|寻|一下|一搜|下)?|查找|查询|查詢|检索|檢索|找一找|找一下|查一查|查一下|(?:官网|官網|站内|站內|网站|網站|站点|站點|本页|本頁)(?:上|里|裡)?查(?!看)|\b(?:look up|find|search|query)\b")
 _SITE = re.compile(
     r"(?:(?:在|从|從|到|于|於)\s*|\b(?:on|within|inside|in)\s+)(?:https?://)?(?:[a-z0-9-]+\.)+[a-z]{2,}(?![a-z0-9-])"
     r"|官网|官網|官方网站|官方網站|站内|站內|本站|本网|本網|全站|(?:这个|這個|该|該|当前|當前|本)(?:网站|網站|站点|站點)"
-    r"|(?:网站|網站|站点|站點)(?:中|内|內|里|裡|上)|\b(?:official (?:web)?site|site search|on[- ]site search|"
+    r"|(?:网站|網站|站点|站點)(?:中|内|內|里|裡|上|查|搜|找|检索|檢索)|\b(?:official (?:web)?site|site search|on[- ]site search|"
     r"(?:on|within|inside|in) (?:this|that|the|current) (?:web)?site)\b"
 )
 _SURFACE = re.compile(
     r"(?:当前|當前|这个|這個|本|此|该|該)(?:页面|頁面|网页|網頁|文档|文件|文件夹|资料夹|表格|工作簿|列表|窗口|项目|專案|文件庫|应用|應用)"
-    r"|(?:表格|工作簿|文档|文件夹|文稿|当前页|目錄|目录|專案|项目)(?:里|内|中|裡|內)|"
+    r"|本页|本頁|当前页|當前頁|(?:表格|工作簿|文档|文件夹|文稿|目錄|目录|專案|项目)(?:里|内|中|裡|內)|"
     r"\b(?:this|current|selected) (?:page|document|file|window|folder|sheet|workbook|project|list|app)\b"
 )
 _READ_ONLY = re.compile(

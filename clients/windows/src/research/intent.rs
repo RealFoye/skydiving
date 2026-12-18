@@ -66,6 +66,10 @@ const SEARCH: &[&str] = &[
     "查询",
     "查找",
     "查一下",
+    "查一查",
+    "找一找",
+    "找一下",
+    "搜一搜",
     "搜",
     "查",
     "search for ",
@@ -83,6 +87,7 @@ const WRITE: &[&str] = &[
     "做成",
     "记到",
     "记录",
+    "放进",
     "放入",
     "放到",
     "存为",
@@ -121,7 +126,11 @@ const SITE: &[&str] = &[
     "原站",
     "该网站",
     "网站上",
-    "当前网页",
+    "这个站点",
+    "当前站点",
+    "该站点",
+    "search this website for ",
+    "search this site for ",
     "这个网站",
     "official site",
     "official website",
@@ -252,10 +261,16 @@ fn collect(part: &str, followed_by_search: bool, split_list: bool, topics: &mut 
             " and then",
             " then",
             " and",
+            "再百度",
+            "再必应",
+            "再必應",
+            "再谷歌",
+            "最后",
             "然后再",
             "接着再",
             "先把结果",
             "把结果也",
+            "把两次结果",
             "把结果",
             "将结果",
             "后再",
@@ -293,6 +308,8 @@ fn collect(part: &str, followed_by_search: bool, split_list: bool, topics: &mut 
     for end in [
         " on this school's website",
         " on this school’s website",
+        " on the official website",
+        " on the official site",
         " on this website",
         " on this site",
     ] {
@@ -337,7 +354,13 @@ pub fn suggest(line: &str) -> Option<Suggestion> {
     if line.len() > 16_000 {
         return None;
     }
-    let (m, balanced) = mask(line);
+    let (original_mask, balanced) = mask(line);
+    // Treat a browser name as a browser, never as a search provider.
+    // Keep byte offsets for slicing the original text.
+    let mut m = original_mask.clone();
+    for browser in ["谷歌浏览器", "google chrome"] {
+        m = m.replace(browser, &"_".repeat(browser.len()));
+    }
     let searches = markers(&m, SEARCH);
     let (head, after) = *searches.first()?;
     let prefix = &m[..head];
@@ -370,7 +393,7 @@ pub fn suggest(line: &str) -> Option<Suggestion> {
     }
     let address = explicit_site(line, &m).unwrap_or_default();
     let browser = has(
-        &m,
+        &original_mask,
         &[
             "chrome",
             "edge 浏览器",
@@ -401,14 +424,18 @@ pub fn suggest(line: &str) -> Option<Suggestion> {
         .iter()
         .filter(|keys| has(prefix, keys.as_slice()))
         .count();
+    // 分别搜 is a list instruction. A separate 别搜 must still veto it.
+    let constraints = m.replace("分别", "分_");
     let mut clarify = engines > 1
         || (has(&m, &["word", "docx"]) && has(&m, &["txt", "纯文本", "text file"]))
         || has(
-            &m,
+            &constraints,
             &[
                 "不要",
                 "不许",
                 "别搜",
+                "别查",
+                "别找",
                 "别用",
                 "取消",
                 "已有",
@@ -461,7 +488,16 @@ pub fn suggest(line: &str) -> Option<Suggestion> {
     let mut queries = Vec::new();
     for (i, &(_, end)) in searches.iter().enumerate() {
         let next = searches.get(i + 1).map_or(line.len(), |p| p.0);
-        let part = &line[end..next];
+        let mut part = &line[end..next];
+        // A short colloquial verb can take 下. Keep it in calendar terms.
+        if matches!(&line[searches[i].0..end], "查" | "搜")
+            && let Some(rest) = part.strip_prefix('下')
+            && !rest.starts_with([
+                '周', '学', '月', '年', '午', '一', '个', '载', '半', '旬', '届', '班', '雨',
+            ])
+        {
+            part = rest;
+        }
         let piece = &m[end..next];
         let piece = if i == 0 {
             ["baidu for ", "bing for ", "google for "]

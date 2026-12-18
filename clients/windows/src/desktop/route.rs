@@ -14,6 +14,8 @@ pub struct Transfer {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Route {
+    /// Only an explicit user-authored open request may start another process.
+    pub open: bool,
     pub destination: String,
     pub task: String,
     pub transfer: Option<Transfer>,
@@ -27,6 +29,13 @@ fn quoted(s: &str) -> Option<(&str, &str)> {
         }
     }
     None
+}
+
+/// Keep malformed local launch attempts out of the model fallback.
+pub fn requested_open(line: &str) -> bool {
+    let s = line.trim_start();
+    let s = s.strip_prefix("请").unwrap_or(s).trim_start();
+    s.starts_with("打开") || s.starts_with("open ")
 }
 
 pub fn parse(line: &str) -> Option<Route> {
@@ -62,6 +71,7 @@ pub fn parse(line: &str) -> Option<Route> {
             return None;
         }
         return Some(Route {
+            open: false,
             destination: dest.into(),
             task: String::new(),
             transfer: Some(Transfer {
@@ -105,14 +115,14 @@ pub fn parse(line: &str) -> Option<Route> {
         return None;
     }
     Some(Route {
+        open: requested_open(line),
         destination: name.into(),
         task: task.trim().into(),
         transfer: None,
     })
 }
 
-// Only these fixed, argument-free OS launchers. Any already-open ordinary app
-// can still be selected by a known alias, exact title, or executable name.
+// These fixed OS launchers always bypass installed-app discovery, never consent.
 pub fn launcher(name: &str) -> Option<&'static str> {
     match name.to_ascii_lowercase().as_str() {
         "记事本" | "notepad" | "notepad.exe" => Some("notepad.exe"),
@@ -122,19 +132,26 @@ pub fn launcher(name: &str) -> Option<&'static str> {
     }
 }
 
-/// Known process names for common Chinese/English app aliases (match already-open windows only).
+/// Process names for exact aliases. Generic categories can select open windows only.
 pub fn known_images(name: &str) -> Option<&'static [&'static str]> {
     match name.trim().to_ascii_lowercase().as_str() {
         "记事本" | "notepad" | "notepad.exe" => Some(&["notepad.exe"]),
         "画图" | "paint" | "mspaint" | "mspaint.exe" => Some(&["mspaint.exe"]),
         "计算器" | "calculator" | "calc" | "calc.exe" => Some(&["calc.exe", "calculatorapp.exe"]),
         "写字板" | "wordpad" | "wordpad.exe" => Some(&["wordpad.exe"]),
-        "word" | "文档" | "wps文字" => Some(&["winword.exe", "wps.exe"]),
-        "excel" | "表格" | "wps表格" => Some(&["excel.exe", "et.exe"]),
-        "ppt" | "powerpoint" | "演示" => Some(&["powerpnt.exe", "wpp.exe"]),
-        "edge" => Some(&["msedge.exe"]),
-        "chrome" | "谷歌浏览器" => Some(&["chrome.exe"]),
-        "火狐" | "火狐浏览器" | "firefox" => Some(&["firefox.exe"]),
+        "word" | "microsoft word" | "winword" => Some(&["winword.exe"]),
+        "wps文字" | "wps 文字" | "wps" => Some(&["wps.exe"]),
+        "文档" => Some(&["winword.exe", "wps.exe"]),
+        "excel" | "microsoft excel" => Some(&["excel.exe"]),
+        "wps表格" | "wps 表格" => Some(&["et.exe"]),
+        "表格" => Some(&["excel.exe", "et.exe"]),
+        "ppt" | "powerpoint" | "microsoft powerpoint" => Some(&["powerpnt.exe"]),
+        "wps演示" | "wps 演示" => Some(&["wpp.exe"]),
+        "演示" => Some(&["powerpnt.exe", "wpp.exe"]),
+        "outlook" | "microsoft outlook" => Some(&["outlook.exe"]),
+        "edge" | "microsoft edge" => Some(&["msedge.exe"]),
+        "chrome" | "google chrome" | "谷歌浏览器" => Some(&["chrome.exe"]),
+        "火狐" | "火狐浏览器" | "firefox" | "mozilla firefox" => Some(&["firefox.exe"]),
         "浏览器" | "browser" => Some(&["msedge.exe", "chrome.exe", "firefox.exe"]),
         "资源管理器" | "文件资源管理器" | "explorer" | "explorer.exe" => Some(&["explorer.exe"]),
         "设置" | "系统设置" | "settings" => Some(&["systemsettings.exe"]),
@@ -147,22 +164,32 @@ pub fn known_images(name: &str) -> Option<&'static [&'static str]> {
         "qq" => Some(&["qq.exe"]),
         "飞书" | "feishu" | "lark" => Some(&["feishu.exe", "lark.exe"]),
         "钉钉" | "dingtalk" => Some(&["dingtalk.exe"]),
-        "vscode" | "vs code" | "code" => Some(&["code.exe"]),
+        "vscode" | "vs code" | "visual studio code" | "code" => Some(&["code.exe"]),
         "练习窗口" | "practice" => Some(&["skydiving.exe"]),
         _ => None,
     }
 }
 
-pub fn matches(t: &Target, name: &str) -> bool {
+fn matches_image(t: &Target, name: &str) -> bool {
     if let Some(images) = known_images(name) {
         return images.iter().any(|img| t.image.eq_ignore_ascii_case(img));
     }
     let full = t.image.to_ascii_lowercase();
-    t.title == name
-        || full.eq_ignore_ascii_case(name)
+    full.eq_ignore_ascii_case(name)
         || full
             .strip_suffix(".exe")
             .is_some_and(|stem| stem.eq_ignore_ascii_case(name))
+}
+
+pub fn matches(t: &Target, name: &str) -> bool {
+    matches_image(t, name) || (t.title == name && known_images(name).is_none())
+}
+
+/// An app request must never attach to a title impersonating the requested
+/// executable. Explicit window switches and transfers still accept full titles.
+pub fn resolve_app(targets: &[Target], name: &str) -> Result<usize, Issue> {
+    let i = resolve(targets, name)?;
+    matches_image(&targets[i], name).then_some(i).ok_or(Issue::Stale)
 }
 
 pub fn candidates(targets: &[Target], name: &str) -> Vec<usize> {
@@ -241,6 +268,35 @@ mod tests {
             vec![0, 2]
         );
     }
+    #[test]
+    fn open_requires_an_app_while_switch_accepts_a_title() {
+        let targets = [
+            app("other.exe", "Reader"),
+            app("wps.exe", "Word"),
+            app("et.exe", "Excel"),
+        ];
+        assert_eq!(resolve(&targets, "Reader"), Ok(0));
+        assert_eq!(resolve_app(&targets, "Reader"), Err(Issue::Stale));
+        assert_eq!(resolve_app(&targets, "Word"), Err(Issue::Missing));
+        assert_eq!(resolve_app(&targets, "Excel"), Err(Issue::Missing));
+        assert_eq!(resolve_app(&targets, "WPS 文字"), Ok(1));
+        assert_eq!(resolve_app(&targets, "WPS 表格"), Ok(2));
+        assert_eq!(resolve_app(&targets, "文档"), Ok(1));
+        let conflict = [app("other.exe", "Reader"), app("reader.exe", "New")];
+        assert_eq!(resolve_app(&conflict, "Reader"), Err(Issue::Ambiguous));
+        assert_eq!(resolve_app(&conflict, "reader.exe"), Ok(1));
+    }
+
+    #[test]
+    fn invalid_open_commands_are_still_local_and_never_model_fallbacks() {
+        for line in [r"请 打开 C:\apps\cmd.exe", "open shell /x", "打开浏览器 && calc"] {
+            assert!(requested_open(line));
+            assert!(parse(line).is_none());
+        }
+        assert!(!requested_open("输入「打开应用」"));
+        assert!(!requested_open("switch to Office"));
+    }
+
     #[test]
     fn browser_alias_reports_ambiguous_when_multiple_browsers_open() {
         let targets = [app("msedge.exe", "Docs - Edge"), app("chrome.exe", "Home - Chrome")];

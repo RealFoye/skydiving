@@ -2,6 +2,8 @@
 //! matching, implicit send, or search for a substitute target.
 pub mod content;
 pub mod gesture;
+#[cfg(any(windows, test))]
+pub(crate) mod launch;
 pub mod ocr;
 pub mod policy;
 pub mod readiness;

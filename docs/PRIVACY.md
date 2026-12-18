@@ -8,9 +8,13 @@
 
 在本地指令模式明确批准「本机识字」只会识别所选窗口的文字，不连接模型。内置 AI 任务若同意附图，且可见控件少于 3 个，系统也可能在本机识别图中文字并把文字随图片一并发给所选模型。识别文字只能用作参考，本次任务之后的动作均需逐步核对。预览可主动清除。
 
+明确要求打开未运行的应用时，Windows 客户端可在本机查询应用注册路径及用户和公共开始菜单中的匹配快捷方式。查找结果只用于本次定位和确认，不建立安装清单，不把查得的路径附加到模型请求。启动前请核对完整路径。第三方程序的离线签名验证不检查在线吊销状态，无法保证程序及其插件的行为。每次启动均需单独批准。
+
 Local commands and optional Mandarin dictation run on the PC. Previews stay local. The caption panel stays hidden if Windows cannot set its capture exclusion. Final text only fills the request field. AI writing shares the prompt. Approved AI window tasks share the request, target application name, visible control labels and bounds, eligible actions and task history with the chosen provider. Bundled window sessions omit field values. Images require separate consent. Detected password fields or an unverifiable control tree block images. Applications may mislabel sensitive areas. Close private content first. These inputs can contain sensitive information and incur charges. Preferences stay under LocalAppData. Saved keys use Windows Credential Manager. Stopping cannot undo submitted actions.
 
 In Local mode, approving `local ocr` reads one window on the device without a model. In a bundled AI task, opting into window images also lets the app share locally recognized text with the chosen model when fewer than three controls are visible. OCR output is evidence only. Sharing it requires review of all subsequent actions in that task. Clear the local preview when finished.
+
+An explicit request to open a closed application can trigger local App Paths and Start menu lookups. The client does not keep an inventory or append discovered paths to model requests. Verify the full path before approving each launch. Offline signature checks for third-party apps do not check online revocation or guarantee the behavior of an app or its plug-ins.
 
 ## macOS · 什么会离开电脑？
 

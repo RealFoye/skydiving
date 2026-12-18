@@ -14,6 +14,14 @@ Control-only sessions supply control labels and bounds without surrounding field
 
 To exercise the packaged transport, put the `planner_http` test executable next to a staged app and its `brain/` folder. Run `python clients/windows/tests/check_session.py PATH_TO_TEST_EXE` in a fresh fixture directory. The provider, images and controls are synthetic.
 
+## 打开本机应用 · Opening a local app
+
+在执行模式输入 `打开 Word` 或 `open Chrome`。已打开时只匹配相应应用。目标尚未运行时，Skydiving 会在本机核对系统目录或 App Paths 和开始菜单中名称相符的安装记录。请在弹窗中核对完整路径，批准后还会再次核对文件与进程身份。每次启动都要单独批准，按 Esc 或切走会取消待处理的确认。只指引模式不启动程序。
+
+仅支持指定安装位置、可离线验证签名及原始文件名的第三方图形程序。请用明确的应用名或程序名，不接受路径、命令参数或脚本。多个版本、安装位置不受支持、程序转交其他进程或结果不明时，请先核对是否已打开，再手动选窗。不要重复提交。停止无法撤销已发出的启动请求。
+
+In execution mode, type `open Word` or `open Chrome`. If the program is closed, Skydiving checks the system directory or looks for matching local App Paths and Start menu entries. Verify the full path before approving each launch. Switching away or pressing Esc cancels a pending review. Guide mode never starts apps. Third-party GUI apps require a supported installation location, a locally verifiable signature and a matching original filename. Paths, arguments and scripts are refused. If verification fails or the program hands off to another process, check whether it opened and select its window manually. Stopping cannot undo a submitted launch.
+
 ## Windows 本机识字 · On-device OCR
 
 在本地指令模式选择窗口，输入 `本机识字` 或 `local ocr` 并核对授权。可见操作控件不足 3 个时，从所选窗口获取一帧，在本机识别中英文。预览只读，可用「清除」丢弃。控件充足时请用「读内容」。缺少识别器会提示，不下载语言包或改用云服务。Microsoft [Windows.Media.Ocr](https://learn.microsoft.com/en-us/uwp/api/windows.media.ocr?view=winrt-26100) 对桌面应用的正式支持限于有包标识的安装方式，便携版运行时按可用性尝试。
@@ -50,7 +58,7 @@ cargo test --locked --manifest-path clients/Cargo.toml -p freefall-windows --lib
 
 ## 自主路由、视觉接管与失败恢复 · Routing, visual gestures & recovery
 
-- **自动打开与跨窗口路由**：支持 `打开记事本，然后输入「春游」`、`切换到「练习窗口」，再点击搜索按钮`、`从「窗口A」读取包含「春游」的文字，填到「B」的「关键词」`。系统应用仅允许从系统目录启动白名单程序并等待稳定；多窗口重名时列出候选供选择。
+- **自动打开与跨窗口路由**：支持 `打开记事本，然后输入「春游」`、`切换到「练习窗口」，再点击搜索按钮`、`从「窗口A」读取包含「春游」的文字，填到「B」的「关键词」`。记事本、画图、计算器只从系统目录启动。第三方程序须按上文核验。多窗口重名时列出候选供选择。
 - **视觉定位与目标绑定键鼠**：本地支持 `接管点击`/`接管拖动`/`接管滚动`/`按键`（窗口千分比坐标 1–999，仅安全导航键）。AI 勾选「附窗口画面」后可在无标准控件窗口提议单步视觉操作，每步先在屏幕上框选目标并弹出确认，通过目标绑定的 `SendInput` 执行且拒绝用户按住修饰键时的输入。
 - **多步骤失败恢复**：提交前失败或按钮后未出现新控件时，最多自动重规划 2 次；已提交或结果不确定的操作绝不自动重试。
 

@@ -346,11 +346,18 @@ fn notepad(path: &Path) -> bool {
         .is_ok()
 }
 
+// Also delivered while MessageBox runs its own nested loop. Returning to
+// Skydiving cannot recover a launch approval invalidated by an app switch.
+thread_local! {
+    static APP_FOCUS_CHANGES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     // SAFETY: Win32 supplies the documented handles and message-specific parameters.
     // WM_APP notifications carry only scalar ids, never borrowed pointers.
     unsafe {
         match msg {
+            WM_ACTIVATEAPP if wp.0 == 0 => APP_FOCUS_CHANGES.set(APP_FOCUS_CHANGES.get().wrapping_add(1)),
             WM_COMMAND => {
                 let code = (wp.0 >> 16) as u32;
                 if code == BN_CLICKED

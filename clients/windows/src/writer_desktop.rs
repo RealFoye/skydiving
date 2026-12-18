@@ -23,6 +23,9 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::core::BSTR;
 
+#[path = "writer_launch.rs"]
+mod launch;
+use launch::Launch;
 #[path = "writer_session.rs"]
 mod session;
 
@@ -48,12 +51,6 @@ struct Pending {
     takeover: bool,
     target_window: isize,
 }
-struct Launch {
-    line: String,
-    since: Instant,
-    sampled: Option<Instant>,
-    last: Option<Target>,
-}
 #[derive(Default)]
 pub(super) struct Panel {
     launching: Option<Launch>,
@@ -76,8 +73,8 @@ impl Panel {
         self.pending.is_some() || self.launching.is_some()
     }
     pub fn cancel(&mut self) -> bool {
-        self.launching = None;
-        self.pending.take().is_some_and(|p| p.gate.cancel())
+        let started = self.launching.take().is_some_and(|l| l.submitted());
+        self.pending.take().is_some_and(|p| p.gate.cancel()) || started
     }
 }
 fn identify(raw: freefall_windows::winlist::RawWindow) -> Option<Target> {
@@ -1374,94 +1371,6 @@ impl Window {
             tr("请从列表中选择窗口。", "Select a window first.")
         });
     }
-    fn launch_for(&mut self, exe: &'static str, line: String) {
-        use std::os::windows::ffi::OsStringExt;
-        use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
-        let mut buf = [0; 1024];
-        let n = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
-        if n == 0 || n >= buf.len() {
-            self.status(issue(Issue::Unavailable));
-            return;
-        }
-        let dir = PathBuf::from(std::ffi::OsString::from_wide(&buf[..n]));
-        if !ask(
-            self.h,
-            &format!("{} {exe}?\n\n{line}", tr("打开系统应用", "Open system app")),
-        ) {
-            return;
-        }
-        if text(self.child(REQUEST)) != line || Command::new(dir.join(exe)).current_dir(dir).spawn().is_err() {
-            self.status(tr(
-                "无法启动。请先打开应用，再选择窗口。",
-                "Could not start. Open the app and select its window.",
-            ));
-            return;
-        }
-        self.desktop.launching = Some(Launch {
-            line,
-            since: Instant::now(),
-            sampled: None,
-            last: None,
-        });
-        self.status(tr(
-            "正在等应用窗口。可点停止，不会重复启动。",
-            "Waiting for the window. Stop to cancel. No relaunch.",
-        ));
-        self.refresh();
-    }
-
-    fn await_window(&mut self) {
-        let current = text(self.child(REQUEST));
-        let Some(wait) = self.desktop.launching.as_mut() else {
-            return;
-        };
-        if wait.since.elapsed() > Duration::from_secs(12) || current != wait.line {
-            self.desktop.launching = None;
-            self.refresh_targets();
-            self.refresh();
-            self.status(tr(
-                "未锁定唯一窗口。请手动选择，不会再次启动。",
-                "Could not bind one window. Select it manually. No relaunch.",
-            ));
-            return;
-        }
-        if wait.sampled.is_some_and(|t| t.elapsed() < Duration::from_millis(250)) {
-            return;
-        }
-        wait.sampled = Some(Instant::now());
-        let Some(r) = route::parse(&wait.line) else {
-            self.end_desktop();
-            return;
-        };
-        let list: Vec<_> = probe::raw_windows().into_iter().filter_map(identify).collect();
-        let Ok(idx) = route::resolve(&list, &r.destination) else {
-            wait.last = None;
-            return;
-        };
-        let now = &list[idx];
-        if wait.last.as_ref() != Some(now) {
-            wait.last = Some(now.clone());
-            return;
-        }
-        let front = unsafe { GetForegroundWindow() };
-        if front != self.h {
-            if front == probe::hwnd(now.window) {
-                unsafe {
-                    let _ = SetForegroundWindow(self.h);
-                }
-            }
-            self.status(tr(
-                "窗口已打开，回到 Skydiving 继续核对。",
-                "Window found. Return to Skydiving to review.",
-            ));
-            return;
-        }
-        let expected = now.clone();
-        self.desktop.launching = None;
-        self.refresh();
-        self.begin_request(REVIEW, Some(expected));
-    }
-
     pub(super) fn start_desktop(&mut self, command: usize) {
         self.begin_request(command, None);
     }
@@ -1486,14 +1395,25 @@ impl Window {
         }
     }
 
-    fn begin_request(&mut self, command: usize, launched: Option<Target>) {
+    fn begin_request(&mut self, command: usize, launched: Option<(Launch, Target)>) {
         let line = text(self.child(REQUEST));
         let choice = unsafe { SendMessageW(self.child(POLICY), CB_GETCURSEL, None, None).0 };
+        if launched.as_ref().is_some_and(|(l, _)| !l.unchanged(&line, choice)) {
+            self.status(issue(Issue::Stale));
+            return;
+        }
         let routed = if command == REVIEW && matches!(choice, 0..=4) {
             route::parse(&line)
         } else {
             None
         };
+        if command == REVIEW && routed.is_none() && route::requested_open(&line) {
+            self.status(tr(
+                "打开应用时请只填写应用名称。不要使用路径或命令行。",
+                "To open an app, use its name without a path or command line.",
+            ));
+            return;
+        }
         let mut index = unsafe { SendMessageW(self.child(TARGET), CB_GETCURSEL, None, None).0 };
         let mut flow = None;
         let instruction = if let Some(route) = routed {
@@ -1523,11 +1443,16 @@ impl Window {
                     }
                 }
             }
-            match route::resolve(&self.desktop.targets, &route.destination) {
+            let destination = if route.open {
+                route::resolve_app(&self.desktop.targets, &route.destination)
+            } else {
+                route::resolve(&self.desktop.targets, &route.destination)
+            };
+            match destination {
                 Ok(i) => {
                     if launched
                         .as_ref()
-                        .is_some_and(|expected| expected != &self.desktop.targets[i])
+                        .is_some_and(|(l, expected)| expected != &self.desktop.targets[i] || !l.owns(expected))
                     {
                         self.status(issue(Issue::Stale));
                         return;
@@ -1538,10 +1463,18 @@ impl Window {
                     }
                     if route.task.is_empty() && flow.is_none() {
                         let t = &self.desktop.targets[i];
-                        if ask(
-                            self.h,
+                        if choice == 2
+                            || (launched.is_some() && unsafe { GetForegroundWindow() } == probe::hwnd(t.window))
+                        {
+                            self.status(tr("已核对并选中窗口。", "Window verified and selected."));
+                            return;
+                        }
+                        if launch::ask_active(
+                            self,
                             &format!("{}?\n{}", tr("切换到这个窗口", "Switch to this window"), label(t)),
-                        ) {
+                        ) && text(self.child(REQUEST)) == line
+                            && launched.as_ref().is_none_or(|(l, _)| l.owns(t))
+                        {
                             let h = probe::hwnd(t.window);
                             if identify(probe::raw_window(h)).as_ref() == Some(t) {
                                 unsafe {
@@ -1559,9 +1492,16 @@ impl Window {
                         return;
                     }
                 }
+                Err(Issue::Stale) if route.open => {
+                    self.status(tr(
+                        "只有窗口标题符合。请核对并选择窗口，或用“切换到”指定完整标题。",
+                        "Only the title matches. Check and select the window, or use “switch to” with its exact title.",
+                    ));
+                    return;
+                }
                 Err(Issue::Missing) if launched.is_none() => {
-                    if let Some(exe) = route::launcher(&route.destination) {
-                        self.launch_for(exe, line);
+                    if route.open && choice != 2 {
+                        self.launch_for(line, choice);
                     } else {
                         self.status(tr(
                             "请先手动打开该应用，或填写已打开窗口的完整标题。",
@@ -1598,6 +1538,12 @@ impl Window {
             ));
             return;
         };
+        if let Some((launch, _)) = &launched
+            && !launch.review_target(self, &t)
+        {
+            self.status(tr("已停止，应用可能已打开。", "Stopped. The app may already be open."));
+            return;
+        }
         let original = line;
         let line = instruction;
         let mut source = None;

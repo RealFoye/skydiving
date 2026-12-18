@@ -38,6 +38,7 @@ from ..tasks import TaskStore
 from ..elements import ElementStore
 from ..types import Frame, Message
 from .dispatch import DryRunOnly, SessionBrain, WireGate, WireSink, scripted
+from .evidence import IntentEvidence
 
 HEADER = struct.Struct(">BdI")
 ACTION_TIMES_KEPT = 200
@@ -1129,23 +1130,6 @@ class Session:
                 detail = {"error": "live session closed"} if disconnected else {}
                 await self.emit("live.state", on=False, provider=agent.backend.name, **detail)
 
-    async def _find_local_text(self, needle: str) -> str | None:
-        """Check local accessibility elements for `needle` (case-insensitive) without calling any model."""
-        candidates: list[dict] = []
-        if self.elements and self.elements.latest is not None:
-            candidates.extend(self.elements.latest.elements.values())
-        if not candidates and "ax.query" in self.capabilities and not self.local:
-            queried = await self.ax_query()
-            if queried:
-                candidates.extend(queried)
-        for el in candidates:
-            for key in ("title", "label", "name", "value"):
-                val = el.get(key)
-                if isinstance(val, str) and needle in val.lower():
-                    role = str(el.get("role") or "element")
-                    return f"{role}: {val.strip()}"[:120]
-        return None
-
     async def ax_query(self):
         """Actionable elements of the session's target app (only that app when
         one is set; the frontmost app only without a target), in frame px."""
@@ -1348,23 +1332,23 @@ class Session:
 
                 async def act_intent():
                     await self.fresh()
-                    before_changes = self.ring.changes
-                    before_t = self.clock.now()
-                    before_had_text = (
-                        (await self._find_local_text(expect_clean.lower())) is not None
-                        if expect_clean and self.mode != "dry-run"
-                        else False
-                    )
+                    before = IntentEvidence(self, expect_clean)
                     b = self.brain()
-                    results = await b.raw(lines)
+                    b.executor.before_post = before.before_post
+                    try:
+                        results = await b.raw(lines)
+                    finally:
+                        b.executor.before_post = None
+                    accepted = {"allow", "confirm"} if self.mode == "dry-run" else {"allow"}
                     failed = (
-                        len(b.timings) < len(lines)
-                        or any(m.extra.get("error") or m.extra.get("verdict") == "deny" for m in b.timings)
+                        len(b.timings) != len(lines)
+                        or b.interrupted.is_set()
+                        or any(m.extra.get("error") or m.extra.get("verdict") not in accepted for m in b.timings)
                     )
                     if failed:
                         return {
                             "results": results,
-                            "changed": self.ring.changes > before_changes,
+                            "changed": self.ring.changes > before.changes,
                             "verified": False,
                             "matched": None,
                             "reason": "action_failed",
@@ -1373,42 +1357,13 @@ class Session:
                         return {
                             "results": results,
                             "changed": False,
-                            "verified": expect_clean is None,
+                            "verified": False,
                             "matched": None,
                             "dry_run": True,
+                            "reason": "dry_run",
                         }
-                    deadline = time.monotonic() + timeout_s
-                    changed = self.ring.changes > before_changes
-                    if (wait_change or expect_clean) and not changed:
-                        rem = max(0.05, deadline - time.monotonic())
-                        frame = await self.ring.wait_change_after(before_t, rem)
-                        changed = frame is not None or self.ring.changes > before_changes
-                    matched = None
-                    if expect_clean:
-                        needle = expect_clean.lower()
-                        while True:
-                            matched = await self._find_local_text(needle)
-                            if (matched is not None and (not before_had_text or changed)) or time.monotonic() >= deadline:
-                                break
-                            await asyncio.sleep(min(0.1, max(0.01, deadline - time.monotonic())))
-                            if not changed and self.ring.changes > before_changes:
-                                changed = True
-                    if expect_clean:
-                        verified = (
-                            matched is not None
-                            and (not before_had_text or changed)
-                            and (changed if wait_change else True)
-                        )
-                    elif wait_change:
-                        verified = changed
-                    else:
-                        verified = True
-                    return {
-                        "results": results,
-                        "changed": changed,
-                        "verified": verified,
-                        "matched": matched,
-                    }
+                    observation = await before.observe(self, wait_change=wait_change, timeout=timeout_s)
+                    return {"results": results, **observation}
 
                 self.job = asyncio.create_task(act_intent())
                 try:

@@ -853,6 +853,14 @@ public final class ClientSession {
     /// the user's language before suggesting another attempt.
     static func failureText(_ error: ErrorEvent) -> String {
         switch error.code {
+        case "read_only":
+            return tr("已按只读要求拦下操作。请核对当前页面。", "The request is read-only. No conflicting action was allowed.")
+        case "search_scope":
+            return tr("未确认指定范围内的搜索框。请打开目标页面或核对检索来源。", "No verified search field in the requested source. Check the page or confirm the source.")
+        case "duplicate_destination":
+            return tr("已经创建过目标，请先检查该文件，避免重复新建。", "An output was already created. Check it before continuing.")
+        case "missing_effect":
+            return tr("没有收到对应操作的回执，请先检查目标，避免重复执行。", "No matching operation was acknowledged. Check the target before retrying.")
         case "drawing_interrupted":
             return tr("绘制中断，已停止。请先检查画布上留下的笔画。", "Drawing stopped. Check the canvas for partial strokes.")
         case "drawing_unavailable":

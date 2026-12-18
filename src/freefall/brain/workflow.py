@@ -13,6 +13,7 @@ from dataclasses import dataclass, replace
 
 from ..types import Message
 from ..safety.delivery import Delivery
+from .intent import RequestScope, plain_request, quoted_ranges, requires_interaction
 from .lanes import Lane
 from .loop import RunResult
 
@@ -23,8 +24,6 @@ MULTI = re.compile(
     r"[，,；;。\n]\s*(?:再|并|另|等)|(?:^|\n)\s*1[.)、].*\n\s*2[.)、]|"
     r"\b(?:then|in parallel|meanwhile|after that|at the same time)\b", re.I | re.S
 )
-# A quoted message or document body may itself describe a procedure.
-QUOTED = re.compile(r'“[^”]*”|「[^」]*」|"[^"]*"|‘[^’]*’')
 PLAN = """Split one user request into a JSON array of 2 to 8 steps, or [] if not appropriate.
 Each object has only text, kind and needs. Copy contiguous user text verbatim in original order.
 Concatenating all text must reproduce the entire request, including qualifiers and app names.
@@ -58,13 +57,31 @@ class Step:
 
 
 def native_drawing(text):
-    request = QUOTED.sub("", text)
+    request = plain_request(text)
     return (bool(re.search(r"画笔|绘制|手绘|涂鸦|画一|画个|画小|\b(draw|sketch|paint)\b", request, re.I))
             and not re.search(r"插图|图片附件|插入图片|png|不要画|别画|don't draw", request, re.I))
 
 
 def compound(text):
-    return 0 < len(text) <= 1800 and bool(MULTI.search(QUOTED.sub("", text)))
+    return 0 < len(text) <= 1800 and bool(MULTI.search(plain_request(text)))
+
+
+def combined_read(text: str) -> bool:
+    """Fuse a visible read and a text transformation, with no executor.
+
+    Keep the grammar deliberately small. Unrecognized clauses take the normal
+    planner path. Never submit inputs to fill in a missing observation.
+    """
+    if len(text) > 1800 or quoted_ranges(text):
+        return False
+    return bool(re.fullmatch(
+        r"(?:请|帮我)?先?(?:读(?:取|一下)?|看(?:一下)?|提取|识别)(?:当前|这个|屏幕上的?)"
+        r"(?:页面|网页|屏幕|窗口|表格|文档|图片|图表|内容)(?:中|上|里)?(?:的)?(?:文字|内容|标题|数据|数字|要点)?"
+        r"\s*[，,；;]?\s*(?:然后|接着|再|随后)(?:把它)?(?:翻译(?:成|为)?(?:中文|英文|英语|日语|法语)|"
+        r"提炼要点|概括|总结|总结成(?:[一二三四五六七八九十1-9]条)?(?:要点|摘要)|列出要点)"
+        r"|(?:read|extract) (?:this|the current) (?:page|screen|image|window|table)(?: title| text)?"
+        r",? then (?:summarize(?: it)?|translate(?: it)? (?:to|into) (?:chinese|english|japanese|french)|list the key points)",
+        text.strip().rstrip("。.!！"), re.I))
 
 
 def parse_steps(text: str, data) -> list[Step]:
@@ -72,11 +89,11 @@ def parse_steps(text: str, data) -> list[Step]:
         return []
     # A plan is an optimization, never a way to drop conditions or take a
     # quoted instruction out of context. Keep those tasks in one planner.
-    if re.search(r"如果|除非|不要|先别|等我|只需|仅限|\b(if|unless|don't|do not|only)\b", QUOTED.sub("", text), re.I):
+    if re.search(r"如果|除非|不要|先别|等我|只需|仅限|\b(if|unless|don't|do not|only)\b", plain_request(text), re.I):
         return []
     steps = []
     boundary = 0
-    quotes = [m.span() for m in QUOTED.finditer(text)]
+    quotes = quoted_ranges(text)
     for index, obj in enumerate(data, 1):
         if not isinstance(obj, dict) or set(obj) != {"text", "kind", "needs"}:
             return []
@@ -93,10 +110,12 @@ def parse_steps(text: str, data) -> list[Step]:
         if boundary and text[:boundary].rstrip(" \t")[-1:] not in "，,；;。\n." and not re.match(
                 r"然后|随后|接着|同时|并行|再|最后|第.步|(?:then|in parallel|meanwhile|after that)\b", clause, re.I):
             return []
-        if boundary and not needs and re.match(r"然后|接着|随后|最后|再|(?:then|after that)\b", clause, re.I):
+        if boundary and index - 1 not in needs and re.match(r"然后|接着|随后|最后|再|(?:then|after that)\b", clause, re.I):
             return []
         if boundary and len(needs) < 2 and re.search(r"两者|二者|这两项|\bboth\b", clause, re.I):
             return []
+        if kind != "act" and requires_interaction(part):
+            return []  # a model cannot turn a required UI operation into a text answer
         delivery = Delivery.for_request(part)
         if delivery.requested and (kind != "act" or (boundary and len(needs) != 1)):
             return []  # merge or compose upstream, then submit that one result
@@ -196,6 +215,7 @@ async def run_workflow(session, brain, task, provider_for_step, action_brain, *,
     """Called inside the existing session timeout, cancellation and mode boundary."""
     text = task.title
     mode = session.mode
+    scope = RequestScope.from_text(text)
     remaining = brain.cfg.max_turns
     initial = True
     snapshot = None
@@ -212,10 +232,13 @@ async def run_workflow(session, brain, task, provider_for_step, action_brain, *,
         return (not session.stopping and session.current == task.id and not session.guard_tripped()
                 and session.mode == mode and (mode != "drive" or session.consent))
 
-    plan = await timed("plan", 0, json_reply(brain.provider, PLAN, text, budget=brain.cfg.max_tokens))
-    if not valid():
-        return RunResult("stopped")
-    steps = parse_steps(text, plan)
+    if combined_read(text):
+        steps = [Step(text, "read", ())]
+    else:
+        plan = await timed("plan", 0, json_reply(brain.provider, PLAN, text, budget=brain.cfg.max_tokens))
+        if not valid():
+            return RunResult("stopped")
+        steps = parse_steps(text, plan)
     if lane := getattr(session, "lane", None):
         steps = [replace(step, lane=lane) for step in steps]
     if not steps:
@@ -267,6 +290,7 @@ async def run_workflow(session, brain, task, provider_for_step, action_brain, *,
         operator = brain if initial else action_brain()
         initial = False
         operator.cfg.max_turns = remaining
+        operator.request_scope = scope
         operator.cfg.native_pen = mode == "drive" and native_drawing(step.text)
         operator.gate.delivery = brain.gate.delivery
         operator.gate.has_upstream_data = bool(inputs)

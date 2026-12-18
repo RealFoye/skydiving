@@ -10,6 +10,7 @@ from .. import draw
 from ..act.quartz import DryRunBackend
 from ..act.executor import Executor, ExecResult
 from ..act.keys import KEY_CODES
+from ..brain.intent import StepIntent
 from ..brain.lanes import ALLOWED as LANE_VERBS
 from ..brain.loop import Brain
 from ..clock import ActionTiming
@@ -98,6 +99,7 @@ class WireGate(SafetyGate):
         )
 
         self.held = session.held
+        self.intent = None  # user scope only, never inferred from provider or page text
         self.delivery = None  # scoped to one direct request, shared by its desktop steps
         self._search_keys = {}
         self.has_upstream_data = False
@@ -171,6 +173,11 @@ class WireGate(SafetyGate):
         return v
 
     async def finalize(self, cmd, v):
+        # Assessments may run in parallel. Only this ordered check can see
+        # receipts for the commands that actually reached this client.
+        if self.intent and (reason := self.intent.refusal(cmd, self.keys_down(cmd))):
+            self.intent.blocked = reason
+            v = Verdict("deny", reason)
         sending = False
         if self.delivery:
             search = self._search_keys.pop(id(cmd), None) is cmd
@@ -231,6 +238,7 @@ class WireSink(Executor):
         self.clipboard_said = False
         self.pen_stroke = None
         self.pen_progress = PenProgress()
+        self.before_post = None  # optional observation on this direct command batch only
 
     def sync_held(self):
         """Mirror client.state without treating mouse_left as a keyboard key.
@@ -345,6 +353,8 @@ class WireSink(Executor):
                 item["ax_only"] = True
         decided = s.clock.now()
         await s.label("Working")
+        if self.before_post is not None:
+            self.before_post(s, cmd)
         reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
         if not reply or reply.get("ok") is not True:
             return ExecResult(cmd, error=(reply or {}).get("error") or "no acknowledgement")
@@ -494,6 +504,13 @@ class SessionBrain(Brain):
                 assessment.cancel()
             self._stop_drawing("repeated stroke or unrelated action during continuation")
             return
+        if cmd.verb == "point" and self.gate.intent and (self.gate.intent.scope.read_only or self.gate.intent.search):
+            if assessment:
+                assessment.cancel()
+            self.gate.intent.blocked = "read_only" if self.gate.intent.scope.read_only else "search_scope"
+            self._not_run(cmd)
+            self.killswitch.trigger("pointer outside request scope")
+            return
         if cmd.verb == "point" or self.refuses(cmd):
             # Not sent to the client: the pointer lane returns lines, and each
             # one comes back through this method (cmd id, gate, client ack).
@@ -507,6 +524,17 @@ class SessionBrain(Brain):
             return
         if self.refuses_draw(cmd, timing, assessment):
             return  # over a limit or not drawable on this client: no command id, the run goes on
+        if (cmd.verb == "done" and self.gate.intent and not self.gate.intent.satisfied()
+                and not self.gate.intent.receipts and not getattr(self, "_asked_for_effect", False)):
+            # One chance to correct a premature completion only if we
+            # have no receipt. Do not replay a previous write.
+            if assessment:
+                assessment.cancel()
+            self._asked_for_effect = True
+            self._refused_turn = True
+            self._not_run(cmd)
+            self.feedback.append("No action was acknowledged. Check the target before acting. If blocked, use say.")
+            return
         if not s.local:
             self.executor.sync_held()
         s.serial += 1
@@ -518,6 +546,8 @@ class SessionBrain(Brain):
         if timing.extra.get("repeat_skipped"):
             return  # The repeat guard skips this line. A different action may follow.
         error = timing.extra.get("error")
+        if self.gate.intent and not error and timing.extra.get("verdict") == "allow":
+            self.gate.intent.record(cmd, self.gate.keys_down(cmd))
         if error and cmd.verb in draw.ALL_DRAW_VERBS:
             # A drawing the client could not show (over a password field, too
             # many on screen, drawing paused): the model gets the feedback
@@ -633,7 +663,25 @@ class SessionBrain(Brain):
         return result
 
     async def run(self, task):
+        intent = None
+        if not self.cfg.dry_run and not self.cfg.guide and not self.cfg.native_pen:
+            intent = StepIntent.for_step(task, getattr(self, "request_scope", None))
+            if intent.constrained:
+                self.gate.intent = intent
+                self.cfg.early_done_threshold = None
+                self.hints.append(intent.hint())
+                if intent.scope.read_only or intent.search:
+                    self.pointer = None
         result = await super().run(task)
+        if intent and (intent.blocked or (result.status == "done" and not intent.satisfied())):
+            result.status, result.summary, result.verified_p = "unverified", "", None
+            result.failure_code = intent.blocked or "missing_effect"
+            result.error = {
+                "missing_effect": "No matching operation was acknowledged. Check the target before retrying.",
+                "duplicate_destination": "An output was already created. Check it before continuing.",
+                "read_only": "The request is read-only. No conflicting action was allowed.",
+                "search_scope": "No verified search control within the requested source. Check the page.",
+            }[result.failure_code]
         await self.report_updates()
         if result.status == "stopped" and self._pen_interrupted:
             result.failure_code = "drawing_interrupted"

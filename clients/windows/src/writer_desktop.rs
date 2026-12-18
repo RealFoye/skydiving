@@ -23,6 +23,9 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::core::BSTR;
 
+#[path = "writer_session.rs"]
+mod session;
+
 const LIMIT: Duration = Duration::from_secs(12);
 type Outcome = Result<String, Issue>;
 enum Event {
@@ -140,8 +143,8 @@ fn issue(i: Issue) -> &'static str {
             "Invalid proposal for this mode. Stopped.",
         ),
         Issue::Limit => tr(
-            "已达到本次 6 步上限，请核对结果。",
-            "Six-action limit reached. Check the result.",
+            "本次步骤已达上限，请核对结果。",
+            "Step limit reached. Check the result.",
         ),
         Issue::Repeated => tr(
             "检测到重复操作，已停止，请核对上次结果。",
@@ -194,6 +197,12 @@ enum Work {
     Controls,
     Read,
     Local(Vec<Action>, bool),
+    Session {
+        setup: Setup,
+        goal: String,
+        mode: Mode,
+        pictures: bool,
+    },
     Model {
         planner: Box<Planner>,
         task: Task,
@@ -258,6 +267,15 @@ impl Request {
 
     fn run(&mut self, job: Work) -> Outcome {
         match job {
+            Work::Session {
+                setup,
+                goal,
+                mode,
+                pictures,
+            } => {
+                self.mode = mode;
+                self.shared_session(setup, &goal, pictures)
+            }
             Work::Controls => self.work(None),
             Work::Read => self.collect_text(None),
             Work::Transfer(from, contains, field) => {
@@ -296,6 +314,7 @@ impl Request {
                 planner.prepare(&self.gate)?;
                 // Task-scoped WGC stream: reused across turns and closed immediately on exit.
                 let mut watcher = if pictures {
+                    WinAx::single()?.picture_safe(&self.t)?;
                     Some(WindowWatcher::open(&self.t).map_err(|_| Issue::NoFrame)?)
                 } else {
                     None
@@ -357,6 +376,7 @@ impl Request {
                     };
                     self.valid()?;
                     let jpeg = if let Some(w) = watcher.as_mut() {
+                        ax.picture_safe(&self.t)?;
                         let cached = w
                             .sample_fingerprint()
                             .ok()
@@ -382,6 +402,9 @@ impl Request {
                     } else {
                         None
                     };
+                    if pictures {
+                        ax.picture_safe(&self.t)?;
+                    }
                     self.valid()?;
                     self.progress(tr("模型正在规划，按住说话可中断…", "Planning. Hold to interrupt…"))?;
                     let next = match planner.decide(&task, &list, jpeg.as_deref(), &self.gate) {
@@ -693,6 +716,9 @@ impl Request {
         self.apply(&mut ax, &list, &action)
     }
     fn apply_gesture(&mut self, gesture: &Gesture, reason: &str) -> Outcome {
+        self.gesture_with_review(gesture, reason, None)
+    }
+    fn gesture_with_review(&mut self, gesture: &Gesture, reason: &str, reviewed: Option<session::Reviewed>) -> Outcome {
         self.valid()?;
         let h = probe::hwnd(self.t.window);
         if unsafe { IsIconic(h).as_bool() } {
@@ -717,9 +743,11 @@ impl Request {
         } else {
             format!("{summary}\n{}「{reason}」", tr("目标说明", "Target "))
         };
-        // Visual pointer gestures (Point, Drag) ALWAYS confirm; scroll/key follow unified policy.
+        // Only a single-use, revalidated GUI approval may satisfy this review.
         let action = Action::Gesture(gesture.clone());
-        if policy::needs_confirmation(
+        if let Some(verified) = reviewed {
+            verified.check(self, &action)?;
+        } else if policy::needs_confirmation(
             self.mode,
             self.auto_actions,
             &action,
@@ -793,6 +821,15 @@ impl Request {
     }
 
     fn apply(&mut self, ax: &mut WinAx, list: &[desktop::Control], action: &Action) -> Outcome {
+        self.apply_with_review(ax, list, action, None)
+    }
+    fn apply_with_review(
+        &mut self,
+        ax: &mut WinAx,
+        list: &[desktop::Control],
+        action: &Action,
+        reviewed: Option<session::Reviewed>,
+    ) -> Outcome {
         let i = action.resolve(list)?;
         let original = &list[i];
         let node = ax.live(i, &self.t, original, None)?;
@@ -838,7 +875,9 @@ impl Request {
         };
         // Unified permission policy: high-risk UIA buttons (checked on both real OS name and AutomationId),
         // cross-window transfers, and pointer gestures always confirm; routine steps honor explicit auto_actions_v1 opt-in.
-        if policy::needs_confirmation(
+        if let Some(verified) = reviewed {
+            verified.check(self, action)?;
+        } else if policy::needs_confirmation(
             self.mode,
             self.auto_actions,
             action,
@@ -1638,10 +1677,10 @@ impl Window {
                 ));
                 return;
             }
-            if pictures && self.prefs.provider == Provider::DeepSeek {
+            if pictures && matches!(self.prefs.provider, Provider::DeepSeek | Provider::ChatGPT) {
                 self.status(tr(
-                    "当前 DeepSeek 入口仅使用控件，请取消附图或改选视觉模型。",
-                    "Use controls only with DeepSeek or choose a vision model.",
+                    "当前模型入口仅支持控件，请取消附图或改选视觉模型。",
+                    "Use controls only with this provider or choose a vision model.",
                 ));
                 return;
             }
@@ -1653,6 +1692,7 @@ impl Window {
                 ));
                 return;
             }
+            let shared = provider != Provider::Existing && freefall_windows::portable::available();
             let destination = if provider == Provider::ChatGPT {
                 tr(
                     "发往 OpenAI，使用 ChatGPT 订阅的 Codex 额度。",
@@ -1683,19 +1723,12 @@ impl Window {
             };
             let policy = if self.prefs.auto_actions_v1 && mode != Mode::Guide {
                 tr(
-                    "当前已开启「免确认」：常规操作自动执行；高风险按钮、跨窗口传值和视觉点拖仍需确认；最多重规划 2 次。",
-                    "Auto-actions ON: routine steps run automatically; high-risk buttons, transfers & pointer gestures still confirm; up to 2 replans.",
+                    "已开启免确认。常规操作自动执行，高风险、跨窗口传值和按位置点击拖动仍需确认。",
+                    "Auto-actions enabled. High-risk actions, transfers, visual clicks and drags require review.",
                 )
             } else {
                 match mode {
-                    Mode::Review if choice == 4 || provider == Provider::ChatGPT => tr(
-                        "内置大脑可并行分析，可能额外调用模型并计费。每次操作都需确认；未提交步骤失败时最多重规划 2 次。",
-                        "The bundled planner can run parallel analysis with extra model calls. Review each action; up to 2 pre-commit replans.",
-                    ),
-                    Mode::Review => tr(
-                        "每一步都需要你确认；未提交步骤失败时最多重规划 2 次。",
-                        "Review each action. Up to 2 pre-commit replans.",
-                    ),
+                    Mode::Review => tr("每次操作都需确认。", "Review every action."),
                     Mode::Guide => tr("只指引，不操作。", "Guide only. No actions."),
                     Mode::AutoFill => tr(
                         "本次允许自动填空，应用可能自动提交。按钮、视觉接管和点击后的第一步仍需确认。",
@@ -1703,16 +1736,24 @@ impl Window {
                     ),
                 }
             };
+            let disclosure = if shared {
+                tr(
+                    "内置共享会话将发送任务、目标应用名、可见控件名称和步骤记录。最多执行 16 步，分析与核对可能多次调用模型。",
+                    "The private session shares your task, app name, visible control labels and step history. Up to 16 actions. Analysis and verification may use multiple model calls.",
+                )
+            } else {
+                tr(
+                    "兼容模式将发送任务、可见控件名称和步骤记录，最多 19 轮（含重规划）。",
+                    "Compatibility mode shares the goal, visible control names and step history for up to 19 turns (including replans).",
+                )
+            };
             let ask_text = format!(
                 "{}\n{}  {}\n{}\n\n{}\n{}\n\n{}\n{}",
                 label(&t),
                 name(provider),
                 self.prefs.model,
                 destination,
-                tr(
-                    "本次发送任务、可见控件名称和步骤记录，最多 9 轮（含重规划）。",
-                    "Shares the goal, visible control names and step history for up to 9 turns (including replans)."
-                ),
+                disclosure,
                 scope,
                 policy,
                 tr("同意开始本次任务？", "Start this task?")
@@ -1735,21 +1776,29 @@ impl Window {
                 model: self.prefs.model.clone(),
                 key: self.active_key.clone(),
             };
-            let planned = if choice == 4 {
-                Planner::bundled(setup, pictures)
-            } else {
-                Planner::new(setup, pictures)
-            };
-            let Ok(planner) = planned else {
-                self.status(issue(Issue::Model));
-                return;
-            };
             takeover = allow_gestures;
-            Work::Model {
-                planner: Box::new(planner),
-                task,
-                mode,
-                pictures,
+            if shared {
+                Work::Session {
+                    setup,
+                    goal: line.clone(),
+                    mode,
+                    pictures,
+                }
+            } else {
+                if choice == 4 || provider == Provider::ChatGPT {
+                    self.status(issue(Issue::NoBrain));
+                    return;
+                }
+                let Ok(planner) = Planner::new(setup, pictures) else {
+                    self.status(issue(Issue::Model));
+                    return;
+                };
+                Work::Model {
+                    planner: Box::new(planner),
+                    task,
+                    mode,
+                    pictures,
+                }
             }
         };
         if text(self.child(REQUEST)) != original {

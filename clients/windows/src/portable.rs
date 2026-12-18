@@ -151,3 +151,107 @@ impl Transport for Worker {
         }
     }
 }
+
+/// Bidirectional transport for the same v1 router as the native clients.
+/// Unlike /v1/window, either end can talk first. Keep reads and writes
+/// independent, bound both queues and never block the window's stop handler.
+pub struct SessionWorker {
+    child: Child,
+    tx: SyncSender<(bool, Vec<u8>)>,
+    rx: Receiver<String>,
+    pictures: bool,
+}
+
+impl Drop for SessionWorker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl SessionWorker {
+    pub fn start(setup: &Setup, pictures: bool) -> Result<Self, Issue> {
+        use crate::service::Provider;
+        setup.validate().map_err(|_| Issue::Model)?;
+        if matches!(setup.provider, Provider::Existing | Provider::Sample) {
+            return Err(Issue::Model);
+        }
+        if pictures && matches!(setup.provider, Provider::DeepSeek | Provider::ChatGPT) {
+            return Err(Issue::VisionUnavailable);
+        }
+        let mut child = command(setup.provider == Provider::ChatGPT, "freefall.server.portable")?
+            .arg("session")
+            .spawn()
+            .map_err(|_| Issue::NoBrain)?;
+        let mut input = child.stdin.take().expect("piped stdin");
+        let mut output = BufReader::new(child.stdout.take().expect("piped stdout"));
+        let (tx, requests) = mpsc::sync_channel::<(bool, Vec<u8>)>(12);
+        let (replies, rx) = mpsc::sync_channel(32);
+        let worker = Self {
+            child,
+            tx,
+            rx,
+            pictures,
+        };
+        let setup = serde_json::json!({
+            "provider": setup.provider, "key": setup.key, "model": setup.model, "pictures": pictures,
+        })
+        .to_string();
+        std::thread::Builder::new()
+            .name("session-write".into())
+            .spawn(move || {
+                if writeln!(input, "{setup}").is_err() || input.flush().is_err() {
+                    return;
+                }
+                drop(setup);
+                for (binary, bytes) in requests {
+                    let tag = (bytes.len() as u32) | ((binary as u32) << 31);
+                    if input.write_all(&tag.to_le_bytes()).is_err()
+                        || input.write_all(&bytes).is_err()
+                        || input.flush().is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .map_err(|_| Issue::NoBrain)?;
+        std::thread::Builder::new()
+            .name("session-read".into())
+            .spawn(move || {
+                loop {
+                    let mut line = String::new();
+                    if output.by_ref().take(1_000_002).read_line(&mut line).is_err() || !line.ends_with('\n') {
+                        break;
+                    }
+                    line.pop();
+                    if line.len() > 1_000_000 || replies.send(line).is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(|_| Issue::NoBrain)?;
+        Ok(worker)
+    }
+    fn write(&self, binary: bool, bytes: Vec<u8>) -> Result<(), String> {
+        if (binary && !self.pictures) || !(1..=3_100_000).contains(&bytes.len()) {
+            return Err("invalid frame".into());
+        }
+        self.tx.try_send((binary, bytes)).map_err(|_| "session stopped".into())
+    }
+}
+
+impl Transport for SessionWorker {
+    fn send_text(&mut self, text: String) -> Result<(), String> {
+        self.write(false, text.into_bytes())
+    }
+    fn send_binary(&mut self, bytes: Vec<u8>) -> Result<(), String> {
+        self.write(true, bytes)
+    }
+    fn recv(&mut self, timeout: Duration) -> Result<Option<Incoming>, String> {
+        match self.rx.recv_timeout(timeout) {
+            Ok(text) => Ok(Some(Incoming::Text(text))),
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Ok(Some(Incoming::Closed)),
+        }
+    }
+}

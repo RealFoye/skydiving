@@ -592,6 +592,8 @@ public struct SafetyEvent: Codable, Equatable, Sendable {
 public struct ConfirmRequest: Codable, Equatable, Sendable {
     public var confirm_id: String
     public var cmd_id: String?
+    public var operation: String?
+    public var element_table: String?
     public var summary: String
     public var countdown_s: Double
     public init(confirmID: String, cmdID: String?, summary: String, countdown: Double) {

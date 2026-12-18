@@ -139,6 +139,8 @@ impl Stream {
         let pool =
             Direct3D11CaptureFramePool::CreateFreeThreaded(&d3d.winrt, FORMAT, 2, size).map_err(err("frame pool"))?;
         let session = pool.CreateCaptureSession(&item).map_err(err("session"))?;
+        // Virtual pointers are drawn in a separate excluded layer.
+        let _ = session.SetIsCursorCaptureEnabled(false);
         session.StartCapture().map_err(err("start"))?;
         Ok(Stream {
             pool,
@@ -305,6 +307,18 @@ impl WindowWatcher {
             return Err("stale window".into());
         }
         Ok(frame)
+    }
+
+    /// Only enough lifetime for a requested observation. Both UIA checks
+    /// must pass before the JPEG leaves the caller.
+    pub fn observation(&mut self, source: [u32; 2]) -> Result<([u32; 2], Vec<u8>), String> {
+        let frame = self.fresh()?;
+        if [frame.width, frame.height] != source {
+            return Err("capture geometry changed".into());
+        }
+        let width = 1280.min((1280u64 * u64::from(frame.width) / u64::from(frame.height)).max(1) as u32);
+        let scaled = frame::downscale(frame, width);
+        Ok(([scaled.width, scaled.height], self.jpeg.encode(&scaled)?))
     }
 
     /// Cheap local fingerprint sample without JPEG encoding.

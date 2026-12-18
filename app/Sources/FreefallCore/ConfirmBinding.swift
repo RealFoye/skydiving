@@ -52,17 +52,20 @@ public struct ConfirmBindingGuard: Sendable {
     private struct Proposed: Sendable {
         var cmdID: String
         var context: ConfirmContext
+        var operation: String?
+        var table: String?
     }
 
     private var proposed: [String: Proposed] = [:]
-    private var bindings: [String: ConfirmContext] = [:]
+    private var bindings: [String: Proposed] = [:]
 
     public init() {}
 
     /// Capture the active context when the confirmation prompt is first shown.
-    public mutating func propose(confirmID: String, cmdID: String, context: ConfirmContext) {
+    public mutating func propose(confirmID: String, cmdID: String, context: ConfirmContext,
+                                 operation: String? = nil, table: String? = nil) {
         guard !confirmID.isEmpty else { return }
-        proposed[confirmID] = Proposed(cmdID: cmdID, context: context)
+        proposed[confirmID] = Proposed(cmdID: cmdID, context: context, operation: operation, table: table)
     }
 
     /// Verify that the context did not drift between prompt presentation and
@@ -74,7 +77,7 @@ public struct ConfirmBindingGuard: Sendable {
               item.context.driftReason(comparedTo: current, stage: "before approval") == nil else {
             return false
         }
-        bindings[item.cmdID] = item.context
+        bindings[item.cmdID] = item
         return true
     }
 
@@ -86,15 +89,20 @@ public struct ConfirmBindingGuard: Sendable {
 
     public mutating func bind(cmdID: String, context: ConfirmContext) {
         guard !cmdID.isEmpty, !context.isEmpty else { return }
-        bindings[cmdID] = context
+        bindings[cmdID] = Proposed(cmdID: cmdID, context: context, operation: nil, table: nil)
     }
 
     /// Consume and verify the saved context for `cmdID`.
     /// Returns nil when allowed, or a non-recoverable `confirm_stale` error if the
     /// frontmost app, dialog context, or focused element shifted after approval.
-    public mutating func verifyAndConsume(cmdID: String, current: ConfirmContext) -> String? {
+    public mutating func verifyAndConsume(cmdID: String, current: ConfirmContext,
+                                          operation: String? = nil, table: String? = nil) -> String? {
         guard let saved = bindings.removeValue(forKey: cmdID) else { return nil }
-        return saved.driftReason(comparedTo: current, stage: "after confirmation")
+        if let line = saved.operation, line.utf8.elementsEqual((operation ?? "").utf8) == false {
+            return "confirm_stale: approved operation changed"
+        }
+        if let id = saved.table, id != table { return "confirm_stale: approved table changed" }
+        return saved.context.driftReason(comparedTo: current, stage: "after confirmation")
     }
 
     public mutating func clear() {

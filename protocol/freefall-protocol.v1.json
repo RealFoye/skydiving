@@ -432,6 +432,8 @@
       "properties": {
         "confirm_id": {"type": "string"},
         "cmd_id": {"type": ["string", "null"]},
+        "operation": {"type": "string", "description": "Exact command line approved for this command ID, never evaluated as code."},
+        "element_table": {"type": "string", "description": "For a numbered action, the immutable table ID at review time."},
         "summary": {"type": "string"},
         "countdown_s": {"type": "number"}
       },

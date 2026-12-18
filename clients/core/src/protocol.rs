@@ -380,6 +380,10 @@ pub struct ConfirmRequest {
     pub confirm_id: String,
     #[serde(default)]
     pub cmd_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub element_table: Option<String>,
     pub summary: String,
     pub countdown_s: f64,
 }

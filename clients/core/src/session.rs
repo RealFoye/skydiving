@@ -5,6 +5,8 @@
 //! capture unless the user picks Private mode, confirmations denied by a
 //! client without UI, Esc twice stops everything.
 
+pub mod window;
+
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -19,6 +21,18 @@ use crate::privacy::{self, CaptureScope, FrameGuard, TargetBinding};
 use crate::protocol::*;
 use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent};
 use crate::transport::{Incoming, Transport};
+
+fn transmit(
+    transport: &mut impl Transport,
+    session: Option<&str>,
+    now: f64,
+    id: &mut u64,
+    kind: &str,
+    data: &impl Serialize,
+) -> Result<(), String> {
+    *id += 1;
+    transport.send_text(encode(kind, session, now, *id, data))
+}
 
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
@@ -115,9 +129,8 @@ impl<T: Transport> Client<T> {
     }
 
     fn send(&mut self, kind: &str, data: &impl Serialize) -> Result<(), String> {
-        self.ids += 1;
-        let text = encode(kind, self.session.as_deref(), self.now(), self.ids, data);
-        self.t.send_text(text)
+        let now = self.now();
+        transmit(&mut self.t, self.session.as_deref(), now, &mut self.ids, kind, data)
     }
 
     fn binding(&self) -> Option<TargetBinding> {

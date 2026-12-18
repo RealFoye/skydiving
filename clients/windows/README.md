@@ -1,5 +1,19 @@
 # Skydiving for Windows · Windows 11 x64 源码预览
 
+## 内置大脑与单窗口会话 · Private window sessions
+
+安装 `brain/` 后，普通 AI 核对、只指引、自动填空和内置大脑选项默认走同一 `/v1/session`。它在本机通过继承管道连接独立的 Python 进程，不需要监听端口。用户选择 8765 服务，或缺少便携环境时的直连模型，保留原来的兼容通道。任务开始后不会在连接中断时自动切换服务或重复操作。只指引不会提交输入。
+
+With the bundled runtime, all AI window modes use the shared `/v1/session` router over private pipes. The explicit port 8765 provider and direct connections without a bundle retain compatibility mode. An interrupted task never changes providers or replays an action. Guide mode posts no input.
+
+单窗口会话默认只提供控件名称和位置，不读出周围输入框的值。勾选附图后，按需抓取所选窗口并复核控件树。发现密码控件、无法确认范围或界面在核对期间变化时停止。会话不接收全屏、任意按键、剪贴板或运行命令。对照弹窗里的应用和操作，仅在目标与内容均正确时批准。一次授权只适用于一次操作。
+
+Control-only sessions supply control labels and bounds without surrounding field values. Optional images come from the selected window on demand. An unsafe or unverifiable control tree blocks sharing. Check the application and operation before approving. One approval covers one action. Full-display capture, arbitrary keys, clipboard access and command execution are unavailable over this channel.
+
+开发验证时，在 `skydiving.exe` 和 `brain/` 旁放置 `cargo test --locked --manifest-path clients/Cargo.toml -p freefall-windows --test planner_http --no-run` 生成的测试程序，运行 `python clients/windows/tests/check_session.py PATH_TO_TEST_EXE`。该脚本只使用合成控件、合成图片和本机回环假模型。请在新的测试目录执行，不要覆盖现有文件。
+
+To exercise the packaged transport, put the `planner_http` test executable next to a staged app and its `brain/` folder. Run `python clients/windows/tests/check_session.py PATH_TO_TEST_EXE` in a fresh fixture directory. The provider, images and controls are synthetic.
+
 ## 安全加固、16 步预算与画面新鲜度 · Confirmation hardening, 16-step budget & frame freshness
 
 - **确认拒绝零竞争与高风险识别增强**：拒绝、超时或关闭确认弹窗时严格阻止后台收到批准信号；高风险按钮识别同时覆盖简体/繁体中文及英文驼峰复合词（如 `SendButton`、`DeleteAccount`、`SignOut`），关闭免确认若写盘失败会明确提醒。
@@ -15,7 +29,7 @@
 - **更多模型预设**：除 ChatGPT 订阅、DeepSeek、OpenRouter、Ollama、LM Studio 外，新增 OpenAI API、通义千问（DashScope）和豆包（火山方舟 Ark）直连预设。
 
 - **Unified opt-in auto-confirm**: Settings → “Auto-confirm routine window actions” (off by default, requires idle modal risk acknowledgement; revoking while busy stops immediately). Cross-window transfers, visual pointer clicks/drags, and high-risk UIA buttons (send/delete/pay/transfer/submit/publish/format) always require confirmation.
-- **Task-scoped frame change detection**: Reuses one window-bound WGC stream during opted-in visual tasks (closed immediately on drop), runs local 16×16 luminance diffs for settle detection and retry cache reuse, and stops after 2 unchanged actions (`VisualStall`).
+- **Compatibility mode frame change detection**: Reuses one window-bound WGC stream during opted-in visual tasks (closed immediately on drop), runs local 16×16 luminance diffs for settle detection and retry cache reuse, and stops after 2 unchanged actions (`VisualStall`).
 - **Additional model presets**: Added OpenAI API, Qwen (DashScope), and Doubao (Volcengine Ark) alongside ChatGPT plan, DeepSeek, OpenRouter, Ollama, and LM Studio.
 
 ## 自主路由、视觉接管与失败恢复 · Routing, visual gestures & recovery

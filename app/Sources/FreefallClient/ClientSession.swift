@@ -1035,7 +1035,8 @@ public final class ClientSession {
     }
 
     func confirm(_ r: ConfirmRequest) {
-        confirmGuard.propose(confirmID: r.confirm_id, cmdID: r.cmd_id ?? "", context: currentConfirmContext())
+        confirmGuard.propose(confirmID: r.confirm_id, cmdID: r.cmd_id ?? "", context: currentConfirmContext(),
+                             operation: r.operation, table: r.element_table)
         if let o = overlay {
             o.model.requestConfirm(id: r.confirm_id, summary: r.summary,
                                    countdown: Self.confirmWait(requested: r.countdown_s, limit: confirmCountdown))
@@ -1269,7 +1270,8 @@ public final class ClientSession {
             return
         }
         let approved = confirmGuard.hasApproval(for: cmd.cmd_id)
-        if let staleReason = confirmGuard.verifyAndConsume(cmdID: cmd.cmd_id, current: currentConfirmContext()) {
+        if let staleReason = confirmGuard.verifyAndConsume(cmdID: cmd.cmd_id, current: currentConfirmContext(),
+                                                             operation: cmd.line, table: cmd.element?.table) {
             finish(cmd, ExecOutcome(ok: false, error: staleReason, via: "none"))
             return
         }

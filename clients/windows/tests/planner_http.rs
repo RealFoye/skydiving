@@ -110,3 +110,101 @@ fn portable_planner_uses_shared_scheduler() {
     gate.cancel();
     assert_eq!(planner.decide(&task, &controls, None, &gate), Err(Issue::Stale));
 }
+
+#[test]
+#[ignore = "Use check_session.py with the private bundle and synthetic v1 events"]
+fn portable_private_v1_session() {
+    use freefall_client_core::{
+        protocol::{AxElement, Mode as InputMode},
+        session::window::{Update, WindowClient},
+    };
+    use freefall_windows::portable::SessionWorker;
+    use std::time::{Duration, Instant};
+    let setup = Setup {
+        provider: match std::env::var("SKYDIVING_FIXTURE_PORT").as_deref() {
+            Ok("11434") => Provider::Ollama,
+            Ok("1234") => Provider::LmStudio,
+            _ => panic!("start the fixture"),
+        },
+        model: "fixture-model".into(),
+        key: String::new(),
+    };
+    let jpeg = std::fs::read(std::env::var("SKYDIVING_FIXTURE_IMAGE").unwrap()).unwrap();
+    for (goal, expected, pictures, mode) in [
+        ("输入测试文字", "type #1 \"纸飞机\"", false, InputMode::Background),
+        ("指出搜索框", "point #1", true, InputMode::Guide),
+        ("点击删除", "press #2", false, InputMode::Background),
+    ] {
+        let pipe = SessionWorker::start(&setup, pictures).unwrap();
+        let mut client = WindowClient::begin(pipe, "Fixture.exe", mode, pictures).unwrap();
+        let started = Instant::now();
+        let mut seen = Vec::new();
+        let mut reviewed = false;
+        loop {
+            assert!(started.elapsed() < Duration::from_secs(25), "no response to {goal}");
+            let Some(event) = client.poll(Duration::from_millis(50)).unwrap() else {
+                continue;
+            };
+            match event {
+                Update::Ready => {
+                    let controls = vec![
+                        AxElement {
+                            n: Some(1),
+                            role: "field".into(),
+                            title: Some("搜索".into()),
+                            x: 2,
+                            y: 5,
+                            w: 48,
+                            h: 10,
+                            ..Default::default()
+                        },
+                        AxElement {
+                            n: Some(2),
+                            role: "button".into(),
+                            title: Some("Delete".into()),
+                            x: 70,
+                            y: 20,
+                            w: 25,
+                            h: 10,
+                            ..Default::default()
+                        },
+                    ];
+                    assert_eq!(
+                        client.observe([128, 96], controls, pictures.then_some(&jpeg)).unwrap(),
+                        1
+                    );
+                    client.task(goal).unwrap();
+                }
+                Update::Review(r) => {
+                    assert_eq!(r.operation.as_deref(), Some("press #2"));
+                    assert_eq!(r.element_table.as_deref(), Some("w1"));
+                    assert_eq!(expected, "press #2");
+                    assert!(!reviewed);
+                    reviewed = true;
+                    client.confirm(&r.confirm_id, true).unwrap();
+                }
+                Update::Execute { command, approved, .. } => {
+                    assert_eq!(command.frame_seq, Some(1));
+                    assert_eq!(command.mode, Some(mode));
+                    if command.line.starts_with(expected) {
+                        assert_eq!(approved, expected == "press #2");
+                        assert_eq!(command.element.as_ref().unwrap().table, "w1");
+                    } else {
+                        assert!(
+                            command.line.starts_with("done"),
+                            "unexpected command {:?}",
+                            command.line
+                        );
+                    }
+                    client.finish(&command.cmd_id, true).unwrap();
+                    seen.push(command.line);
+                }
+                Update::Done => break,
+                Update::Say(_) | Update::Progress => {}
+            }
+        }
+        assert_eq!(seen.len(), 2, "{goal}: {seen:?}");
+        assert!(seen[0].starts_with(expected));
+        assert_eq!(reviewed, expected == "press #2");
+    }
+}

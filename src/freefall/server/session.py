@@ -481,7 +481,7 @@ class Session:
         """Plain document text only. No planner, screen, history, tools or task events."""
         try:
             async with asyncio.timeout(45):
-                model = get_provider(self.cfg.provider, self.cfg)
+                model = self.provider_for()
                 prompt = ("Write only the requested document body in the user's language. "
                           "No preamble, markdown fences or descriptions of actions. "
                           "Never operate apps or claim to have saved or sent anything. "
@@ -706,6 +706,10 @@ class Session:
 
         return get_pointer(self.cfg.pointer, self.cfg)
 
+    def provider_for(self, spec=None):
+        """One provider instance per planning step, within the session's trust boundary."""
+        return get_provider(spec or self.cfg.provider, self.cfg)
+
     def brain(self, provider=None, decider=None, planning=False, model=None):
         """planning=True: the provider writes the lines (a task), not the owner (`act`).
         model: a provider object to use instead of building one (instant commands)."""
@@ -721,7 +725,7 @@ class Session:
         sink.sync_held()
         guide = self.mode == "guide"
         b = SessionBrain(
-            provider=model or get_provider(provider or cfg.provider, cfg),
+            provider=model or self.provider_for(provider),
             decider=decision,
             ring=self.ring,
             executor=sink,
@@ -888,7 +892,7 @@ class Session:
                             log(f"workflow step={index} phase={phase} ms={ms}")
 
                         result = await run_workflow(self, b, t,
-                                                    lambda: get_provider(self.cfg.provider, self.cfg),
+                                                    self.provider_for,
                                                     lambda: self.brain(planning=True), timing=timing)
                     else:
                         result = await b.run(t.title)

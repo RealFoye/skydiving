@@ -1,0 +1,578 @@
+//! GUI version of a v1 session, scoped to one explicitly selected window.
+//! The owner supplies exactly that window's observations, checks identity and
+//! focus three times, and performs approved actions. There is deliberately no
+//! display capture, clipboard, generic keyboard, URL or launch backend here.
+use super::transmit;
+use crate::lines::{self, Button, Line};
+use crate::media::{self, MediaKind};
+use crate::protocol::*;
+use crate::transport::{Incoming, Transport};
+use serde::Serialize;
+use serde_json::json;
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, PartialEq)]
+pub enum Update {
+    Ready,
+    Progress,
+    Say(String),
+    Review(ConfirmRequest),
+    Execute {
+        command: WireCommand,
+        line: Line,
+        approved: bool,
+    },
+    Done,
+}
+
+pub struct WindowClient<T: Transport> {
+    pipe: T,
+    started: Instant,
+    id: u64,
+    session: Option<String>,
+    mode: Mode,
+    pictures: bool,
+    seq: u32,
+    table_seq: u32,
+    size: [u32; 2],
+    controls: Vec<AxElement>,
+    sent: bool,
+    reviewing: Option<ConfirmRequest>,
+    approval: Option<ConfirmRequest>,
+    in_flight: Option<String>,
+    used: HashSet<String>,
+    closed: bool,
+}
+
+impl<T: Transport> WindowClient<T> {
+    pub fn begin(pipe: T, app: &str, mode: Mode, pictures: bool) -> Result<Self, String> {
+        if !matches!(mode, Mode::Background | Mode::Guide)
+            || app.trim().is_empty()
+            || app.chars().count() > 256
+            || app.chars().any(char::is_control)
+        {
+            return Err("bound app and private mode required".into());
+        }
+        let mut client = Self {
+            pipe,
+            started: Instant::now(),
+            id: 0,
+            session: None,
+            mode,
+            pictures,
+            seq: 0,
+            table_seq: 0,
+            size: [0, 0],
+            controls: Vec::new(),
+            sent: false,
+            reviewing: None,
+            approval: None,
+            in_flight: None,
+            used: HashSet::new(),
+            closed: false,
+        };
+        client.send(
+            ev::SESSION_CREATE,
+            &json!({
+                "client": "freefall-windows/gui", "displays": [], "modes": [mode],
+                "mode": mode, "platform": "windows", "capture": "app", "target_app": app,
+                "input_backend": "uia", "capabilities": ["ax.elements"],
+                "app_notes": false, "confirmations": true,
+            }),
+        )?;
+        Ok(client)
+    }
+
+    fn send(&mut self, kind: &str, data: &impl Serialize) -> Result<(), String> {
+        transmit(
+            &mut self.pipe,
+            self.session.as_deref(),
+            self.started.elapsed().as_secs_f64(),
+            &mut self.id,
+            kind,
+            data,
+        )
+    }
+
+    fn table(&self) -> String {
+        format!("w{}", self.table_seq)
+    }
+
+    /// Publish an initial observation and a new one only when state is needed.
+    /// Coordinates are in the selected window's current frame, never desktop DIPs.
+    pub fn observe(&mut self, size: [u32; 2], controls: Vec<AxElement>, jpeg: Option<&[u8]>) -> Result<u32, String> {
+        if self.session.is_none()
+            || self.closed
+            || self.reviewing.is_some()
+            || self.approval.is_some()
+            || self.in_flight.is_some()
+            || self.pictures != jpeg.is_some()
+            || jpeg.is_some_and(|b| b.is_empty() || b.len() > 3_000_000)
+            || size.iter().any(|&v| !(1..=16384).contains(&v))
+            || controls.len() > 150
+            || controls.iter().enumerate().any(|(i, el)| {
+                let role = el.role.to_ascii_lowercase();
+                el.n != Some(i as u32 + 1)
+                    || el.value.is_some()
+                    || role.trim().is_empty()
+                    || role.contains("password")
+                    || role.contains("secure")
+                    || el.x < 0
+                    || el.y < 0
+                    || el.w <= 0
+                    || el.h <= 0
+                    || el.x.saturating_add(el.w) > size[0] as i64
+                    || el.y.saturating_add(el.h) > size[1] as i64
+            })
+        {
+            return Err("invalid observation".into());
+        }
+        self.seq = self.seq.checked_add(1).ok_or("frame overflow")?;
+        let seq = self.seq;
+        if let Some(bytes) = jpeg {
+            self.pipe.send_binary(media::encode(
+                MediaKind::ScreenFrame,
+                self.started.elapsed().as_secs_f64(),
+                seq,
+                bytes,
+            ))?;
+            self.send(
+                ev::FRAME_META,
+                &FrameMeta {
+                    seq,
+                    width: size[0],
+                    height: size[1],
+                    display: 0,
+                    scale: 1.,
+                    changed_rect: None,
+                    region: Some([0., 0., size[0] as f64, size[1] as f64]),
+                    windows: Some(1),
+                },
+            )?;
+        }
+        let changed = self.size != size || self.controls != controls;
+        if changed {
+            self.table_seq = seq;
+            self.controls = controls;
+            self.size = size;
+        }
+        self.send(
+            ev::AX_ELEMENTS,
+            &AxElements {
+                table: self.table(),
+                frame_seq: seq,
+                frame: size,
+                elements: changed.then(|| self.controls.clone()),
+                truncated: None,
+                unchanged: (!changed).then_some(true),
+            },
+        )?;
+        Ok(seq)
+    }
+
+    pub fn task(&mut self, goal: &str) -> Result<(), String> {
+        if self.sent || self.closed || self.seq == 0 || !(1..=1800).contains(&goal.trim().chars().count()) {
+            return Err("one bounded task after observation required".into());
+        }
+        self.sent = true;
+        self.send(ev::INPUT_TEXT_APPEND, &json!({"text":goal}))
+    }
+
+    pub fn confirm(&mut self, id: &str, approved: bool) -> Result<(), String> {
+        let review = self.reviewing.take().ok_or("unexpected reply")?;
+        if self.closed || review.confirm_id != id {
+            self.closed = true;
+            return Err("different approval".into());
+        }
+        self.approval = approved.then_some(review);
+        self.closed = !approved;
+        self.send(
+            ev::CONFIRM_REPLY,
+            &ConfirmReply {
+                confirm_id: id.into(),
+                approved,
+            },
+        )
+    }
+
+    /// A failed execution is terminal. Never reissue an ambiguous operation.
+    pub fn finish(&mut self, cmd: &str, ok: bool) -> Result<(), String> {
+        if self.closed || self.in_flight.take().as_deref() != Some(cmd) {
+            self.closed = true;
+            return Err("unexpected receipt".into());
+        }
+        self.closed = !ok;
+        self.send(
+            ev::COMMAND_RESULTS,
+            &CommandResults {
+                results: vec![CommandResult {
+                    cmd_id: cmd.into(),
+                    ok,
+                    at: self.started.elapsed().as_secs_f64(),
+                    error: (!ok).then(|| "target_unavailable".into()),
+                    observed: None,
+                }],
+            },
+        )
+    }
+
+    pub fn stop(&mut self) {
+        if self.session.is_some() && !self.closed {
+            let cmd_ids = self.in_flight.take().into_iter().collect();
+            let _ = self.send(
+                ev::INPUT_NACK,
+                &InputNack {
+                    scope: NackScope::Escape,
+                    cmd_ids,
+                    released: vec![],
+                },
+            );
+        }
+        self.closed = true;
+    }
+
+    pub fn poll(&mut self, timeout: Duration) -> Result<Option<Update>, String> {
+        if self.closed || self.in_flight.is_some() || self.reviewing.is_some() {
+            return Err("session not ready".into());
+        }
+        let Some(message) = self.pipe.recv(timeout)? else {
+            return Ok(None);
+        };
+        let result = self.decode(message);
+        if result.is_err() {
+            self.closed = true;
+        }
+        result.map(Some)
+    }
+
+    fn decode(&mut self, message: Incoming) -> Result<Update, String> {
+        let Incoming::Text(text) = message else {
+            return Err("unexpected end of session".into());
+        };
+        let env: Envelope = serde_json::from_str(&text).map_err(|_| "malformed envelope")?;
+        let event = BrainEvent::parse(&text)?;
+        if self.session.is_none() {
+            if let BrainEvent::SessionCreated(c) = event
+                && !c.session.is_empty()
+                && env.session.as_ref() == Some(&c.session)
+            {
+                self.session = Some(c.session);
+                return Ok(Update::Ready);
+            }
+            return Err("missing session.created".into());
+        }
+        if env.session != self.session {
+            return Err("different session".into());
+        }
+        match event {
+            BrainEvent::Label(_) | BrainEvent::Other(_) => Ok(Update::Progress),
+            BrainEvent::TaskUpdated(t) if t.state == "active" => Ok(Update::Progress),
+            BrainEvent::TaskUpdated(t) if self.sent && t.state == "done" && self.approval.is_none() => {
+                self.closed = true;
+                Ok(Update::Done)
+            }
+            BrainEvent::Say(s) if self.sent => Ok(Update::Say(s.text)),
+            BrainEvent::ConfirmRequest(r) if self.sent && self.mode == Mode::Background => {
+                if self.approval.is_some()
+                    || r.confirm_id.is_empty()
+                    || !self.used.insert(format!("r:{}", r.confirm_id))
+                    || r.cmd_id
+                        .as_ref()
+                        .is_none_or(|id| id.is_empty() || self.used.contains(id))
+                    || r.operation.as_deref().is_none_or(str::is_empty)
+                    || r.summary.trim().is_empty()
+                    || !(0.0..=60.).contains(&r.countdown_s)
+                    || r.countdown_s == 0.
+                {
+                    return Err("unbound confirmation".into());
+                }
+                let line = lines::parse(r.operation.as_deref().unwrap_or_default())?;
+                if !line.posts_input()
+                    || !self.permitted(&line)
+                    || line.is_element() != r.element_table.is_some()
+                    || r.element_table.as_ref().is_some_and(|t| t != &self.table())
+                {
+                    return Err("unsupported confirmation".into());
+                }
+                self.reviewing = Some(r.clone());
+                Ok(Update::Review(r))
+            }
+            BrainEvent::Commands(mut c) if self.sent && c.cmds.len() == 1 => self.command(c.cmds.remove(0)),
+            _ => Err("unexpected session event".into()),
+        }
+    }
+
+    fn permitted(&self, line: &Line) -> bool {
+        match line {
+            Line::NoInput { .. } | Line::Wait { .. } => true,
+            Line::TypeElement { .. } | Line::PressElement { .. } => self.mode == Mode::Background,
+            Line::Click {
+                button: Button::Left,
+                count: 1,
+                ..
+            }
+            | Line::Drag { .. }
+            | Line::Scroll { dx: 0, .. } => self.mode == Mode::Background && self.pictures,
+            _ => false,
+        }
+    }
+
+    fn command(&mut self, command: WireCommand) -> Result<Update, String> {
+        let line = lines::parse(&command.line)?;
+        let seq = command.frame_seq.ok_or("missing frame")?;
+        if command.mode != Some(self.mode)
+            || command.cmd_id.is_empty()
+            || self.used.len() > 512
+            || !self.used.insert(command.cmd_id.clone())
+            || !self.permitted(&line)
+            || command.seq != Some(seq)
+            || seq == 0
+            || seq > self.seq
+            || (line.posts_input() && seq < self.table_seq)
+        {
+            return Err("stale or unsupported command".into());
+        }
+        let number = match &line {
+            Line::PressElement { n } | Line::TypeElement { n, .. } => Some(*n),
+            Line::NoInput { verb } if verb == "point" => command
+                .line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.strip_prefix('#'))
+                .and_then(|s| s.parse().ok()),
+            _ => None,
+        };
+        match (number, &command.element) {
+            (Some(n), Some(reference))
+                if n > 0
+                    && (n as usize) <= self.controls.len()
+                    && reference.n == n
+                    && reference.table == self.table()
+                    && seq >= self.table_seq
+                    && self.controls[n as usize - 1].enabled != Some(false) => {}
+            (None, None) => {}
+            _ => return Err("element reference changed".into()),
+        }
+        let approved = if let Some(a) = self.approval.take() {
+            if a.cmd_id.as_ref() != Some(&command.cmd_id)
+                || a.operation.as_ref() != Some(&command.line)
+                || a.element_table.as_ref() != command.element.as_ref().map(|el| &el.table)
+            {
+                return Err("confirmation no longer matches".into());
+            }
+            true
+        } else {
+            false
+        };
+        let inside = |x, y| (0..self.size[0] as i64).contains(&x) && (0..self.size[1] as i64).contains(&y);
+        if let Some((x, y)) = line.point()
+            && (seq != self.seq
+                || !inside(x, y)
+                || matches!(line, Line::Drag { x2, y2, .. } if !inside(x2, y2))
+                || (matches!(line, Line::Click { .. } | Line::Drag { .. }) && !approved))
+        {
+            return Err("unapproved or stale visual action".into());
+        }
+        self.in_flight = Some(command.cmd_id.clone());
+        Ok(Update::Execute {
+            command,
+            line,
+            approved,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::{MemTransport, mem_pair};
+    use serde_json::Value;
+
+    fn event(t: &mut MemTransport, kind: &str, data: Value) {
+        t.send_text(encode(kind, Some("s"), 0.5, 1, &data)).unwrap();
+    }
+
+    fn read(t: &mut MemTransport) -> Envelope {
+        let Some(Incoming::Text(text)) = t.recv(Duration::ZERO).unwrap() else {
+            panic!()
+        };
+        serde_json::from_str(&text).unwrap()
+    }
+
+    fn element(name: &str) -> AxElement {
+        AxElement {
+            n: Some(1),
+            role: "button".into(),
+            title: Some(name.into()),
+            x: 4,
+            y: 8,
+            w: 20,
+            h: 12,
+            ..Default::default()
+        }
+    }
+
+    fn start(mode: Mode, pictures: bool) -> (WindowClient<MemTransport>, MemTransport) {
+        let (a, mut b) = mem_pair();
+        let mut client = WindowClient::begin(a, "Fixture", mode, pictures).unwrap();
+        let create = read(&mut b);
+        assert_eq!(create.data["capture"], "app");
+        assert_eq!(create.data["modes"], json!([mode]));
+        assert_eq!(create.data["capabilities"], json!(["ax.elements"]));
+        assert_eq!(create.data["target_app"], "Fixture");
+        assert!(client.task("no frame yet").is_err());
+        event(&mut b, ev::SESSION_CREATED, json!({"session":"s","brain":"fixture"}));
+        assert_eq!(client.poll(Duration::ZERO).unwrap(), Some(Update::Ready));
+        client
+            .observe([120, 80], vec![element("Delete")], pictures.then_some(&[1, 2, 3]))
+            .unwrap();
+        if pictures {
+            let Some(Incoming::Binary(bytes)) = b.recv(Duration::ZERO).unwrap() else {
+                panic!()
+            };
+            let (kind, _, n, data) = media::decode(&bytes).unwrap();
+            assert_eq!((kind, n, data), (MediaKind::ScreenFrame, 1, &[1u8, 2, 3][..]));
+            assert_eq!(read(&mut b).kind, ev::FRAME_META);
+        }
+        let table = read(&mut b);
+        assert_eq!(table.data["table"], "w1");
+        assert!(table.data["elements"][0].get("value").is_none());
+        client.task("test").unwrap();
+        assert!(client.task("another").is_err());
+        assert_eq!(read(&mut b).kind, ev::INPUT_TEXT_APPEND);
+        (client, b)
+    }
+
+    fn cmd() -> Value {
+        json!({"cmd_id":"c","line":"press #1","seq":1,"frame_seq":1,"mode":"background",
+              "element":{"n":1,"table":"w1"}})
+    }
+
+    fn approve(c: &mut WindowClient<MemTransport>, t: &mut MemTransport, yes: bool) {
+        event(
+            t,
+            ev::CONFIRM_REQUEST,
+            json!({"cmd_id":"c","confirm_id":"r","operation":"press #1",
+            "element_table":"w1","summary":"Delete","countdown_s":60}),
+        );
+        assert!(matches!(c.poll(Duration::ZERO).unwrap(), Some(Update::Review(_))));
+        c.confirm("r", yes).unwrap();
+        assert_eq!(read(t).data["approved"], yes);
+    }
+
+    #[test]
+    fn one_permit_and_one_receipt_only() {
+        let (mut c, mut t) = start(Mode::Background, false);
+        approve(&mut c, &mut t, true);
+        event(&mut t, ev::COMMANDS, json!({"cmds":[cmd()]}));
+        assert!(matches!(
+            c.poll(Duration::ZERO).unwrap(),
+            Some(Update::Execute { approved: true, .. })
+        ));
+        c.finish("c", true).unwrap();
+        assert_eq!(read(&mut t).data["results"][0]["ok"], true);
+        event(&mut t, ev::COMMANDS, json!({"cmds":[cmd()]}));
+        assert!(c.poll(Duration::ZERO).is_err());
+        assert!(c.finish("c", true).is_err());
+    }
+
+    #[test]
+    fn reject_mismatched_approvals_modes_and_frames() {
+        for (k, v) in [
+            ("cmd_id", json!("else")),
+            ("line", json!("type #1 \"replaced\"")),
+            ("element", json!({"n":1,"table":"different"})),
+            ("element", json!({"n":2,"table":"w1"})),
+            ("frame_seq", json!(2)),
+            ("mode", json!("drive")),
+            ("seq", json!(0)),
+        ] {
+            let (mut c, mut t) = start(Mode::Background, false);
+            approve(&mut c, &mut t, true);
+            let mut command = cmd();
+            command[k] = v;
+            event(&mut t, ev::COMMANDS, json!({"cmds":[command]}));
+            assert!(c.poll(Duration::ZERO).is_err());
+        }
+        let (mut c, mut t) = start(Mode::Background, false);
+        approve(&mut c, &mut t, false);
+        event(&mut t, ev::COMMANDS, json!({"cmds":[cmd()]}));
+        assert!(c.poll(Duration::ZERO).is_err());
+    }
+
+    #[test]
+    fn refuse_extra_pixels_controls_and_unauthorized_operations() {
+        let (mut c, mut t) = start(Mode::Background, false);
+        assert!(c.observe([120, 80], vec![], Some(&[1])).is_err());
+        for el in [
+            AxElement {
+                value: Some("private".into()),
+                ..element("a")
+            },
+            AxElement {
+                role: "SecureEdit".into(),
+                ..element("a")
+            },
+            AxElement {
+                w: i64::MAX,
+                ..element("a")
+            },
+        ] {
+            assert!(c.observe([120, 80], vec![el], None).is_err());
+        }
+        assert_eq!(c.observe([120, 80], vec![element("Delete")], None), Ok(2));
+        let data = read(&mut t).data;
+        assert_eq!(data["unchanged"], true);
+        assert_eq!(data["frame_seq"], 2);
+        assert!(data.get("elements").is_none());
+        assert_eq!(c.observe([120, 80], vec![element("Search")], None), Ok(3));
+        assert_eq!(read(&mut t).data["table"], "w3");
+        event(&mut t, ev::COMMANDS, json!({"cmds":[cmd()]}));
+        assert!(c.poll(Duration::ZERO).is_err());
+
+        for s in [
+            "type \"injection\"",
+            "press ctrl+v",
+            "open Browser",
+            "click 10 10",
+            "drag 1 1 12 10",
+            "scroll 10 81 0 1",
+            "press enter",
+            "hold mouse_left",
+        ] {
+            let (mut c, mut t) = start(Mode::Background, true);
+            let mut command = cmd();
+            command["line"] = json!(s);
+            command["element"] = Value::Null;
+            event(&mut t, ev::COMMANDS, json!({"cmds":[command]}));
+            assert!(c.poll(Duration::ZERO).is_err(), "{s}");
+        }
+    }
+
+    #[test]
+    fn guide_cannot_post_and_stop_will_not_wait_for_server() {
+        let (mut c, mut t) = start(Mode::Guide, false);
+        let mut command = cmd();
+        command["mode"] = json!("guide");
+        event(&mut t, ev::COMMANDS, json!({"cmds":[command]}));
+        assert!(c.poll(Duration::ZERO).is_err());
+        let (mut c, mut t) = start(Mode::Background, false);
+        c.stop();
+        c.stop();
+        assert_eq!(read(&mut t).kind, ev::INPUT_NACK);
+        assert!(t.recv(Duration::ZERO).unwrap().is_none());
+        assert!(c.poll(Duration::ZERO).is_err());
+    }
+
+    #[test]
+    fn refuse_unexpected_session_or_batch() {
+        let (mut c, mut t) = start(Mode::Background, false);
+        t.send_text(encode(ev::COMMANDS, Some("old"), 0., 1, &json!({"cmds":[cmd()]})))
+            .unwrap();
+        assert!(c.poll(Duration::ZERO).is_err());
+        let (mut c, mut t) = start(Mode::Background, false);
+        event(&mut t, ev::COMMANDS, json!({"cmds":[cmd(),cmd()]}));
+        assert!(c.poll(Duration::ZERO).is_err());
+    }
+}

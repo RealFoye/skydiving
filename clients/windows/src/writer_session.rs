@@ -1,0 +1,406 @@
+//! Private, task-scoped /v1/session for the Windows GUI. All UIA and WGC
+//! objects live on the desktop worker. An I/O failure is terminal: never
+//! silently switch planners or replay an operation after a lost receipt.
+use super::*;
+use freefall_client_core::{
+    lines::{self, Line},
+    protocol::{Mode as WireMode, WireCommand},
+    session::window::{Update, WindowClient},
+};
+use freefall_windows::{
+    desktop::session::{Approved, Context, Proposed, View, dimensions},
+    portable::SessionWorker,
+};
+use windows::Win32::UI::WindowsAndMessaging::{GUITHREADINFO, GetGUIThreadInfo, GetWindowThreadProcessId};
+
+type Link = WindowClient<SessionWorker>;
+
+struct Observation {
+    ax: WinAx,
+    view: View,
+    jpeg: Option<Vec<u8>>,
+}
+
+pub(super) struct Reviewed {
+    token: Approved,
+    // Visual gestures bind the exact window image as well as the UIA tree.
+    image: Option<Vec<u8>>,
+}
+
+impl Reviewed {
+    pub(super) fn check(self, request: &Request, action: &Action) -> Result<(), Issue> {
+        let context = request.context()?;
+        self.token.consume(&context, action)?;
+        if let Some(image) = self.image {
+            let next = request.picture(&context)?;
+            if image != next.1 {
+                return Err(Issue::Stale);
+            }
+        }
+        request.valid()
+    }
+}
+
+impl Request {
+    fn context_with(&self, controls: Vec<desktop::Control>) -> Result<Context, Issue> {
+        self.valid()?;
+        let h = probe::hwnd(self.t.window);
+        let raw = probe::raw_window(h);
+        if raw.iconic || identify(raw.clone()).as_ref() != Some(&self.t) {
+            return Err(Issue::Stale);
+        }
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: only handle identities from this specific target thread.
+        unsafe {
+            let thread = GetWindowThreadProcessId(h, None);
+            if thread == 0 || GetGUIThreadInfo(thread, &mut info).is_err() {
+                return Err(Issue::Stale);
+            }
+        }
+        let context = Context {
+            target: self.t.clone(),
+            bounds: raw.bounds,
+            foreground: unsafe { GetForegroundWindow() }.0 as isize,
+            thread_focus: [info.hwndFocus, info.hwndActive, info.hwndCaret].map(|w| w.0 as isize),
+            controls,
+        };
+        self.valid()?;
+        Ok(context)
+    }
+
+    fn context(&self) -> Result<Context, Issue> {
+        self.valid()?;
+        self.context_with(WinAx::single()?.controls(&self.t)?)
+    }
+
+    fn picture(&self, context: &Context) -> Result<([u32; 2], Vec<u8>), Issue> {
+        let ax = WinAx::single()?;
+        ax.picture_safe(&self.t)?;
+        self.valid()?;
+        let image = WindowWatcher::open(&self.t)
+            .map_err(|_| Issue::NoFrame)?
+            .observation(dimensions(context.bounds)?)
+            .map_err(|_| Issue::NoFrame)?;
+        ax.picture_safe(&self.t)?;
+        if self.context()? != *context {
+            return Err(Issue::Stale);
+        }
+        Ok(image)
+    }
+
+    fn publish(&mut self, client: &mut Link, pictures: bool) -> Result<Observation, Issue> {
+        self.progress(tr("正在核对选定窗口…", "Checking the selected window…"))?;
+        let mut ax = WinAx::single()?;
+        let controls = self.observe(&mut ax, None, false)?;
+        let context = self.context_with(controls)?;
+        let (size, jpeg) = if pictures {
+            let (size, data) = self.picture(&context)?;
+            (size, Some(data))
+        } else {
+            if context.controls.is_empty() {
+                return Err(Issue::Missing);
+            }
+            (dimensions(context.bounds)?, None)
+        };
+        let view = View::new(context, size)?;
+        if view.elements.is_empty() && !pictures {
+            return Err(Issue::Missing);
+        }
+        self.valid()?;
+        client
+            .observe(size, view.elements.clone(), jpeg.as_deref())
+            .map_err(|_| Issue::InvalidPlan)?;
+        Ok(Observation { ax, view, jpeg })
+    }
+
+    fn verify_observation(&self, obs: &Observation, action: &Action) -> Result<Context, Issue> {
+        self.valid()?;
+        let now = self.context()?;
+        if now != obs.view.context {
+            return Err(Issue::Stale);
+        }
+        if let Action::Gesture(g) = action {
+            let Some(expected) = obs.jpeg.as_ref() else {
+                return Err(Issue::NoFrame);
+            };
+            g.events(now.bounds)?;
+            if self.picture(&now)?.1 != *expected {
+                return Err(Issue::Stale);
+            }
+        } else {
+            let i = action.resolve(&now.controls)?;
+            obs.ax.live(i, &self.t, &now.controls[i], None)?;
+        }
+        self.valid()?;
+        Ok(now)
+    }
+
+    fn review(&mut self, obs: &Observation, action: &Action, summary: &str) -> Result<Reviewed, Issue> {
+        let context = self.verify_observation(obs, action)?;
+        let mut image = None;
+        let description = match action {
+            Action::Click(n) => format!("{}「{n}」", tr("点击", "Click ")),
+            Action::SelectTab(n) => format!("{}「{n}」", tr("切换标签", "Switch tab ")),
+            Action::Fill { field, value } => format!(
+                "{}「{field}」\n{}「{value}」",
+                tr("空白输入框", "Empty field "),
+                tr("填入", "Fill ")
+            ),
+            Action::Gesture(g) => {
+                image = Some(obs.jpeg.clone().ok_or(Issue::NoFrame)?);
+                let detail = match g {
+                    Gesture::Point([x, y]) => format!("{} ({x}, {y})", tr("点击", "Click")),
+                    Gesture::Drag([x, y], [u, v]) => format!("{} ({x}, {y}) → ({u}, {v})", tr("拖动", "Drag")),
+                    Gesture::Scroll([x, y], dy) => format!("{} ({x}, {y}) · {dy}", tr("滚动", "Scroll")),
+                    Gesture::Key(_) => return Err(Issue::InvalidPlan),
+                };
+                if let Some(rect) = g.preview_box(context.bounds)? {
+                    self.events
+                        .send(Event::Mark(rect, detail.clone()))
+                        .map_err(|_| Issue::Stale)?;
+                }
+                format!(
+                    "{detail}\n{}",
+                    tr(
+                        "以上为千分比坐标。将临时切换到所选窗口，使用一次实体鼠标操作。请松开组合键。",
+                        "Coordinates are per thousand. This briefly activates the window for one pointer action. Release modifiers."
+                    )
+                )
+            }
+            _ => return Err(Issue::InvalidPlan),
+        };
+        let proposed = Proposed::new(context, action.clone());
+        let description = if summary.is_empty() {
+            description
+        } else {
+            if summary.chars().count() > 2400 || !desktop::clean(&summary.replace(['\n', '\r', '\t'], " ")) {
+                return Err(Issue::InvalidPlan);
+            }
+            format!(
+                "{description}\n\n{} \n{summary}",
+                tr("共享会话的核对信息", "Session review")
+            )
+        };
+        self.confirm(description)?;
+        let token = proposed.approve(&self.verify_observation(obs, action)?)?;
+        Ok(Reviewed { token, image })
+    }
+
+    fn needs_local_review(&self, obs: &Observation, action: &Action) -> Result<bool, Issue> {
+        if matches!(action, Action::Gesture(_)) {
+            return Ok(true);
+        }
+        let controls = &obs.view.context.controls;
+        let control = &controls[action.resolve(controls)?];
+        Ok(policy::needs_confirmation(
+            self.mode,
+            self.auto_actions,
+            action,
+            self.after.as_ref(),
+            self.source.is_some(),
+        ) || policy::is_high_risk_label(&control.id)
+            || policy::is_high_risk_label(&control.name))
+    }
+
+    fn show_session_text(&self, text: &str) -> Result<(), Issue> {
+        if text.trim().is_empty() {
+            return Ok(());
+        }
+        if text.chars().count() > 8000 || !desktop::clean(&text.replace(['\n', '\r', '\t'], " ")) {
+            return Err(Issue::InvalidPlan);
+        }
+        self.events
+            .send(Event::Report(format!(
+                "{}\r\n{}",
+                tr("模型回复 · 请核对实际结果", "Model reply · check the result"),
+                text.replace("\r\n", "\n").replace('\n', "\r\n")
+            )))
+            .map_err(|_| Issue::Stale)
+    }
+
+    fn point(&self, obs: &Observation, command: &WireCommand) -> Result<(), Issue> {
+        let context = self.context()?;
+        if context != obs.view.context {
+            return Err(Issue::Stale);
+        }
+        let rect = if let Some(el) = &command.element {
+            let i = obs.view.index(el.n)?;
+            let c = &context.controls[i];
+            obs.ax.live(i, &self.t, c, None)?;
+            c.bounds
+        } else {
+            let p = command.target.ok_or(Issue::Missing)?;
+            if obs.jpeg.is_none() || !p.x.is_finite() || !p.y.is_finite() {
+                return Err(Issue::NoFrame);
+            }
+            gesture::guide_box(obs.view.normalized(p.x as i64, p.y as i64)?, context.bounds)?
+        };
+        self.valid()?;
+        self.events
+            .send(Event::Mark(
+                rect,
+                tr("仅作指引，没有点击。", "Guide only. Nothing was clicked.").into(),
+            ))
+            .map_err(|_| Issue::Stale)
+    }
+
+    pub(super) fn shared_session(&mut self, setup: Setup, goal: &str, pictures: bool) -> Outcome {
+        self.progress(tr("正在启动本机共享会话…", "Starting a private session…"))?;
+        let pipe = SessionWorker::start(&setup, pictures)?;
+        let mode = if self.mode == Mode::Guide {
+            WireMode::Guide
+        } else {
+            WireMode::Background
+        };
+        let mut client = WindowClient::begin(pipe, &self.t.image, mode, pictures).map_err(|_| Issue::NoBrain)?;
+        let result = self.drive_session(&mut client, goal, pictures);
+        client.stop();
+        result
+    }
+
+    fn drive_session(&mut self, client: &mut Link, goal: &str, pictures: bool) -> Outcome {
+        let start = Instant::now();
+        let mut last = Instant::now();
+        let mut obs = None;
+        let mut approval = None;
+        let mut completed = Vec::<Action>::new();
+        let mut steps = 0;
+        loop {
+            if start.elapsed() > Duration::from_secs(440) || last.elapsed() > Duration::from_secs(55) {
+                return Err(Issue::Timeout);
+            }
+            if self.since.elapsed() > Duration::from_secs(4) {
+                self.progress(tr("会话正在规划，按停止可中断…", "Planning. Choose Stop to interrupt…"))?;
+            }
+            if !self.gate.waiting() {
+                return Err(Issue::Stale);
+            }
+            let Some(event) = client.poll(Duration::from_millis(20)).map_err(|_| Issue::Model)? else {
+                continue;
+            };
+            self.valid()?;
+            last = Instant::now();
+            match event {
+                Update::Ready => {
+                    obs = Some(self.publish(client, pictures)?);
+                    client.task(goal).map_err(|_| Issue::InvalidPlan)?;
+                    self.progress(tr("正在分析任务…", "Analyzing the task…"))?;
+                }
+                Update::Progress => {}
+                Update::Say(text) => self.show_session_text(&text)?,
+                Update::Review(r) => {
+                    let source = obs.as_ref().ok_or(Issue::Stale)?;
+                    let line = lines::parse(r.operation.as_deref().ok_or(Issue::InvalidPlan)?)
+                        .map_err(|_| Issue::InvalidPlan)?;
+                    let action = source.view.resolve(&line)?;
+                    if completed.len() >= agent::MAX_STEPS {
+                        return Err(Issue::Limit);
+                    }
+                    if completed.contains(&action) {
+                        return Err(Issue::Repeated);
+                    }
+                    match self.review(source, &action, &r.summary) {
+                        Ok(token) => {
+                            if last.elapsed().as_secs_f64() >= r.countdown_s {
+                                return Err(Issue::Timeout);
+                            }
+                            approval = Some(token);
+                            client.confirm(&r.confirm_id, true).map_err(|_| Issue::Stale)?;
+                            last = Instant::now();
+                        }
+                        Err(e) => {
+                            let _ = client.confirm(&r.confirm_id, false);
+                            return Err(e);
+                        }
+                    }
+                }
+                Update::Execute {
+                    command,
+                    line,
+                    approved,
+                } => {
+                    steps += 1;
+                    if steps > 60 || approved != approval.is_some() {
+                        return Err(Issue::Limit);
+                    }
+                    let current = obs.as_mut().ok_or(Issue::Stale)?;
+                    let mut refresh = false;
+                    match line {
+                        Line::NoInput { ref verb } => {
+                            if verb == "point" {
+                                self.point(current, &command)?
+                            }
+                            if verb == "done"
+                                && let Some((_, tail)) = command.line.split_once(' ')
+                                && let Ok(s) = serde_json::from_str::<String>(tail.trim())
+                            {
+                                self.show_session_text(&s)?;
+                            }
+                        }
+                        Line::Wait { ms } => {
+                            let until = Instant::now() + Duration::from_millis(ms);
+                            while Instant::now() < until {
+                                if !self.gate.waiting() {
+                                    return Err(Issue::Stale);
+                                }
+                                std::thread::sleep(Duration::from_millis(15));
+                            }
+                            refresh = true;
+                        }
+                        _ => {
+                            if self.mode == Mode::Guide || completed.len() >= agent::MAX_STEPS {
+                                return Err(Issue::Limit);
+                            }
+                            let action = current.view.resolve(&line)?;
+                            if completed.contains(&action) {
+                                return Err(Issue::Repeated);
+                            }
+                            self.verify_observation(current, &action)?;
+                            let mut review = approval.take();
+                            if review.is_none() && self.needs_local_review(current, &action)? {
+                                review = Some(self.review(current, &action, "")?);
+                            }
+                            if last.elapsed() > Duration::from_secs(68) {
+                                return Err(Issue::Timeout);
+                            }
+                            let result = match &action {
+                                Action::Gesture(g) => self.gesture_with_review(g, "", review),
+                                _ => self.apply_with_review(
+                                    &mut current.ax,
+                                    &current.view.context.controls,
+                                    &action,
+                                    review,
+                                ),
+                            };
+                            let note = match result {
+                                Ok(s) => s,
+                                Err(e) => {
+                                    let _ = client.finish(&command.cmd_id, false);
+                                    return Err(e);
+                                }
+                            };
+                            completed.push(action);
+                            self.completed(completed.len(), &note)?;
+                            refresh = true;
+                        }
+                    }
+                    client.finish(&command.cmd_id, true).map_err(|_| Issue::Unconfirmed)?;
+                    if refresh {
+                        obs = Some(self.publish(client, pictures)?)
+                    }
+                    last = Instant::now();
+                }
+                Update::Done => {
+                    return Ok(tr(
+                        "共享会话已结束，请核对上方记录。",
+                        "Session ended. Check the record above.",
+                    )
+                    .into());
+                }
+            }
+        }
+    }
+}

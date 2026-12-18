@@ -36,3 +36,16 @@ import FreefallCore
     #expect(gate.verifyAndConsume(cmdID: "c", current: changed)?.hasPrefix("confirm_stale:") == true)
     #expect(!gate.hasApproval(for: "c"))
 }
+
+@Test func aCommandIDCannotAuthorizeAReplacementOperationOrTable() {
+    let ctx = ConfirmContext(frontmostApp: "Notes")
+    var gate = ConfirmBindingGuard()
+    for (line, table, allowed) in [("press #2", "A", false), ("press #1", "B", false), ("press #1", "A", true)] {
+        gate.propose(confirmID: "review", cmdID: "c", context: ctx, operation: "press #1", table: "A")
+        let approved = gate.approve(confirmID: "review", current: ctx)
+        #expect(approved)
+        let failure = gate.verifyAndConsume(cmdID: "c", current: ctx, operation: line, table: table)
+        #expect((failure == nil) == allowed)
+        #expect(!gate.hasApproval(for: "c"))
+    }
+}

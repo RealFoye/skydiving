@@ -6,6 +6,7 @@ pub mod policy;
 pub mod readiness;
 pub mod recovery;
 pub mod route;
+pub mod session;
 pub mod vision;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

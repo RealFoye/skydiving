@@ -1,0 +1,68 @@
+"""No system input, screenshots, user configuration or external endpoint."""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from PIL import Image
+
+
+def check(command):
+    replies = ['type #1 "纸飞机"', 'point #1 "搜索"', 'press #2']
+    seen = []
+
+    class Stub(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            assert self.path == "/v1/chat/completions" and not self.headers.get("Authorization")
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            assert body["stream"] and body["model"] == "fixture-model"
+            prompt = json.dumps(body["messages"], ensure_ascii=False)
+            i = len(seen)
+            assert i < len(replies)
+            assert "搜索" in prompt and "Delete" in prompt
+            assert ("data:image" in prompt) == (i == 1)
+            seen.append(i)
+            msg = {"choices": [{"delta": {"content": replies[i] + '\ndone "完成"\n'}}]}
+            result = ("data: " + json.dumps(msg) + "\n\ndata: [DONE]\n\n").encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(result)))
+            self.end_headers()
+            self.wfile.write(result)
+
+    class Server(ThreadingHTTPServer):
+        allow_reuse_address = False
+
+    for port in [11434, 1234]:
+        try:
+            server = Server(("127.0.0.1", port), Stub)
+        except OSError:
+            continue
+        break
+    else:
+        raise SystemExit("No isolated port available")
+    with server, tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "session.jpg"
+        Image.new("RGB", (128, 96), "white").save(path)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            subprocess.run([*command, "--ignored", "--exact", "portable_private_v1_session"],
+                           timeout=90, check=True, env={**os.environ, "SKYDIVING_FIXTURE_PORT": str(port),
+                                                         "SKYDIVING_FIXTURE_IMAGE": str(path)})
+        finally:
+            server.shutdown()
+            thread.join(timeout=2)
+    assert seen == [0, 1, 2]
+    print("Verified private v1 controls, guide with synthetic JPEG, and exact review + acknowledgement.")
+
+
+if __name__ == "__main__":
+    check(sys.argv[1:])

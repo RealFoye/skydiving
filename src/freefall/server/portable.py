@@ -97,6 +97,12 @@ async def main():
     try:
         if sys.argv[1:] == ["writer"]:
             await write_documents(Pipes())
+        elif sys.argv[1:] == ["session"]:
+            from .window_session import run_session
+
+            setup = json.loads(read_frame(8192))
+            pictures = setup.pop("pictures")
+            await run_session(factory_for(setup), pictures)
         else:
             raw_setup = json.loads(read_frame(8192))
             if not isinstance(raw_setup, dict):

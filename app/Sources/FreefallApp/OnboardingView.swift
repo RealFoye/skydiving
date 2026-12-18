@@ -315,7 +315,7 @@ struct OnboardingView: View {
     // MARK: - 2. Model
 
     enum ModelKind { case chatgpt, openai, other, local, demo }
-    static let otherProviders = ["OpenRouter", "Anthropic", "Gemini"]
+    static let otherProviders = ["OpenRouter", "DeepSeek", "Qwen", "Doubao", "Anthropic", "Gemini"]
 
     var kind: ModelKind {
         switch state.provider {
@@ -367,7 +367,7 @@ struct OnboardingView: View {
             }
             OBChoiceCard(icon: "key.fill", title: tr("OpenAI 密钥", "OpenAI key"), line: tr("使用自己的 API 密钥，保存在钥匙串中。", "Your own API key, kept in the Keychain."),
                          footnote: dataLine("OpenAI"), selected: kind == .openai) { pick("OpenAI") }
-            OBChoiceCard(icon: "square.grid.2x2.fill", title: tr("其他服务商", "Other providers"), line: tr("使用 OpenRouter、Anthropic 或 Gemini 的密钥。", "OpenRouter, Anthropic or Gemini, with your key."),
+            OBChoiceCard(icon: "square.grid.2x2.fill", title: tr("其他服务商", "Other providers"), line: tr("支持 DeepSeek、通义千问、豆包、OpenRouter、Anthropic 或 Gemini。", "DeepSeek, Qwen, Doubao, OpenRouter, Anthropic or Gemini."),
                          footnote: dataLine(otherName), selected: kind == .other) { pick(otherName) }
             OBChoiceCard(icon: "desktopcomputer", title: tr("本机模型", "Fully local"), line: tr("使用 Ollama，模型无需密钥。", "Ollama on this Mac. No key, no cloud."),
                          footnote: dataLine("Local"), selected: kind == .local) { pick("Local") }
@@ -389,8 +389,10 @@ struct OnboardingView: View {
                 }
             case .openai, .other:
                 if kind == .other {
-                    OBSegments(label: tr("服务商", "Provider"), options: Self.otherProviders.map { ($0, $0) },
-                               selection: Binding(get: { state.provider }, set: { pick($0) }))
+                    OBSegments(label: tr("服务商", "Provider"),
+                               options: Self.otherProviders.map { ($0, BrainLaunch.provider(named: $0).displayName) },
+                               selection: Binding(get: { state.provider }, set: { pick($0) }),
+                               compact: true)
                 }
                 keyRow
             case .local:

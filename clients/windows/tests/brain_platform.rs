@@ -41,7 +41,12 @@ fn start_brain(window: Option<&str>) -> Option<(Brain, String)> {
     if let Some(version) = window {
         cmd.args(["--window-protocol", version]);
         let script = data.join(format!("window-script-{version}.json"));
-        std::fs::write(&script, r#"{"op":"fill","id":1,"text":"模型结果"}"#).unwrap();
+        let body = if version == "3" {
+            r#"{"op":"press","key":"pagedown","label":"翻页"}"#
+        } else {
+            r#"{"op":"fill","id":1,"text":"模型结果"}"#
+        };
+        std::fs::write(&script, body).unwrap();
         cmd.args(["--provider", "fake:window-test"])
             .env("FREEFALL_FAKE_SCRIPT_FILE", script);
     }
@@ -115,6 +120,28 @@ fn windows_receives_a_proposal_from_the_shared_python_brain_without_acting() {
 #[test]
 fn windows_downgrades_observation_for_legacy_window_brain() {
     proposal("1");
+}
+
+#[test]
+fn windows_negotiates_gestures_and_recovery_with_shared_brain() {
+    use freefall_windows::{
+        agent::{Mode, Next, Planner, Task},
+        desktop::{Gate, gesture::Gesture},
+    };
+    let Some((_b, url)) = start_brain(Some("3")) else {
+        return;
+    };
+    let socket = WsTransport::window(&url, Duration::from_secs(5)).unwrap();
+    let mut planner = Planner::shared(socket, false);
+    let task = Task::new("向下翻页", Mode::Review).unwrap().with_visual(false, true);
+    let gate = Gate::default();
+    assert_eq!(
+        planner.decide(&task, &[], None, &gate).unwrap(),
+        Next::Gesture(Gesture::Key("pagedown"), "翻页".into())
+    );
+    assert!(planner.supports_gestures());
+    assert!(planner.supports_recovery());
+    assert!(gate.waiting());
 }
 
 fn proposal(version: &str) {

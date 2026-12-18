@@ -332,6 +332,13 @@ struct SettingsView: View {
                         ForEach(Self.appChoices(state.privateApp), id: \.self) { Text($0).tag($0) }
                     }
                 }
+                Toggle(isOn: $state.captureOnDemand) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(tr("仅在任务或实时会话期间采集屏幕", "Capture screen only during tasks or Live"))
+                        Text(tr("默认开启。空闲时暂停屏幕采集，开始任务或实时会话时自动恢复。", "On by default. Pauses capture while idle and resumes automatically when a task or Live starts."))
+                            .font(T.callout).foregroundStyle(P.ink2)
+                    }
+                }
                 Text(state.sendingText + tr("。", ".")).font(T.callout).foregroundStyle(P.ink2)
                 Text(state.captureMode == .screen
                      ? tr("共享当前显示器上所有窗口的画面。语音和应用文字的处理方式见上方说明。", "Every window on the display you are using streams to the model while Skydiving runs, plus your voice and the text of the app you are using.")
@@ -689,6 +696,8 @@ extension BrainLaunch.Provider {
         switch name {
         case "Demo": return tr("演示模型", "Demo")
         case "Local": return tr("本机模型", "Local")
+        case "Qwen": return tr("通义千问", "Qwen")
+        case "Doubao": return tr("豆包", "Doubao")
         case ChatGPTPlan.providerName: return tr("ChatGPT 订阅", "ChatGPT plan")
         default: return name
         }

@@ -785,21 +785,24 @@ def test_drawing_continues_only_after_verified_progress(monkeypatch, case):
     asyncio.run(run())
 
 
-def test_drawing_budget_keeps_explicit_limits_even_if_six(tmp_path, monkeypatch):
+def test_drawing_budget_keeps_explicit_limits_even_if_default(tmp_path, monkeypatch):
     from freefall.config import load_config
 
     monkeypatch.delenv("FREEFALL_MAX_TURNS", raising=False)
     path = tmp_path / "config.toml"
     path.write_text("", encoding="utf-8")
-    assert load_config(path).max_turns == 6
-    assert load_config(path).drawing_turns == 10
+    assert load_config(path).max_turns == 16
+    assert load_config(path).drawing_turns == 20
+    assert load_config(path).workflow_turns == 20
     assert load_config(path, {"max_turns": 4}).drawing_turns == 4
-    assert load_config(path, {"max_turns": 6}).drawing_turns == 6
-    monkeypatch.setenv("FREEFALL_MAX_TURNS", "6")
-    assert load_config(path).drawing_turns == 6
+    assert load_config(path, {"max_turns": 16}).drawing_turns == 16
+    assert load_config(path, {"max_turns": 16}).workflow_turns == 16
+    monkeypatch.setenv("FREEFALL_MAX_TURNS", "16")
+    assert load_config(path).drawing_turns == 16
     monkeypatch.delenv("FREEFALL_MAX_TURNS")
-    path.write_text("max-turns = 6\n", encoding="utf-8")
-    assert load_config(path).drawing_turns == 6
+    path.write_text("max-turns = 16\n", encoding="utf-8")
+    assert load_config(path).drawing_turns == 16
+    assert load_config(path).workflow_turns == 16
 
 
 def test_a_drawing_never_restarts_on_repeated_progress(monkeypatch):

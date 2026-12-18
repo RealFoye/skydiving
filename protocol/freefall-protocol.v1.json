@@ -207,10 +207,13 @@
     },
     "MemorySet": {
       "x-events": ["memory.set"], "x-direction": "client-to-brain",
-      "description": "The user's local memory (recent tasks, stated preferences) as planner context. The brain keeps it in the session only, adds it to the planner prompt, and leaves it out of run logs. Empty clears it.",
+      "description": "The user's local memory (recent tasks, stated preferences) as planner context. The brain keeps it in the session only, adds it to the planner prompt, and leaves it out of run logs. Empty clears it; clear_paths also wipes learned verified shortcut paths on disk.",
       "type": "object", "required": ["text"], "additionalProperties": false,
-      "properties": {"text": {"type": "string", "maxLength": 2000}},
-      "examples": [{"text": "Stated preferences: I use Arc"}, {"text": ""}]
+      "properties": {
+        "text": {"type": "string", "maxLength": 2000},
+        "clear_paths": {"type": "boolean"}
+      },
+      "examples": [{"text": "Stated preferences: I use Arc"}, {"text": ""}, {"text": "", "clear_paths": true}]
     },
     "AnswerInsert": {
       "x-events": ["answer.insert"], "x-direction": "client-to-brain",

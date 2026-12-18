@@ -22,9 +22,21 @@ PROMPT = (Path(__file__).parent.parent / "window_prompt.txt").read_text(encoding
 
 
 _KINDS = {"fill": "field", "click": "button", "check": "checkbox", "tab": "tab"}
+_GESTURE_OPS = {"guide_point", "point", "drag", "scroll", "press"}
+_ACTING_GESTURES = {"point", "drag", "scroll", "press"}
+_IMAGE_GESTURES = {"guide_point", "point", "drag", "scroll"}
+_SAFE_KEYS = {"tab", "left", "right", "up", "down", "home", "end", "pageup", "pagedown"}
 
 
-def validate_capabilities(state, turn):
+def _coord(value):
+    return type(value) is int and 1 <= value <= 999
+
+
+def _clean_text(value, limit):
+    return isinstance(value, str) and 0 < len(value.strip()) <= limit and not any(ord(c) < 32 for c in value)
+
+
+def validate_capabilities(state, turn, *, max_action_turns=6):
     """A client may narrow each observation, never expand the task scope."""
     caps, controls = state["capabilities"], state["controls"]
     if not isinstance(caps, dict) or not caps.keys() <= {"guide", *_KINDS}:
@@ -36,7 +48,7 @@ def validate_capabilities(state, turn):
             raise ValueError
         if op == "guide":
             continue
-        if turn > 6 or state["mode"] != "act":
+        if turn > max_action_turns or state["mode"] != "act":
             raise ValueError
         for i in ids:
             c = controls[i - 1]
@@ -47,26 +59,87 @@ def validate_capabilities(state, turn):
                 raise ValueError
 
 
+def validate_gestures(state, images, turn, *, max_action_turns=6):
+    gestures = state.get("gestures")
+    if gestures is None:
+        return
+    if (not isinstance(gestures, list) or not gestures
+            or any(not isinstance(op, str) or op not in _GESTURE_OPS for op in gestures)
+            or len(set(gestures)) != len(gestures)):
+        raise ValueError
+    if any(op in _IMAGE_GESTURES for op in gestures) and not images:
+        raise ValueError
+    if any(op in _ACTING_GESTURES for op in gestures) and (state["mode"] != "act" or turn > max_action_turns):
+        raise ValueError
+
+
+def validate_recovery(state):
+    rec = state.get("recovery")
+    if rec is None:
+        return
+    if not isinstance(rec, dict) or set(rec) != {"count", "remaining", "last_reason"}:
+        raise ValueError
+    count, remaining, reason = rec["count"], rec["remaining"], rec["last_reason"]
+    if (type(count) is not int or type(remaining) is not int
+            or not 1 <= count <= 2 or not 0 <= remaining <= 2 or count + remaining != 2
+            or not isinstance(reason, str) or len(reason) > 800):
+        raise ValueError
+
+
 def validate_proposal(state, result):
     op = result.get("op")
     if op == "answer" or (op == "finish" and state["mode"] == "act"):
+        return
+    if op in _GESTURE_OPS:
+        if op not in state.get("gestures", ()):
+            raise ValueError
+        if op == "guide_point":
+            if set(result) != {"op", "x", "y", "text"} or not (_coord(result["x"]) and _coord(result["y"]) and _clean_text(result["text"], 512)):
+                raise ValueError
+        elif op == "point":
+            if set(result) != {"op", "x", "y", "label"} or not (_coord(result["x"]) and _coord(result["y"]) and _clean_text(result["label"], 150)):
+                raise ValueError
+        elif op == "drag":
+            if (set(result) != {"op", "x", "y", "x2", "y2", "label"}
+                    or not all(_coord(result[k]) for k in ("x", "y", "x2", "y2"))
+                    or (result["x"], result["y"]) == (result["x2"], result["y2"])
+                    or not _clean_text(result["label"], 150)):
+                raise ValueError
+        elif op == "scroll":
+            dy = result.get("dy")
+            if (set(result) != {"op", "x", "y", "dy", "label"}
+                    or not (_coord(result["x"]) and _coord(result["y"]))
+                    or type(dy) is not int or dy == 0 or not -12 <= dy <= 12
+                    or not _clean_text(result["label"], 150)):
+                raise ValueError
+        elif op == "press":
+            key = result.get("key")
+            if (set(result) != {"op", "key", "label"}
+                    or not isinstance(key, str) or key.lower() not in _SAFE_KEYS
+                    or not _clean_text(result["label"], 150)):
+                raise ValueError
         return
     if (not isinstance(op, str) or type(result.get("id")) is not int
             or result["id"] not in state["capabilities"].get(op, ())):
         raise ValueError
 
 
-def decode(raw, turn, *, negotiated=False):
+def decode(raw, turn, *, negotiated=False, gestures=False, recovery=False):
     if not isinstance(raw, str) or len(raw) > 3_100_000:
         raise ValueError
     obj = json.loads(raw)
     if not isinstance(obj, dict) or set(obj) != {"turn", "state", "jpeg"} or type(obj["turn"]) is not int or obj["turn"] != turn:
         raise ValueError
     state = obj["state"]
-    fields = {"goal", "mode", "controls", "history"}
+    required = {"goal", "mode", "controls", "history"}
     if negotiated:
-        fields.add("capabilities")
-    if (not isinstance(state, dict) or set(state) != fields
+        required.add("capabilities")
+    optional = set()
+    if negotiated and gestures:
+        optional.add("gestures")
+    if negotiated and recovery:
+        optional.add("recovery")
+    if (not isinstance(state, dict) or not (required <= set(state) <= (required | optional))
             or len(json.dumps(state, ensure_ascii=False)) > 40000
             or state["mode"] not in ("guide", "act") or not isinstance(state["goal"], str)
             or not 1 <= len(state["goal"].strip()) <= 1800 or not isinstance(state["controls"], list)
@@ -79,21 +152,27 @@ def decode(raw, turn, *, negotiated=False):
             raise ValueError
     if not all(isinstance(s, str) and len(s) <= 800 for s in state["history"]):
         raise ValueError
+    max_action_turns = 18 if recovery else 6
     if negotiated:
-        validate_capabilities(state, turn)
+        validate_capabilities(state, turn, max_action_turns=max_action_turns)
     jpeg = obj["jpeg"]
-    if jpeg is None:
-        return state, ()
-    if not isinstance(jpeg, str):
-        raise ValueError
-    data = base64.b64decode(jpeg, validate=True)
-    if len(data) > 2_000_000:
-        raise ValueError
-    with Image.open(io.BytesIO(data), formats=["JPEG"]) as img:
-        if img.width * img.height > 4_000_000:
+    frames = ()
+    if jpeg is not None:
+        if not isinstance(jpeg, str):
             raise ValueError
-        img.load()
-        return state, (Frame(data, img.width, img.height, 0, seq=turn),)
+        data = base64.b64decode(jpeg, validate=True)
+        if len(data) > 2_000_000:
+            raise ValueError
+        with Image.open(io.BytesIO(data), formats=["JPEG"]) as img:
+            if img.width * img.height > 4_000_000:
+                raise ValueError
+            img.load()
+            frames = (Frame(data, img.width, img.height, 0, seq=turn),)
+    if negotiated and gestures:
+        validate_gestures(state, frames, turn, max_action_turns=max_action_turns)
+    if negotiated and recovery:
+        validate_recovery(state)
+    return state, frames
 
 
 async def prepare(factory, goal, images):
@@ -125,21 +204,39 @@ async def prepare(factory, goal, images):
 
 async def dialogue(ws, cfg):
     # The original client compares the entire greeting byte for byte.
+    negotiated = ws.request.headers.get("X-Skydiving-Window") == "2"
+    features = {
+        part.strip()
+        for part in ws.request.headers.get("X-Skydiving-Window-Features", "").split(",")
+        if part.strip()
+    } if negotiated else set()
     await plan_window(ws, lambda: get_provider(cfg.provider, cfg),
-                      negotiated=ws.request.headers.get("X-Skydiving-Window") == "2")
+                      negotiated=negotiated,
+                      gestures="gestures" in features,
+                      recovery="recovery" in features)
 
 
-async def plan_window(ws, factory, *, negotiated):
+async def plan_window(ws, factory, *, negotiated, gestures=False, recovery=False):
     first_model = factory() if negotiated else None
     if negotiated:
-        await ws.send(json.dumps({"window": 2, "images": bool(getattr(first_model, "supports_images", False))}))
+        hello = {"window": 2, "images": bool(getattr(first_model, "supports_images", False))}
+        if gestures or recovery:
+            hello["gestures"] = bool(gestures)
+            hello["recovery"] = bool(recovery)
+        await ws.send(json.dumps(hello))
     else:
         await ws.send('{"window":1}')
     scope = None
     preparation = None
-    for turn in range(1, 8):
+    max_turns = 20 if recovery else 7
+    continue_ops = {"click", "fill", "check", "tab"}
+    if gestures:
+        continue_ops |= _ACTING_GESTURES
+    if recovery:
+        continue_ops.add("invalid")
+    for turn in range(1, max_turns + 1):
         raw = await asyncio.wait_for(ws.recv(), 90)
-        state, images = decode(raw, turn, negotiated=negotiated)
+        state, images = decode(raw, turn, negotiated=negotiated, gestures=gestures, recovery=recovery)
         current = (state["goal"], state["mode"], bool(images))
         if turn == 1:
             scope = current
@@ -161,11 +258,20 @@ async def plan_window(ws, factory, *, negotiated):
                 result = await json_reply(model, PROMPT, json.dumps(state, ensure_ascii=False),
                                           images=images, budget=1500)
             if not isinstance(result, dict):
-                raise ValueError
-            if negotiated:
-                validate_proposal(state, result)
+                if recovery and state["mode"] == "act":
+                    result = {"op": "invalid"}
+                else:
+                    raise ValueError
+            elif negotiated:
+                try:
+                    validate_proposal(state, result)
+                except ValueError:
+                    if recovery and state["mode"] == "act":
+                        result = {"op": "invalid"}
+                    else:
+                        raise
             await ws.send(json.dumps({"turn": turn, "decision": result}, ensure_ascii=False))
-            if state["mode"] == "guide" or result.get("op") not in ("click", "fill", "check", "tab"):
+            if state["mode"] == "guide" or result.get("op") not in continue_ops:
                 return
 
 

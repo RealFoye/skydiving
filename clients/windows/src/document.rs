@@ -239,11 +239,14 @@ mod tests {
     use super::*;
 
     fn temp() -> std::path::PathBuf {
+        use std::sync::atomic::AtomicUsize;
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        std::env::temp_dir().join(format!("skydiving-w11-{}-{stamp}", std::process::id()))
+        std::env::temp_dir().join(format!("skydiving-w11-{}-{stamp}-{seq}", std::process::id()))
     }
 
     #[test]

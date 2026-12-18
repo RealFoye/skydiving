@@ -305,6 +305,8 @@ final class AppState: ObservableObject {
     /// mode, only `privateApp`'s windows.
     @Published var captureMode: CaptureMode { didSet { defaults.set(captureMode.rawValue, forKey: "captureMode"); captureChanged(oldValue != captureMode) } }
     @Published var privateApp: String { didSet { defaults.set(privateApp, forKey: "privateApp"); captureChanged(oldValue != privateApp && captureMode == .app) } }
+    /// Pause ScreenCaptureKit while idle; start automatically when a task or Live runs.
+    @Published var captureOnDemand: Bool { didSet { defaults.set(captureOnDemand, forKey: "captureOnDemand"); captureChanged(oldValue != captureOnDemand) } }
     /// The companies the user accepted in the disclosure (what Freefall
     /// sends, and to whom). Stored as a set, so turning Live on or switching
     /// the model to a company not in it asks again before any frame or audio
@@ -541,6 +543,7 @@ final class AppState: ObservableObject {
         onboarded = d.bool(forKey: "onboarded")
         captureMode = CaptureMode(rawValue: d.string(forKey: "captureMode") ?? "") ?? .defaultMode
         privateApp = d.string(forKey: "privateApp") ?? ""
+        captureOnDemand = d.object(forKey: "captureOnDemand") as? Bool ?? true
         consent = Disclosure.Consent()
         speechModel = LocalSpeechModel.named(d.string(forKey: "speechModel"))?.id ?? ""
         liveProvider = LiveProviders.forApp(d.string(forKey: "liveProvider"))
@@ -614,7 +617,9 @@ final class AppState: ObservableObject {
     /// The voice is set to stay on this Mac: the Whisper server or a speech
     /// model downloaded in Settings > Voice. Live, which streams the mic, stays off.
     var voiceKeptLocal: Bool { macMandarin || voiceLocal || !speechModel.isEmpty }
-    var brainArguments: [String] { BrainLaunch.Voice(local: voiceLocal, language: voiceLanguage, model: speechModel).serveArguments }
+    var brainArguments: [String] {
+        BrainLaunch.Voice(local: voiceLocal, language: voiceLanguage, model: speechModel).serveArguments
+    }
 
     /// What the connected brain says about its speech-to-text
     /// (`session.created.voice_local`); nil before it says so or for an older brain.
@@ -879,6 +884,7 @@ final class AppState: ObservableObject {
         cfg.confirmations = confirmRisky
         cfg.confirmCountdown = Double(countdown)
         cfg.captureEnabled = disclosureAccepted
+        cfg.captureOnDemand = captureOnDemand
         cfg.pointerTolerance = pointerTolerance
         cfg.capture.includeOwnWindows = letModelSeeFreefall
         overlay.setVisibleToCapture(letModelSeeFreefall)
@@ -1219,8 +1225,18 @@ final class AppState: ObservableObject {
 
     func clearMemory() {
         try? memory.clear()
-        sendMemory()
+        Self.clearVerifiedPathsOnDisk()
+        if status == .connected {
+            session?.setMemory("", clearPaths: true)
+        }
         objectWillChange.send()
+    }
+
+    static func clearVerifiedPathsOnDisk(home: URL = FileManager.default.homeDirectoryForCurrentUser) {
+        let path = home.appendingPathComponent(".skydiving/verified-paths.json")
+        guard let values = try? path.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey]),
+              values.isSymbolicLink != true, values.isRegularFile == true else { return }
+        try? FileManager.default.removeItem(at: path)
     }
 
     // MARK: - Task bookkeeping

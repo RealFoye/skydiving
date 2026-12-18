@@ -157,6 +157,89 @@ pub fn to_bgr24(src: &Bgra) -> (u32, Vec<u8>) {
     (stride as u32, out)
 }
 
+pub const GRID: usize = 16;
+pub type Fingerprint = [u8; GRID * GRID];
+pub const CELL_THRESHOLD: u8 = 6;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameChange {
+    pub changed_cells: u16,
+    pub mean_delta: u8,
+    /// Bounding box of changed cells in window thousandths `[x1, y1, x2, y2]`.
+    pub region: Option<[u16; 4]>,
+}
+
+impl FrameChange {
+    pub fn is_changed(self) -> bool {
+        self.changed_cells >= 2 || self.mean_delta >= 3
+    }
+}
+
+/// 16x16 mean-luminance fingerprint for fast local change detection (no JPEG encoding).
+pub fn fingerprint(src: &Bgra) -> Fingerprint {
+    let mut out = [0u8; GRID * GRID];
+    if src.width == 0 || src.height == 0 {
+        return out;
+    }
+    let w = src.width as usize;
+    let h = src.height as usize;
+    for gy in 0..GRID {
+        let y0 = gy * h / GRID;
+        let y1 = ((gy + 1) * h / GRID).max(y0 + 1).min(h);
+        for gx in 0..GRID {
+            let x0 = gx * w / GRID;
+            let x1 = ((gx + 1) * w / GRID).max(x0 + 1).min(w);
+            let mut sum = 0u64;
+            let mut count = 0u64;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let p = src.px(x as u32, y as u32);
+                    // BGRA -> Rec.601 luminance
+                    let luma = (29 * p[0] as u64 + 150 * p[1] as u64 + 77 * p[2] as u64) >> 8;
+                    sum += luma;
+                    count += 1;
+                }
+            }
+            out[gy * GRID + gx] = (sum / count.max(1)) as u8;
+        }
+    }
+    out
+}
+
+pub fn diff(before: &Fingerprint, after: &Fingerprint) -> FrameChange {
+    let mut sum = 0u32;
+    let mut changed_cells = 0u16;
+    let (mut min_x, mut min_y) = (GRID, GRID);
+    let (mut max_x, mut max_y) = (0usize, 0usize);
+    for gy in 0..GRID {
+        for gx in 0..GRID {
+            let i = gy * GRID + gx;
+            let d = before[i].abs_diff(after[i]);
+            sum += d as u32;
+            if d >= CELL_THRESHOLD {
+                changed_cells += 1;
+                min_x = min_x.min(gx);
+                min_y = min_y.min(gy);
+                max_x = max_x.max(gx);
+                max_y = max_y.max(gy);
+            }
+        }
+    }
+    let region = (changed_cells > 0).then(|| {
+        [
+            (min_x * 1000 / GRID) as u16,
+            (min_y * 1000 / GRID) as u16,
+            (((max_x + 1) * 1000) / GRID).min(1000) as u16,
+            (((max_y + 1) * 1000) / GRID).min(1000) as u16,
+        ]
+    });
+    FrameChange {
+        changed_cells,
+        mean_delta: (sum / (GRID * GRID) as u32) as u8,
+        region,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,6 +261,32 @@ mod tests {
         assert_eq!(b.data, (1..=16).collect::<Vec<u8>>());
         assert!(Bgra::from_rows(2, 2, 4, &rows).is_err());
         assert!(Bgra::from_rows(2, 3, 16, &rows).is_err());
+    }
+
+    #[test]
+    fn fingerprint_diff_detects_local_ui_change_and_ignores_minor_noise() {
+        let base = solid(160, 160, [30, 30, 30]);
+        let fp_base = fingerprint(&base);
+        let same = diff(&fp_base, &fp_base);
+        assert!(!same.is_changed());
+        assert_eq!(same.region, None);
+
+        // 1-unit luminance jitter everywhere must not trigger a false change.
+        let noisy = solid(160, 160, [31, 31, 31]);
+        assert!(!diff(&fp_base, &fingerprint(&noisy)).is_changed());
+
+        // Paint a bright button-sized patch in the top-right quadrant (x: 120..150, y: 10..40).
+        let mut updated = base.clone();
+        for y in 10..40 {
+            for x in 120..150 {
+                let i = (y * 160 + x) * 4;
+                updated.data[i..i + 3].copy_from_slice(&[240, 240, 240]);
+            }
+        }
+        let change = diff(&fp_base, &fingerprint(&updated));
+        assert!(change.is_changed());
+        let [x1, y1, x2, y2] = change.region.expect("changed region");
+        assert!(x1 >= 700 && x2 <= 1000 && y1 <= 125 && y2 <= 320, "{change:?}");
     }
 
     #[test]

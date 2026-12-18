@@ -10,6 +10,9 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Provider {
     DeepSeek,
+    OpenAI,
+    Qwen,
+    Doubao,
     OpenRouter,
     Ollama,
     LmStudio,
@@ -18,21 +21,27 @@ pub enum Provider {
     ChatGPT,
 }
 
-pub const PROVIDERS: [Provider; 7] = [
+pub const PROVIDERS: [Provider; 10] = [
+    Provider::ChatGPT,
+    Provider::OpenAI,
     Provider::DeepSeek,
+    Provider::Qwen,
+    Provider::Doubao,
     Provider::OpenRouter,
     Provider::Ollama,
     Provider::LmStudio,
     Provider::Existing,
     Provider::Sample,
-    Provider::ChatGPT,
 ];
 
 impl Provider {
     pub fn label(self) -> &'static str {
         match self {
             Self::ChatGPT => "ChatGPT",
+            Self::OpenAI => "OpenAI",
             Self::DeepSeek => "DeepSeek",
+            Self::Qwen => "Qwen",
+            Self::Doubao => "Doubao",
             Self::OpenRouter => "OpenRouter",
             Self::Ollama => "Ollama",
             Self::LmStudio => "LM Studio",
@@ -42,7 +51,10 @@ impl Provider {
     }
     pub fn model(self) -> &'static str {
         match self {
+            Self::OpenAI => "gpt-6-luna",
             Self::DeepSeek => "deepseek-flash",
+            Self::Qwen => "qwen-vl-plus",
+            Self::Doubao => "doubao-1.5-vision-pro-32k",
             Self::OpenRouter => "google/gemini-3.1-flash-lite",
             Self::Ollama => "qwen2.5vl:7b",
             Self::LmStudio => "local-model",
@@ -50,11 +62,17 @@ impl Provider {
         }
     }
     pub fn cloud(self) -> bool {
-        matches!(self, Self::DeepSeek | Self::OpenRouter)
+        matches!(
+            self,
+            Self::OpenAI | Self::DeepSeek | Self::Qwen | Self::Doubao | Self::OpenRouter
+        )
     }
     pub fn endpoint(self) -> Option<(&'static str, u16, &'static str)> {
         Some(match self {
+            Self::OpenAI => ("api.openai.com", 443, "/v1/chat/completions"),
             Self::DeepSeek => ("api.deepseek.com", 443, "/chat/completions"),
+            Self::Qwen => ("dashscope.aliyuncs.com", 443, "/compatible-mode/v1/chat/completions"),
+            Self::Doubao => ("ark.cn-beijing.volces.com", 443, "/api/v3/chat/completions"),
             Self::OpenRouter => ("openrouter.ai", 443, "/api/v1/chat/completions"),
             Self::Ollama => ("127.0.0.1", 11434, "/v1/chat/completions"),
             Self::LmStudio => ("127.0.0.1", 1234, "/v1/chat/completions"),

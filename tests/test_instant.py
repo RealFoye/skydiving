@@ -468,9 +468,15 @@ def test_mandarin_only_opens_a_single_known_app():
     from freefall.brain.loop import same_app
 
     assert same_app("Notes", "备忘录") and same_app("微信", "WeChat")
+    assert same_app("Freeform", "无边记") and same_app("无边记", "Freeform")
+    assert same_app("Safari", "Safari浏览器") and same_app("Finder", "访达") and same_app("Downloads", "访达")
+    assert same_app("Preview", "预览") and same_app("Mail", "邮件") and same_app("System Settings", "系统设置")
     assert not same_app("Notes", "微信")
     assert not same_app("备忘录", "Goodnotes") and not same_app("备忘录", "Finder")
     assert same_app("Word", "Microsoft Word") and same_app("Calculator", "计算器")
+    from freefall.cli import build_parser
+    parsed = build_parser().parse_args(["serve", "--max-turns", "24"])
+    assert parsed.max_turns == 24
     for text in ("打开备忘录。", "请帮我打开备忘录", "帮我打开一下备忘录！"):
         assert instant.match(text, platform="macos") == instant.Intent("open", text="备忘录")
     for text in ("别打开备忘录", "打开备忘录写一条消息", "打开微信给家人发你好", "打开 /tmp", "打开微信，打开备忘录"):

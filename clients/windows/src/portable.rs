@@ -98,7 +98,13 @@ impl Worker {
             setup.provider == crate::service::Provider::ChatGPT,
             "freefall.server.portable",
         )?;
-        let setup = serde_json::to_string(setup).map_err(|_| Issue::NoBrain)?;
+        let setup = serde_json::json!({
+            "provider": setup.provider,
+            "key": setup.key,
+            "model": setup.model,
+            "features": ["gestures", "recovery"],
+        })
+        .to_string();
         let mut child = cmd.spawn().map_err(|_| Issue::NoBrain)?;
         let mut input = child.stdin.take().expect("piped stdin");
         let mut output = BufReader::new(child.stdout.take().expect("piped stdout"));

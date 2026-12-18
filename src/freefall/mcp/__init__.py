@@ -163,8 +163,23 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         return await bridge.call("tasks")
 
     @m.tool()
-    async def freefall_act(lines: list[str]) -> list[str]:
-        """Run validated command lines in order through safety in the current mode. Coordinates are JPEG pixels."""
+    async def freefall_act(
+        lines: list[str],
+        expect_text: str | None = None,
+        wait_change: bool = False,
+        timeout_s: float = 2.5,
+    ) -> list[str] | dict:
+        """Run validated command lines in order through safety in the current mode. Coordinates are JPEG pixels.
+        Set wait_change=True or expect_text to wait locally for a screen change or expected accessibility text
+        without another model round-trip."""
+        if expect_text is not None or wait_change:
+            return await bridge.call(
+                "act_intent",
+                lines=lines,
+                expect_text=expect_text,
+                wait_change=wait_change,
+                timeout_s=timeout_s,
+            )
         return await bridge.call("act", lines=lines)
 
     @m.tool()

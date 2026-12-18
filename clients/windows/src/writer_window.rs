@@ -61,6 +61,7 @@ const TO_BODY: usize = 157;
 const TRANSFER: usize = 158;
 const FORGET_TEXT: usize = 159;
 const SUMMARIZE: usize = 160;
+const AUTO_ACT: usize = 161;
 const DESK_IDS: &[usize] = &[
     READ_TEXT,
     RESULTS,
@@ -82,7 +83,7 @@ const WRITING_IDS: &[usize] = &[
 ];
 const CONFIG_IDS: &[usize] = &[
     6, 7, 8, 9, PROVIDER, MODEL, KEY, REMEMBER, FORGET, SERVICE, GUIDE, NOTICE, BIND, DISABLE, KEYS, 11, VBIND,
-    VDISABLE, VKEYS,
+    VDISABLE, VKEYS, AUTO_ACT,
 ];
 fn problem(err: Problem) -> &'static str {
     match err {
@@ -128,6 +129,12 @@ fn problem(err: Problem) -> &'static str {
 fn name(p: Provider) -> &'static str {
     if p == Provider::ChatGPT {
         tr("ChatGPT 订阅", "ChatGPT plan")
+    } else if p == Provider::OpenAI {
+        tr("OpenAI API", "OpenAI API")
+    } else if p == Provider::Qwen {
+        tr("通义千问 (DashScope)", "Qwen (DashScope)")
+    } else if p == Provider::Doubao {
+        tr("豆包 (火山方舟 Ark)", "Doubao (Volcengine Ark)")
     } else if p == Provider::Sample {
         tr("离线示例（无模型）", "Offline demo (no AI)")
     } else {
@@ -140,9 +147,21 @@ fn guide(p: Provider) -> &'static str {
             "通过官方网页授权。无需 API 密钥，写作和窗口任务使用 Codex 额度。",
             "Sign in through OpenAI. Writing and window tasks use Codex plan limits. No API key.",
         ),
+        Provider::OpenAI => tr(
+            "OpenAI API · 填写模型 ID 和 OPENAI_API_KEY。支持写作和附窗口画面视觉任务。",
+            "OpenAI API · Enter your model ID and API key. Supports writing and visual window tasks.",
+        ),
         Provider::DeepSeek => tr(
             "DeepSeek API · 按账号可用的模型填写 ID。起草或窗口 AI 任务授权后请求云端。",
             "DeepSeek API · Enter your model ID. Cloud usage starts only after approval.",
+        ),
+        Provider::Qwen => tr(
+            "通义千问（阿里云百炼 DashScope）· 填写模型 ID（如 qwen-vl-plus）和 DASHSCOPE_API_KEY，支持中文与视觉。",
+            "Qwen (Alibaba Cloud DashScope) · Enter a model ID (e.g. qwen-vl-plus) and API key. Supports vision.",
+        ),
+        Provider::Doubao => tr(
+            "豆包（火山方舟 Ark）· 模型 ID 可填模型名或 ep-... 接入点 ID，配 ARK_API_KEY，支持中文与视觉。",
+            "Doubao (Volcengine Ark) · Enter a model ID or ep-... endpoint ID and API key. Supports vision.",
         ),
         Provider::OpenRouter => tr(
             "OpenRouter · 模型 ID 使用厂商名/模型名，费用由所选模型决定。",
@@ -586,6 +605,22 @@ impl Window {
             button(VBIND, tr("更改快捷键", "Change keys"))?;
             button(VDISABLE, tr("停用", "Disable"))?;
             label(VKEYS, "", 1)?;
+            control(
+                AUTO_ACT,
+                w!("BUTTON"),
+                tr(
+                    "免确认执行常规单窗口操作（高风险按钮、跨窗口传值与视觉点拖仍需确认）",
+                    "Skip review for routine in-window actions (high-risk buttons, transfers & pointer gestures still confirm)",
+                ),
+                WS_TABSTOP.0 | BS_CHECKBOX as u32,
+                0,
+            )?;
+            SendMessageW(
+                win.child(AUTO_ACT),
+                BM_SETCHECK,
+                Some(WPARAM(usize::from(win.prefs.auto_actions_v1))),
+                None,
+            );
             label(3, tr("写作要求（可选）", "Writing request (optional)"), 1)?;
             control(REQUEST, w!("EDIT"), "", field | ES_AUTOHSCROLL as u32, 3)?;
             button(GENERATE, tr("AI 起草", "Draft with AI"))?;
@@ -915,7 +950,8 @@ impl Window {
             place(VKEYS, p + px(114), px(376), w - 2 * p - px(338), px(30));
             place(VBIND, w - p - px(218), px(369), px(127), px(35));
             place(VDISABLE, w - p - px(83), px(369), px(83), px(35));
-            place(NOTICE, p, px(420), w - 2 * p, bottom - px(426));
+            place(AUTO_ACT, p, px(412), w - 2 * p, px(28));
+            place(NOTICE, p, px(446), w - 2 * p, bottom - px(452));
             place(3, p, px(68), w - 2 * p, px(24));
             place(REQUEST, p, px(96), w - 2 * p - px(144), px(34));
             place(GENERATE, w - p - px(134), px(95), px(134), px(36));
@@ -1633,6 +1669,7 @@ impl Window {
                 self.binding_voice = id == VDISABLE;
                 self.bind(None);
             }
+            AUTO_ACT => self.toggle_auto_actions(),
             SETTINGS if self.desktop.open => {
                 let launched = std::env::current_exe().and_then(|path| Command::new(path).arg("--practice").spawn());
                 self.status(if launched.is_ok() {
@@ -1924,7 +1961,13 @@ pub fn check_controls(dir: &Path) -> Result<(), ()> {
         }
     }
     win.action(REVIEW);
-    if win.desktop.busy() || text(win.child(STATUS)) != tr("请先选择目标窗口。", "Select a window first.") {
+    if win.desktop.busy()
+        || text(win.child(STATUS))
+            != tr(
+                "选择窗口或输入“打开记事本，然后输入「春游」”。",
+                "Select a window or type “open Notepad then type Spring”.",
+            )
+    {
         return Err(());
     }
     win.action(DESK);
@@ -1932,7 +1975,10 @@ pub fn check_controls(dir: &Path) -> Result<(), ()> {
         return Err(());
     }
     win.action(QUICK);
-    if !win.settings || win.worker.is_some() {
+    if !win.settings
+        || win.worker.is_some()
+        || unsafe { SendMessageW(win.child(AUTO_ACT), BM_GETCHECK, None, None).0 != 0 }
+    {
         return Err(());
     }
     win.action(SERVICE);

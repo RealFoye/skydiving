@@ -17,7 +17,10 @@ from freefall.server import Hub, portable, window
 
 
 @pytest.mark.parametrize("provider, key, url", [
+    ("OpenAI", "fixture", "https://api.openai.com/v1"),
     ("DeepSeek", "fixture", "https://api.deepseek.com"),
+    ("Qwen", "fixture", "https://dashscope.aliyuncs.com/compatible-mode/v1"),
+    ("Doubao", "fixture", "https://ark.cn-beijing.volces.com/api/v3"),
     ("OpenRouter", "fixture", "https://openrouter.ai/api/v1"),
     ("Ollama", "", "http://127.0.0.1:11434/v1"),
     ("LmStudio", "", "http://127.0.0.1:1234/v1"),
@@ -28,6 +31,20 @@ def test_bundled_provider_endpoints(provider, key, url):
     assert instance.base_url == url and instance.model == "abc/model:1.2"
     assert instance.headers().get("authorization") == ("Bearer fixture" if key else None)
     assert factory() is not instance
+
+
+def test_qwen_and_doubao_registered_in_shared_brain(monkeypatch):
+    from freefall.providers import get_provider
+
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "synthetic-qwen")
+    monkeypatch.setenv("ARK_API_KEY", "synthetic-ark")
+    cfg = Config()
+    qwen = get_provider("qwen:qwen-vl-plus", cfg)
+    assert qwen.base_url == "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    assert qwen.headers()["authorization"] == "Bearer synthetic-qwen"
+    doubao = get_provider("doubao:doubao-1.5-vision-pro-32k", cfg)
+    assert doubao.base_url == "https://ark.cn-beijing.volces.com/api/v3"
+    assert doubao.headers()["authorization"] == "Bearer synthetic-ark"
 
 
 @pytest.mark.parametrize("change", [
@@ -231,3 +248,153 @@ def test_disconnect_cancels_planning(monkeypatch):
         await asyncio.wait_for(window.serve_window(Local(), None), 2)
         assert ended.is_set()
     asyncio.run(run())
+
+
+def test_window_gestures_and_recovery_over_websocket(monkeypatch):
+    async def run():
+        decisions = [
+            '{"op":"click","id":99}',  # invalid -> server turns into {"op":"invalid"} under recovery
+            '{"op":"point","x":420,"y":310,"label":"画笔图标"}',
+            '{"op":"drag","x":200,"y":300,"x2":700,"y2":300,"label":"绘制横线"}',
+            '{"op":"finish","text":"已画完"}',
+        ]
+        m = FakeProvider(script=decisions)
+        monkeypatch.setattr(window, "get_provider", lambda *_: m)
+        buf = io.BytesIO()
+        Image.new("RGB", (16, 16), "white").save(buf, "JPEG")
+        jpeg = base64.b64encode(buf.getvalue()).decode()
+        hub = Hub(Config(provider="fake", decider="fake"))
+        headers = {"X-Skydiving-Window": "2", "X-Skydiving-Window-Features": "gestures,recovery"}
+        async with serve(hub.websocket, "127.0.0.1", 0) as server:
+            url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}/v1/window"
+            async with connect(url, additional_headers=headers) as ws:
+                assert json.loads(await ws.recv()) == {
+                    "window": 2, "images": True, "gestures": True, "recovery": True,
+                }
+                for turn, history, rec, expected in [
+                    (1, [], None, {"op": "invalid"}),
+                    (2, ["proposal rejected"], {"count": 1, "remaining": 1, "last_reason": "invalid"}, json.loads(decisions[1])),
+                    (3, ["proposal rejected", "clicked"], {"count": 1, "remaining": 1, "last_reason": "invalid"}, json.loads(decisions[2])),
+                    (4, ["proposal rejected", "clicked", "dragged"], {"count": 1, "remaining": 1, "last_reason": "invalid"}, json.loads(decisions[3])),
+                ]:
+                    frame = json.loads(wire(turn, goal="画一条线", jpeg=jpeg, history=history))
+                    frame["state"]["controls"] = []
+                    frame["state"]["capabilities"] = {}
+                    frame["state"]["gestures"] = ["guide_point", "point", "drag", "scroll", "press"]
+                    if rec is not None:
+                        frame["state"]["recovery"] = rec
+                    await ws.send(json.dumps(frame, ensure_ascii=False))
+                    assert json.loads(await ws.recv()) == {"turn": turn, "decision": expected}
+                with pytest.raises(ConnectionClosed):
+                    await ws.recv()
+        assert len(m.calls) == 4
+    asyncio.run(run())
+
+
+def test_window_gesture_and_recovery_validation_rules():
+    buf = io.BytesIO()
+    Image.new("RGB", (8, 8), "teal").save(buf, "JPEG")
+    jpeg = base64.b64encode(buf.getvalue()).decode()
+
+    # Blind coordinates without an image must be rejected.
+    no_img = json.loads(wire())
+    no_img["state"]["capabilities"] = {"fill": [1], "guide": [1]}
+    no_img["state"]["gestures"] = ["point"]
+    with pytest.raises(ValueError):
+        window.decode(json.dumps(no_img), 1, negotiated=True, gestures=True)
+
+    # Safe press without image is allowed in act mode.
+    no_img["state"]["gestures"] = ["press"]
+    state, frames = window.decode(json.dumps(no_img), 1, negotiated=True, gestures=True)
+    assert not frames and state["gestures"] == ["press"]
+
+    # Acting gesture in guide mode is rejected; guide_point with image is allowed.
+    guide_img = json.loads(wire(jpeg=jpeg))
+    guide_img["state"]["mode"] = "guide"
+    guide_img["state"]["capabilities"] = {"guide": [1]}
+    guide_img["state"]["gestures"] = ["point"]
+    with pytest.raises(ValueError):
+        window.decode(json.dumps(guide_img), 1, negotiated=True, gestures=True)
+    guide_img["state"]["gestures"] = ["guide_point"]
+    g_state, _ = window.decode(json.dumps(guide_img), 1, negotiated=True, gestures=True)
+    window.validate_proposal(g_state, {"op": "guide_point", "x": 500, "y": 400, "text": "点击此处"})
+    for bad in (
+        {"op": "guide_point", "x": 0, "y": 400, "text": "边界"},
+        {"op": "guide_point", "x": 1000, "y": 400, "text": "越界"},
+        {"op": "point", "x": 500, "y": 400, "label": "越权"},
+    ):
+        with pytest.raises(ValueError):
+            window.validate_proposal(g_state, bad)
+
+    act_state = dict(state, gestures=["point", "drag", "scroll", "press"])
+    for good in (
+        {"op": "point", "x": 500, "y": 300, "label": "按钮"},
+        {"op": "drag", "x": 100, "y": 100, "x2": 600, "y2": 600, "label": "拖线"},
+        {"op": "scroll", "x": 500, "y": 500, "dy": -3, "label": "下滑"},
+        {"op": "press", "key": "PageDown", "label": "翻页"},
+    ):
+        window.validate_proposal(act_state, good)
+    for bad in (
+        {"op": "point", "x": True, "y": 300, "label": "布尔"},
+        {"op": "drag", "x": 100, "y": 100, "x2": 100, "y2": 100, "label": "零位移"},
+        {"op": "scroll", "x": 500, "y": 500, "dy": 0, "label": "零滚动"},
+        {"op": "scroll", "x": 500, "y": 500, "dy": 99, "label": "超限"},
+        {"op": "press", "key": "enter", "label": "禁止回车"},
+        {"op": "press", "key": "ctrl+v", "label": "禁止组合键"},
+    ):
+        with pytest.raises(ValueError):
+            window.validate_proposal(act_state, bad)
+
+    # Recovery metadata validation.
+    for bad_rec in (
+        {"count": 0, "remaining": 2, "last_reason": "x"},
+        {"count": 3, "remaining": 0, "last_reason": "x"},
+        {"count": 1, "remaining": 2, "last_reason": "x"},
+        {"count": 1, "remaining": 1},
+    ):
+        with pytest.raises(ValueError):
+            window.validate_recovery({"recovery": bad_rec})
+
+
+def test_bundled_main_enables_gestures_and_recovery_features(monkeypatch):
+    config = {"provider": "DeepSeek", "key": "private-fixture", "model": "fixture-model",
+              "features": ["gestures", "recovery"]}
+    req1 = json.loads(wire(1))
+    req1["state"]["capabilities"] = {"fill": [1], "guide": [1]}
+    req1["state"]["gestures"] = ["press"]
+    req2 = json.loads(wire(2, history=["proposal rejected"]))
+    req2["state"]["capabilities"] = {"fill": [1], "guide": [1]}
+    req2["state"]["gestures"] = ["press"]
+    req2["state"]["recovery"] = {"count": 1, "remaining": 1, "last_reason": "rejected"}
+    fake = FakeProvider(script=['{"op":"press","key":"enter","label":"bad"}',
+                                '{"op":"finish","text":"已恢复完成"}'])
+    payload = "".join(json.dumps(x, ensure_ascii=False) + "\n" for x in [config, req1, req2])
+    output = io.BytesIO()
+    monkeypatch.setattr(portable, "DeepSeekProvider", lambda *_: fake)
+    monkeypatch.setattr(portable.sys, "stdin", SimpleNamespace(buffer=io.BytesIO(payload.encode())))
+    monkeypatch.setattr(portable.sys, "stdout", SimpleNamespace(buffer=output))
+    asyncio.run(portable.main())
+    assert [json.loads(line) for line in output.getvalue().splitlines()] == [
+        {"window": 2, "images": True, "gestures": True, "recovery": True},
+        {"turn": 1, "decision": {"op": "invalid"}},
+        {"turn": 2, "decision": {"op": "finish", "text": "已恢复完成"}},
+    ]
+
+
+def test_window_recovery_mode_allows_16_step_budget_while_legacy_stays_6():
+    # Legacy v2 without recovery stays bounded at 6 action turns.
+    req7 = json.loads(wire(7, history=["verified"] * 6))
+    req7["state"]["capabilities"] = {"fill": [1], "guide": [1]}
+    with pytest.raises(ValueError):
+        window.decode(json.dumps(req7), 7, negotiated=True, gestures=False, recovery=False)
+
+    # Modern v2 with recovery accepts up to 18 action turns (16 steps + 2 recoveries) and rejects 19.
+    req18 = json.loads(wire(18, history=["verified"] * 17))
+    req18["state"]["capabilities"] = {"fill": [1], "guide": [1]}
+    state, _ = window.decode(json.dumps(req18), 18, negotiated=True, gestures=True, recovery=True)
+    assert state["capabilities"]["fill"] == [1]
+
+    req19 = json.loads(wire(19, history=["verified"] * 18))
+    req19["state"]["capabilities"] = {"fill": [1], "guide": [1]}
+    with pytest.raises(ValueError):
+        window.decode(json.dumps(req19), 19, negotiated=True, gestures=True, recovery=True)

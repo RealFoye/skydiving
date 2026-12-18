@@ -246,43 +246,86 @@ pub struct WinCapture {
     target: Option<TargetBinding>,
 }
 
+/// Task-scoped single-window capture stream. Reuses one D3D11/WGC stream for
+/// fast local change detection and JPEG encoding during an opted-in task, and
+/// closes immediately on Drop (zero idle capture). Never falls back to monitor.
+pub struct WindowWatcher {
+    target: crate::desktop::Target,
+    d3d: D3d,
+    jpeg: Jpeg,
+    stream: Stream,
+}
+
+impl WindowWatcher {
+    pub fn open(target: &crate::desktop::Target) -> Result<Self, String> {
+        let h = probe::hwnd(target.window);
+        if probe::pid_of(h) != target.pid || probe::start_time(target.pid) != Some(target.created) {
+            return Err("stale window".into());
+        }
+        use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        use windows::core::{s, w};
+        unsafe {
+            let module = GetModuleHandleW(w!("d3d11.dll")).map_err(err("d3d11"))?;
+            if GetProcAddress(module, s!("CreateDirect3D11DeviceFromDXGIDevice")).is_none() {
+                return Err("capture unavailable".into());
+            }
+        }
+        let d3d = D3d::new()?;
+        let jpeg = Jpeg::new()?;
+        // SAFETY: validated HWND belonging to target; never uses a monitor handle.
+        let item: GraphicsCaptureItem = unsafe { WinCapture::interop()?.CreateForWindow(h) }.map_err(err("window"))?;
+        let size = item.Size().map_err(err("window size"))?;
+        if size.Width <= 0 || size.Height <= 0 || i64::from(size.Width) * i64::from(size.Height) > 16_000_000 {
+            return Err("window size".into());
+        }
+        let stream = Stream::open(&d3d, item)?;
+        Ok(Self {
+            target: target.clone(),
+            d3d,
+            jpeg,
+            stream,
+        })
+    }
+
+    fn valid(&self) -> bool {
+        let h = probe::hwnd(self.target.window);
+        probe::pid_of(h) == self.target.pid && probe::start_time(self.target.pid) == Some(self.target.created)
+    }
+
+    fn fresh(&mut self) -> Result<Bgra, String> {
+        if !self.valid() {
+            return Err("stale window".into());
+        }
+        let frame = self.stream.latest(&self.d3d)?.clone();
+        if !self.valid()
+            || frame.width == 0
+            || frame.height == 0
+            || u64::from(frame.width) * u64::from(frame.height) > 16_000_000
+        {
+            return Err("stale window".into());
+        }
+        Ok(frame)
+    }
+
+    /// Cheap local fingerprint sample without JPEG encoding.
+    pub fn sample_fingerprint(&mut self) -> Result<frame::Fingerprint, String> {
+        Ok(frame::fingerprint(&self.fresh()?))
+    }
+
+    /// Fresh fingerprint plus downscaled JPEG for one vision planner turn.
+    pub fn capture_jpeg(&mut self) -> Result<(frame::Fingerprint, Vec<u8>), String> {
+        let frame = self.fresh()?;
+        let fp = frame::fingerprint(&frame);
+        let width = 1280.min((1280u64 * u64::from(frame.width) / u64::from(frame.height)).max(1) as u32);
+        let bytes = self.jpeg.encode(&frame::downscale(frame, width))?;
+        Ok((fp, bytes))
+    }
+}
+
 /// A single fresh window frame. There is no monitor fallback, other-window
 /// composition or retained stream, even if acquisition or JPEG encoding fails.
 pub fn one_window(target: &crate::desktop::Target) -> Result<Vec<u8>, String> {
-    let h = probe::hwnd(target.window);
-    let valid = || probe::pid_of(h) == target.pid && probe::start_time(target.pid) == Some(target.created);
-    if !valid() {
-        return Err("stale window".into());
-    }
-    // Some compatibility layers can start the app but lack the WinRT
-    // device bridge. Fail the opted-in frame instead of calling a stub.
-    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-    use windows::core::{s, w};
-    unsafe {
-        let module = GetModuleHandleW(w!("d3d11.dll")).map_err(err("d3d11"))?;
-        if GetProcAddress(module, s!("CreateDirect3D11DeviceFromDXGIDevice")).is_none() {
-            return Err("capture unavailable".into());
-        }
-    }
-    let d3d = D3d::new()?;
-    // SAFETY: a validated HWND. No monitor handle is ever used on this path.
-    let item: GraphicsCaptureItem = unsafe { WinCapture::interop()?.CreateForWindow(h) }.map_err(err("window"))?;
-    let size = item.Size().map_err(err("window size"))?;
-    if size.Width <= 0 || size.Height <= 0 || i64::from(size.Width) * i64::from(size.Height) > 16_000_000 {
-        return Err("window size".into());
-    }
-    let mut stream = Stream::open(&d3d, item)?;
-    let frame = stream.latest(&d3d)?.clone();
-    drop(stream);
-    if !valid()
-        || frame.width == 0
-        || frame.height == 0
-        || u64::from(frame.width) * u64::from(frame.height) > 16_000_000
-    {
-        return Err("stale window".into());
-    }
-    let width = 1280.min((1280u64 * u64::from(frame.width) / u64::from(frame.height)).max(1) as u32);
-    Jpeg::new()?.encode(&frame::downscale(frame, width))
+    WindowWatcher::open(target)?.capture_jpeg().map(|(_, bytes)| bytes)
 }
 impl WinCapture {
     pub fn new(target: Option<TargetBinding>) -> Result<WinCapture, String> {

@@ -1,7 +1,12 @@
 //! Local one-window command vocabulary. No model, coordinates, fuzzy
 //! matching, implicit send, or search for a substitute target.
 pub mod content;
+pub mod gesture;
+pub mod policy;
 pub mod readiness;
+pub mod recovery;
+pub mod route;
+pub mod vision;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
@@ -14,6 +19,9 @@ pub struct Target {
 impl Target {
     pub fn allowed(&self, current: Option<&Self>, foreground: isize, owner: isize) -> bool {
         foreground == owner && current == Some(self)
+    }
+    pub fn allowed_for_takeover(&self, current: Option<&Self>, foreground: isize, owner: isize) -> bool {
+        current == Some(self) && (foreground == owner || foreground == self.window)
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +57,7 @@ pub enum Action {
     Check { label: String, checked: bool },
     SelectTab(String),
     Fill { field: String, value: String },
+    Gesture(gesture::Gesture),
 }
 
 pub fn clean(s: &str) -> bool {
@@ -81,6 +90,9 @@ impl Action {
             "最小化" | "最小化窗口" | "最小化当前窗口" | "minimize" => Some(Self::Minimize),
             "还原" | "还原窗口" | "还原当前窗口" | "restore" => Some(Self::Restore),
             _ => {
+                if let Some(g) = gesture::Gesture::parse(line) {
+                    return Some(Self::Gesture(g));
+                }
                 for (prefix, checked) in [
                     ("取消勾选", false),
                     ("勾选", true),
@@ -162,6 +174,8 @@ pub enum Issue {
     InvalidPlan,
     Repeated,
     Limit,
+    ModifierHeld,
+    VisualStall,
 }
 
 /// Candidate selection never asks a provider for a password value.

@@ -255,6 +255,10 @@ KEY_ENV_FOR = {
     "gemini": "GEMINI_API_KEY",
     "openrouter": "OPENROUTER_API_KEY",
     "deepseek": "DEEPSEEK_API_KEY",
+    "qwen": "DASHSCOPE_API_KEY",
+    "dashscope": "DASHSCOPE_API_KEY",
+    "doubao": "ARK_API_KEY",
+    "ark": "ARK_API_KEY",
     "vercel": "AI_GATEWAY_API_KEY",
 }
 
@@ -268,6 +272,8 @@ APP_PROVIDERS = {
     "anthropic": "anthropic",
     "gemini": "gemini",
     "deepseek": "deepseek",
+    "qwen": "qwen",
+    "doubao": "doubao",
     "vercel": "vercel",
     "vercel ai gateway": "vercel",
     "local": "ollama",
@@ -1223,6 +1229,7 @@ def build_parser() -> argparse.ArgumentParser:
     for key in ("provider", "decider", "stt", "config"):
         serve.add_argument("--" + key)
     serve.add_argument("--stt-language", metavar="CODE", help=STT_LANGUAGE_HELP)
+    serve.add_argument("--max-turns", type=int, help="maximum planner turns per task")
     serve.add_argument("--runs-dir", help="write a JSONL timing log per app session here (local only)")
     serve.add_argument("--pointer", help="pointer lane for `point` lines: dexter or dexter:ws://host:port/ws")
     serve.set_defaults(func=cmd_serve)
@@ -1254,6 +1261,16 @@ def build_parser() -> argparse.ArgumentParser:
     nr.add_argument("app")
     nsub.add_parser("clear", help="forget all notes for all apps")
     notes.set_defaults(func=cmd_notes)
+
+    paths = sub.add_parser("paths", help="verified shortcut paths learned from successful user tasks")
+    paths.add_argument("--config", help="TOML config path")
+    paths.add_argument("--json", action="store_true", help="output JSON")
+    psub = paths.add_subparsers(dest="paths_cmd")
+    psub.add_parser("list", help="list learned verified paths (the default)")
+    pf = psub.add_parser("forget", help="forget one learned path by ID")
+    pf.add_argument("id")
+    psub.add_parser("clear", help="forget all learned verified paths")
+    paths.set_defaults(func=cmd_paths)
     return p
 
 
@@ -1272,6 +1289,53 @@ def _running_apps() -> list[tuple[str, str]]:
         if shown and url is not None:
             out.append((str(url.lastPathComponent()), str(shown)))
     return out
+
+
+def cmd_paths(args) -> int:
+    from .experience import ExperienceStore
+
+    cfg = _config_from_args(args)
+    store = ExperienceStore.in_data_dir(cfg.data_dir)
+    cmd = args.paths_cmd or "list"
+    if cmd == "forget":
+        removed = store.forget(args.id)
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": removed, "id": args.id, "enabled": bool(cfg.experience_paths)}))
+        elif removed:
+            print(f"Forgot verified path {args.id}")
+        else:
+            print(f"No verified path with id {args.id}", file=sys.stderr)
+            return 1
+        return 0
+    if cmd == "clear":
+        count = store.clear()
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": True, "cleared": count, "enabled": bool(cfg.experience_paths)}))
+        else:
+            print(f"Cleared {count} verified path(s)")
+        return 0
+    items = store.list()
+    if getattr(args, "json", False):
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "enabled": bool(cfg.experience_paths),
+                    "paths": [p.to_dict() for p in items],
+                }
+            )
+        )
+        return 0
+    if not items:
+        print(f"No verified paths learned yet (stored in {store.path}).")
+    else:
+        for p in items:
+            steps = " -> ".join(s.describe() for s in p.steps)
+            print(f"{p.id}  [{p.app}]  {p.intent}  (uses={p.uses})")
+            print(f"  {steps}")
+    if not cfg.experience_paths:
+        print("note: experience_paths is off in the config, so learned paths are disabled")
+    return 0
 
 
 def cmd_notes(args) -> int:

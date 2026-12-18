@@ -33,6 +33,9 @@ DEFAULT_KEY_ENVS: dict[str, list[str]] = {
     "deepgram": ["DEEPGRAM_API_KEY"],
     "typesafe": ["TYPESAFE_API_KEY"],
     "dashscope": ["DASHSCOPE_API_KEY"],
+    "qwen": ["DASHSCOPE_API_KEY"],
+    "doubao": ["ARK_API_KEY", "DOUBAO_API_KEY"],
+    "ark": ["ARK_API_KEY", "DOUBAO_API_KEY"],
     # Bearer key of a dexter-server started with DEXTER_SERVER_KEY (optional).
     "dexter": ["FREEFALL_DEXTER_KEY"],
 }
@@ -43,6 +46,10 @@ DEFAULT_BASE_URLS: dict[str, str] = {
     "gemini": "https://generativelanguage.googleapis.com/v1beta",
     "openrouter": "https://openrouter.ai/api/v1",
     "deepseek": "https://api.deepseek.com",
+    "qwen": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    "dashscope": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    "doubao": "https://ark.cn-beijing.volces.com/api/v3",
+    "ark": "https://ark.cn-beijing.volces.com/api/v3",
     "vercel": "https://ai-gateway.vercel.sh/v1",
     "ollama": "http://localhost:11434/v1",
     "lmstudio": "http://localhost:1234/v1",
@@ -105,6 +112,8 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         # Per-app notes go into the planner prompt: a user who turned them off
         # keeps them off whatever a cloned repo says.
         "app_notes",
+        # Learned shortcut paths go into the planner prompt: never controlled by a cloned repo.
+        "experience_paths",
     }
 )
 
@@ -175,8 +184,8 @@ class Config:
     exclude_bundle_ids: list[str] = field(default_factory=list)
 
     # brain
-    max_turns: int = 6
-    max_seconds: float = 120.0
+    max_turns: int = 16
+    max_seconds: float = 180.0
     max_tokens: int = 600
     frames_per_turn: int = 1
     app_response_timeout_s: float = 1.5
@@ -243,18 +252,27 @@ class Config:
     # model only for the app they are written for. False: never sent. A
     # client can turn them off per session (session.create `app_notes: false`).
     app_notes: bool = True
+    # Verified shortcut path learning (data_dir/verified-paths.json, `freefall paths`).
+    # Learns only clean navigation steps from verified user tasks; never stores
+    # coordinates, typed text, or risky approvals. False: disabled.
+    experience_paths: bool = True
 
     key_envs: dict[str, list[str]] = field(default_factory=lambda: {k: list(v) for k, v in DEFAULT_KEY_ENVS.items()})
     base_urls: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_BASE_URLS))
 
-    # Loaded from TOML, environment or CLI even when explicitly set to 6.
+    # Loaded from TOML, environment or CLI even when explicitly set to the default.
     _explicit_turn_limit = False
 
     @property
     def drawing_turns(self) -> int:
         # Leave room for setup, a partial batch and visual verification.
         # Respect a user's configured cap and keep the same time limit.
-        return 10 if self.max_turns == Config.max_turns and not self._explicit_turn_limit else self.max_turns
+        return 20 if self.max_turns == Config.max_turns and not self._explicit_turn_limit else self.max_turns
+
+    @property
+    def workflow_turns(self) -> int:
+        # Multi-step cross-app workflows share one turn budget across desktop steps.
+        return 20 if self.max_turns == Config.max_turns and not self._explicit_turn_limit else self.max_turns
 
     # ---- secrets (never stored, read from env at call time) ----
     def api_key(self, vendor: str) -> str | None:

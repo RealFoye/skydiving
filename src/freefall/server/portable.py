@@ -25,12 +25,20 @@ def factory_for(setup):
     if (not isinstance(model, str) or not re.fullmatch(r"[a-zA-Z0-9._/:@+\-]{1,128}", model)
             or "://" in model or model.startswith("sk-") or not isinstance(key, str) or model == key):
         raise ValueError
-    if name in ("DeepSeek", "OpenRouter"):
+    if name in ("OpenAI", "DeepSeek", "Qwen", "Doubao", "OpenRouter"):
         if not re.fullmatch(r"[!-~]{1,1024}", key):
             raise ValueError
         if name == "DeepSeek":
             return lambda: DeepSeekProvider(model, key, "https://api.deepseek.com")
-        return lambda: OpenRouterProvider(model, key, "https://openrouter.ai/api/v1")
+        if name == "OpenRouter":
+            return lambda: OpenRouterProvider(model, key, "https://openrouter.ai/api/v1")
+        endpoints = {
+            "OpenAI": ("https://api.openai.com/v1", "openai"),
+            "Qwen": ("https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen"),
+            "Doubao": ("https://ark.cn-beijing.volces.com/api/v3", "doubao"),
+        }
+        base_url, vendor = endpoints[name]
+        return lambda: OpenAICompatibleProvider(model, key, base_url, vendor=vendor)
     if name not in ("Ollama", "LmStudio") or key:
         raise ValueError
     port = 11434 if name == "Ollama" else 1234
@@ -90,8 +98,20 @@ async def main():
         if sys.argv[1:] == ["writer"]:
             await write_documents(Pipes())
         else:
-            factory = factory_for(json.loads(read_frame(8192)))
-            await plan_window(Pipes(), factory, negotiated=True)
+            raw_setup = json.loads(read_frame(8192))
+            if not isinstance(raw_setup, dict):
+                raise ValueError
+            features = raw_setup.pop("features", None)
+            if features is None:
+                gestures = recovery = False
+            else:
+                if (not isinstance(features, list) or not set(features) <= {"gestures", "recovery"}
+                        or len(features) != len(set(features))):
+                    raise ValueError
+                gestures = "gestures" in features
+                recovery = "recovery" in features
+            factory = factory_for(raw_setup)
+            await plan_window(Pipes(), factory, negotiated=True, gestures=gestures, recovery=recovery)
     finally:
         await close_all()
         await aclose_all()

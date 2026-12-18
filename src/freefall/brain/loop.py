@@ -10,6 +10,7 @@ newest frame, held modifiers and confirmed commands.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import re
 import sys
 import time
@@ -31,12 +32,14 @@ from ..commands import (
     Rejected,
     coordinate_space,
     element_name,
+    element_role,
     element_describe,
     parse_line,
     quote,
 )
 from ..decide import base as dq
 from ..decide.base import Decider
+from ..experience import SemanticStep
 from ..providers.base import Message, Provider
 from ..safety.gate import AX_FOCUS_FAILED, FOCUS_KEYS, MODIFIER_KEYS, SafetyGate, Verdict, leaves_field_at
 from ..safety.killswitch import KillSwitch
@@ -74,8 +77,8 @@ def moves_focus(cmd: Command) -> bool:
 
 @dataclass
 class BrainConfig:
-    max_turns: int = 6
-    max_seconds: float = 120.0
+    max_turns: int = 16
+    max_seconds: float = 180.0
     max_tokens: int = 600
     frames_per_turn: int = 1
     app_response_timeout_s: float = 1.5
@@ -117,6 +120,10 @@ class BrainConfig:
     # refused here with feedback, and the rest of that turn is skipped: its
     # typing would land in the target app instead.
     background: bool = False
+    # Visual stall guard (None = disabled): stop live runs after this many
+    # consecutive mutating turns produce zero frame changes, even if the model
+    # varies its coordinates slightly instead of repeating identical lines.
+    max_unchanged_turns: int | None = None
 
 
 # Shortcuts the system handles, not the app in front, per platform. Key names
@@ -160,8 +167,25 @@ def same_app(opened: str, front: str) -> bool:
     a = opened.strip().lower().removesuffix(".app").strip()
     b = front.strip().lower().removesuffix(".app").strip()
     localized = {
-        "备忘录": "notes", "備忘錄": "notes", "微信": "wechat", "word": "microsoft word",
-        "日历": "calendar", "提醒事项": "reminders", "计算器": "calculator", "文本编辑": "textedit",
+        "备忘录": "notes", "備忘錄": "notes",
+        "无边记": "freeform", "無邊記": "freeform",
+        "微信": "wechat",
+        "word": "microsoft word", "excel": "microsoft excel", "powerpoint": "microsoft powerpoint",
+        "日历": "calendar", "日曆": "calendar",
+        "提醒事项": "reminders", "提醒事項": "reminders",
+        "计算器": "calculator", "計算機": "calculator",
+        "文本编辑": "textedit", "文字編輯": "textedit",
+        "访达": "finder", "訪達": "finder",
+        "safari浏览器": "safari", "safari 浏览器": "safari", "safari瀏覽器": "safari",
+        "邮件": "mail", "郵件": "mail",
+        "信息": "messages", "訊息": "messages",
+        "照片": "photos",
+        "预览": "preview", "預覽程式": "preview",
+        "系统设置": "system settings", "系統設定": "system settings",
+        "终端": "terminal", "終端機": "terminal",
+        "音乐": "music", "音樂": "music",
+        "文稿": "pages", "表格": "numbers", "讲演": "keynote",
+        "画图": "paint", "记事本": "notepad",
     }
     a, b = localized.get(a, a), localized.get(b, b)
     if a in localized.values():
@@ -290,6 +314,7 @@ class Brain:
         self.task_from_partial = False
         self._done_summary: str | None = None
         self._last_dispatch_t: float | None = None
+        self._needs_settle = False
         self._watchers: list[asyncio.Task] = []  # app-response clocks, outlive their turn
         self._hold: asyncio.Event | None = None  # set = the next turn's commands may run
         self._turn_mutated = False
@@ -309,6 +334,10 @@ class Brain:
         self._prev_actions: list[str] = []
         self._repeat_streak = 0
         self._repeat_blocked: list[str] = []  # display lines for the stuck result
+        self._unchanged_turns = 0
+        self.verified_trace: list[SemanticStep] = []
+        self._pending_trace: tuple[str, str, str, str, bool] | None = None
+        self._trace_clean = True
 
     # ------------------------------------------------------------------ utils
     def _log(self, type_: str, **fields) -> None:
@@ -826,6 +855,7 @@ class Brain:
             self._held_at = None
         if cmd.verb in MUTATING:
             self._last_dispatch_t = timing.dispatched_t
+            self._needs_settle = True
         status = "ok" if res.error is None else f"error: {res.error}"
         if self.cfg.dry_run and res.events:
             status = "ok, simulated"
@@ -837,6 +867,8 @@ class Brain:
             self.tasks.note_for(note_task.id if note_task else None, cmd.args["text"])
         if cmd.verb == "open" and res.error is None:
             self._opened = cmd.args["text"]
+        if res.error is None and not self.cfg.dry_run and not self.cfg.guide:
+            self._record_trace_step(cmd, verdict, frame)
         if res.error:
             timing.extra["error"] = res.error
             self._not_run(cmd)
@@ -845,6 +877,62 @@ class Brain:
             self.feedback.append(f"{cmd.as_written} failed: {res.error}")
             self._stop_on_refused(cmd, f"{cmd.verb} failed: {res.error}")
         self._finish_timing(timing)
+
+    def _state_sig(self, frame: Frame | None) -> str:
+        """Compact state fingerprint for detour pruning (never persisted)."""
+        parts = [self.notes_app() or ""]
+        if frame is not None:
+            parts.append(f"{frame.width}x{frame.height}")
+            table = self.elements.for_frame(frame.width, frame.height) if self.elements else None
+            if table is not None:
+                parts.append(table.state_text(limit=40))
+            else:
+                parts.append(hashlib.sha256(frame.jpeg).hexdigest()[:16])
+        return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()[:16]
+
+    def _close_pending_trace(self, frame: Frame | None) -> None:
+        if self._pending_trace is None:
+            return
+        before_sig, op, role, label, reversible = self._pending_trace
+        self._pending_trace = None
+        after_sig = self._state_sig(frame or self.ring.newest())
+        self.verified_trace.append(
+            SemanticStep(
+                op=op,
+                role=role,
+                label=label,
+                before_sig=before_sig,
+                after_sig=after_sig,
+                observed=True,
+                reversible=reversible,
+            )
+        )
+
+    def _record_trace_step(self, cmd: Command, verdict: Verdict, frame: Frame | None) -> None:
+        self._close_pending_trace(frame)
+        if cmd.pen_path:
+            self._trace_clean = False
+            return
+        if "confirmed by user" in verdict.reason or "confirmations off" in verdict.reason:
+            self._trace_clean = False
+            return
+        if cmd.verb == "open":
+            self._pending_trace = (self._state_sig(frame), "open_app", "app", str(cmd.args.get("text", "")), True)
+            return
+        if cmd.verb in ("el_press", "el_focus", "el_type"):
+            el = cmd.args.get("element")
+            if not isinstance(el, dict):
+                self._trace_clean = False
+                return
+            op = {"el_press": "press_control", "el_focus": "focus_control", "el_type": "type_field"}[cmd.verb]
+            reversible = cmd.verb != "el_type"
+            self._pending_trace = (self._state_sig(frame), op, element_role(el), element_name(el), reversible)
+            return
+        if cmd.verb in MUTATING:
+            self._trace_clean = False
+
+    def finalize_trace(self) -> None:
+        self._close_pending_trace(self.ring.newest())
 
     def _stop_on_refused(self, cmd: Command, why: str) -> None:
         # A release counts too: a declined `release mouse` lets go where the
@@ -1249,12 +1337,14 @@ If no native pen, target or blank region can be verified, stop and tell the user
         did not change during the turn: the same click on a wizard's Next, or
         the same scroll down a page, that keeps changing the screen is making
         progress, not stuck."""
-        acts = self._turn_actions
-        if not acts:
-            return False  # a turn without actions (say, wait) neither repeats nor resets
         # Counted, not timed: a changed frame pushed during the turn can carry
         # the same clock reading as the turn's start where the clock is coarse.
         moved = changes0 is not None and getattr(self.ring, "changes", changes0) > changes0
+        if moved:
+            self._unchanged_turns = 0
+        acts = self._turn_actions
+        if not acts:
+            return False  # a turn without actions (say, wait) neither repeats nor resets
         if acts == self._prev_actions and not moved:
             self._repeat_streak += 1
         else:
@@ -1270,6 +1360,22 @@ If no native pen, target or blank region can be verified, stop and tell the user
                 "the task. Do something different, or say what is blocking you. The same actions again will be "
                 "skipped."
             )
+        if not self.cfg.dry_run and not self.cfg.guide and not self._refused_turn:
+            if moved:
+                self._unchanged_turns = 0
+            elif changes0 is not None and self._turn_mutated:
+                self._unchanged_turns += 1
+                raw_limit = self.cfg.max_unchanged_turns
+                limit = (max(5, raw_limit) if self.cfg.native_pen else raw_limit) if raw_limit is not None else None
+                if limit is not None and self._unchanged_turns >= limit:
+                    result.status = "stuck"
+                    result.error = f"screen did not change across {self._unchanged_turns} consecutive acting turns"
+                    return True
+                if limit is not None and self._unchanged_turns == limit - 1 and self._repeat_streak == 0:
+                    self.feedback.append(
+                        f"The screen did not change after your last {self._unchanged_turns} acting turns. "
+                        "Try a different approach, or say what is blocking you."
+                    )
         return False
 
     async def _replan_watch(self, request_t: float) -> None:
@@ -1318,7 +1424,8 @@ If no native pen, target or blank region can be verified, stop and tell the user
 
     async def _settle(self) -> None:
         """Wait (bounded) until the screen shows a reaction to our last action."""
-        if not self.cfg.dry_run and self._last_dispatch_t is not None:
+        if not self.cfg.dry_run and self._needs_settle and self._last_dispatch_t is not None:
+            self._needs_settle = False
             await self.ring.wait_change_after(self._last_dispatch_t, self.cfg.app_response_timeout_s)
 
     async def _app_state(self, frame: Frame) -> str:

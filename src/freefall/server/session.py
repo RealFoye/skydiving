@@ -17,6 +17,7 @@ from PIL import Image
 
 from .. import draw, instant
 from ..app_notes import AppNotes
+from ..experience import ExperienceStore
 from ..audio.local_speech import LocalSpeechError
 from ..audio.stt import AudioTooLong, MissingSTTKey, make_stt, voice_stays_local
 from ..audio.utterance import clean_transcript, heard_speech, is_stop
@@ -241,6 +242,7 @@ class Session:
         # here; it reaches only the planner prompt.
         self.memory = ""
         self.user_tasks = set()  # task ids the user started in the app (origin "user")
+        self.experience = ExperienceStore.in_data_dir(cfg.data_dir) if getattr(cfg, "data_dir", "") else None
         self.displays = {}  # display id -> session.create display info (origin, size in points)
         self.last_scroll = None  # (brain clock, dx, dy) of the last scroll that ran: "again"
         self.request_pointer = None  # {x, y} global points sent with the current request
@@ -605,9 +607,17 @@ class Session:
                 text = d.get("text")
                 if not isinstance(text, str) or len(text) > MAX_MEMORY_CHARS:
                     raise ValueError("invalid memory")
+                clear_paths = d.get("clear_paths", False)
+                if not isinstance(clear_paths, bool):
+                    raise ValueError("invalid clear_paths")
                 self.memory = text.strip()
                 if not self.memory:  # Memory turned off or cleared: forget the earlier tasks too
                     self._history.clear()
+                if clear_paths and self.experience is not None:
+                    try:
+                        self.experience.clear()
+                    except Exception as exc:
+                        log(f"experience clear failed: {redact(f'{type(exc).__name__}: {exc}')}"[:200])
             case "answer.insert":
                 await self.insert_answer(d.get("text"))
             case "draw.event":
@@ -740,6 +750,9 @@ class Session:
                 # draws (capability `draw`) gets shapes, cards and ink.
                 draw="draw" in self.capabilities and not self.local,
                 draw_visible="draw.visible" in self.capabilities and not self.local,
+                max_unchanged_turns=(
+                    3 if (planning and not self.local and not guide and not scripted(provider or cfg.provider)) else None
+                ),
             ),
         )
         if planning and not self.local and self.mode == "background" and resolve_platform(self.platform) == "macos":
@@ -835,11 +848,22 @@ class Session:
             b.gate.delivery = Delivery.for_request(text)
             if b.gate.delivery.requested:
                 b.cfg.early_done_threshold = None
+            if self.memory and getattr(self.cfg, "experience_paths", True) and self.experience is not None:
+                app_name = self.target_app or self.state.get("frontmost_app") or ""
+                if isinstance(app_name, str) and app_name.strip():
+                    try:
+                        if shortcut_hint := self.experience.hint_for(app_name, text):
+                            b.hints.append(shortcut_hint)
+                            b.private_hints.append(shortcut_hint)
+                    except Exception as exc:
+                        log(f"experience hint failed: {redact(f'{type(exc).__name__}: {exc}')}"[:200])
         if direct and self.mode == "drive" and self.consent and native_drawing(text):
             b.cfg.native_pen = True
             b.cfg.early_done_threshold = None
         workflow = direct and compound(text)
-        if b.cfg.native_pen and not workflow:
+        if workflow:
+            b.cfg.max_turns = self.cfg.workflow_turns
+        elif b.cfg.native_pen:
             b.cfg.max_turns = self.cfg.drawing_turns
         self.job = asyncio.create_task(self.plan(b, t, workflow=workflow))
         return self.describe(t)
@@ -883,6 +907,39 @@ class Session:
                         if outcome != result.status
                         else f"not finished ({result.status})"
                     )
+                if (
+                    result.status == "done"
+                    and not getattr(b.cfg, "dry_run", True)
+                    and not getattr(b.cfg, "native_pen", False)
+                    and not workflow
+                ):
+                    verified_ok = (
+                        not getattr(b.cfg, "verify_done", True)
+                        or (result.verified_p is not None and result.verified_p >= getattr(b.cfg, "done_threshold", 0.5))
+                    )
+                    if (
+                        verified_ok
+                        and self.memory
+                        and getattr(self.cfg, "experience_paths", True)
+                        and self.experience is not None
+                        and t.id in self.user_tasks
+                        and getattr(b, "_trace_clean", False)
+                    ):
+                        b.finalize_trace()
+                        app_name = b.notes_app() or ""
+                        if app_name:
+                            try:
+                                self.experience.learn(
+                                    app=app_name,
+                                    request=t.title,
+                                    trace=b.verified_trace,
+                                    verified=True,
+                                    user_task=True,
+                                    dry_run=False,
+                                    enabled=True,
+                                )
+                            except Exception as exc:
+                                log(f"experience learn failed: {redact(f'{type(exc).__name__}: {exc}')}"[:200])
                 self.remember(t, outcome)
             # "asked": the model put a question to the user (spoken as a say
             # line); the user answers with a new request. Not a failure.
@@ -1056,6 +1113,23 @@ class Session:
                 detail = {"error": "live session closed"} if disconnected else {}
                 await self.emit("live.state", on=False, provider=agent.backend.name, **detail)
 
+    async def _find_local_text(self, needle: str) -> str | None:
+        """Check local accessibility elements for `needle` (case-insensitive) without calling any model."""
+        candidates: list[dict] = []
+        if self.elements and self.elements.latest is not None:
+            candidates.extend(self.elements.latest.elements.values())
+        if not candidates and "ax.query" in self.capabilities and not self.local:
+            queried = await self.ax_query()
+            if queried:
+                candidates.extend(queried)
+        for el in candidates:
+            for key in ("title", "label", "name", "value"):
+                val = el.get(key)
+                if isinstance(val, str) and needle in val.lower():
+                    role = str(el.get("role") or "element")
+                    return f"{role}: {val.strip()}"[:120]
+        return None
+
     async def ax_query(self):
         """Actionable elements of the session's target app (only that app when
         one is set; the frontmost app only without a target), in frame px."""
@@ -1178,7 +1252,7 @@ class Session:
     async def call(self, op, **args):
         if self.local and op == "run_task":
             self.validate_mode(args.get("mode") or self.mode)
-        if self.local and op in ("observe", "run_task", "act", "decide") and not self.capture:
+        if self.local and op in ("observe", "run_task", "act", "act_intent", "decide") and not self.capture:
             from ..capture.backends import make_backend
             from ..capture.capturer import Capturer
             from ..capture.displays import pick_display
@@ -1194,7 +1268,7 @@ class Session:
                 jpeg_quality=self.cfg.jpeg_quality,
                 gate=ChangeGate(self.cfg.change_threshold, self.cfg.heartbeat_s),
             ).start()
-        if self.local and op in ("act", "decide") and not await self.ring.wait_first():
+        if self.local and op in ("act", "act_intent", "decide") and not await self.ring.wait_first():
             raise ValueError("no screen frame")
         match op:
             case "observe":
@@ -1232,6 +1306,95 @@ class Session:
                     return await self.brain().raw(args["lines"])
 
                 self.job = asyncio.create_task(act())
+                try:
+                    return await self.job
+                except asyncio.CancelledError:
+                    if asyncio.current_task().cancelling():
+                        raise
+                    raise ValueError("interrupted") from None
+                finally:
+                    await self.label("Listening")
+            case "act_intent":
+                self.idle()
+                self.validate_mode(self.mode)
+                lines = args.get("lines")
+                if not isinstance(lines, list) or not lines or len(lines) > 16 or not all(isinstance(x, str) for x in lines):
+                    raise ValueError("lines must be 1 to 16 command strings")
+                wait_change = bool(args.get("wait_change", True))
+                expect_text = args.get("expect_text")
+                if expect_text is not None and not isinstance(expect_text, str):
+                    raise ValueError("expect_text must be a string")
+                expect_clean = expect_text.strip() if expect_text else None
+                raw_timeout = args.get("timeout_s", 2.5)
+                if not isinstance(raw_timeout, (int, float)) or not math.isfinite(raw_timeout):
+                    raise ValueError("timeout_s must be a finite number")
+                timeout_s = max(0.1, min(float(raw_timeout), 10.0))
+
+                async def act_intent():
+                    await self.fresh()
+                    before_changes = self.ring.changes
+                    before_t = self.clock.now()
+                    before_had_text = (
+                        (await self._find_local_text(expect_clean.lower())) is not None
+                        if expect_clean and self.mode != "dry-run"
+                        else False
+                    )
+                    b = self.brain()
+                    results = await b.raw(lines)
+                    failed = (
+                        len(b.timings) < len(lines)
+                        or any(m.extra.get("error") or m.extra.get("verdict") == "deny" for m in b.timings)
+                    )
+                    if failed:
+                        return {
+                            "results": results,
+                            "changed": self.ring.changes > before_changes,
+                            "verified": False,
+                            "matched": None,
+                            "reason": "action_failed",
+                        }
+                    if self.mode == "dry-run":
+                        return {
+                            "results": results,
+                            "changed": False,
+                            "verified": expect_clean is None,
+                            "matched": None,
+                            "dry_run": True,
+                        }
+                    deadline = time.monotonic() + timeout_s
+                    changed = self.ring.changes > before_changes
+                    if (wait_change or expect_clean) and not changed:
+                        rem = max(0.05, deadline - time.monotonic())
+                        frame = await self.ring.wait_change_after(before_t, rem)
+                        changed = frame is not None or self.ring.changes > before_changes
+                    matched = None
+                    if expect_clean:
+                        needle = expect_clean.lower()
+                        while True:
+                            matched = await self._find_local_text(needle)
+                            if (matched is not None and (not before_had_text or changed)) or time.monotonic() >= deadline:
+                                break
+                            await asyncio.sleep(min(0.1, max(0.01, deadline - time.monotonic())))
+                            if not changed and self.ring.changes > before_changes:
+                                changed = True
+                    if expect_clean:
+                        verified = (
+                            matched is not None
+                            and (not before_had_text or changed)
+                            and (changed if wait_change else True)
+                        )
+                    elif wait_change:
+                        verified = changed
+                    else:
+                        verified = True
+                    return {
+                        "results": results,
+                        "changed": changed,
+                        "verified": verified,
+                        "matched": matched,
+                    }
+
+                self.job = asyncio.create_task(act_intent())
                 try:
                     return await self.job
                 except asyncio.CancelledError:

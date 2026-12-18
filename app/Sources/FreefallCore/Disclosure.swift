@@ -15,6 +15,7 @@ public enum Disclosure {
         case "gemini", "gemini-live", "gemini-computer-use": return "Google"
         case "deepseek": return "DeepSeek"
         case "dashscope", "qwen", "qwen-omni": return "Alibaba Cloud"
+        case "doubao", "ark": return "Volcengine"
         default: return nil
         }
     }
@@ -32,6 +33,7 @@ public enum Disclosure {
         case "qwen": return "Alibaba Cloud"
         case "x-ai", "xai": return "xAI"
         case "deepseek": return "DeepSeek"
+        case "doubao", "bytedance": return "ByteDance"
         case "moonshotai": return "Moonshot AI"
         case "z-ai": return "Zhipu AI"
         case "amazon": return "Amazon"

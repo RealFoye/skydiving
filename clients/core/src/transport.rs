@@ -78,10 +78,14 @@ impl WsTransport {
         stream.set_read_timeout(Some(timeout)).map_err(|e| e.to_string())?;
         let mut request = url.into_client_request().map_err(|e| e.to_string())?;
         if window {
-            // Only opt in here. Older brains ignore the header and keep the exact v1 greeting.
+            // Only opt in here. Older brains ignore these headers and keep the exact v1/v2 greeting.
             request
                 .headers_mut()
                 .insert("X-Skydiving-Window", tungstenite::http::HeaderValue::from_static("2"));
+            request.headers_mut().insert(
+                "X-Skydiving-Window-Features",
+                tungstenite::http::HeaderValue::from_static("gestures,recovery"),
+            );
         }
         let (ws, _resp) = tungstenite::client::client(request, stream).map_err(|e| format!("handshake failed: {e}"))?;
         Ok(WsTransport { ws })

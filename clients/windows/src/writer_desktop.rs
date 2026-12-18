@@ -1,12 +1,19 @@
 //! Only the explicitly selected window can be observed or acted on.
 //! The local grammar and model planner share a single UIA executor.
 use super::*;
+use freefall_client_core::backend::Input as _;
+use freefall_client_core::privacy::TargetBinding;
 use freefall_windows::agent::{self, Mode, Next, Planner, Task};
 use freefall_windows::desktop::Gate;
 use freefall_windows::desktop::content::{self, Row, Selection};
+use freefall_windows::desktop::gesture::{self, Gesture};
+use freefall_windows::desktop::policy::{self, AutoConfirm};
 use freefall_windows::desktop::readiness::{self, After};
+use freefall_windows::desktop::recovery;
+use freefall_windows::desktop::route;
+use freefall_windows::desktop::vision;
 use freefall_windows::desktop::{self, Action, Issue, Kind, Target};
-use freefall_windows::win::{ax::WinAx, probe};
+use freefall_windows::win::{ax::WinAx, capture::WindowWatcher, input::WinInput, probe};
 use std::sync::mpsc;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::UI::Accessibility::{
@@ -34,9 +41,18 @@ struct Pending {
     reply: mpsc::Sender<bool>,
     line: String,
     log: String,
+    takeover: bool,
+    target_window: isize,
+}
+struct Launch {
+    line: String,
+    since: Instant,
+    sampled: Option<Instant>,
+    last: Option<Target>,
 }
 #[derive(Default)]
 pub(super) struct Panel {
+    launching: Option<Launch>,
     pub open: bool,
     other: String,
     targets: Vec<Target>,
@@ -49,9 +65,10 @@ impl Panel {
         !self.results.is_empty()
     }
     pub fn busy(&self) -> bool {
-        self.pending.is_some()
+        self.pending.is_some() || self.launching.is_some()
     }
     pub fn cancel(&mut self) -> bool {
+        self.launching = None;
         self.pending.take().is_some_and(|p| p.gate.cancel())
     }
 }
@@ -155,16 +172,25 @@ fn issue(i: Issue) -> &'static str {
             "Action may have run. Check the window. No automatic retry.",
         ),
         Issue::Timeout => tr("等待超时，请核对已执行的步骤。", "Timed out. Check earlier steps."),
+        Issue::ModifierHeld => tr(
+            "请先松开 Ctrl、Shift、Alt 或 Win 键，再执行键鼠操作。",
+            "Release Ctrl, Shift, Alt and Win before pointer or key input.",
+        ),
+        Issue::VisualStall => tr(
+            "连续两步画面与控件均无变化，已停止以节省模型调用，请核对目标窗口。",
+            "Two steps produced no visual or control change. Stopped to avoid wasted calls.",
+        ),
     }
 }
 fn guide() -> &'static str {
     tr(
-        "读内容 → 选一段 → 转写作，或换窗口再填入\r\n本地指令可在最后加“，然后读取结果”\r\n输入「明天开会」，然后点击搜索按钮\r\n最大化窗口、还原窗口、最小化窗口\r\n\r\nAI 模式  ·  先在写作页设置并启动模型\r\n可用自然语言，按需附图。只指引不会点击或填字。\r\n任务中按住说话可中断，已执行步骤不会撤销。",
-        "Read text, pick a result, then choose To draft or another window.\r\nAppend “ then read results” to a local task.\r\ntype Meeting tomorrow then click Search\r\nmaximize, restore, minimize\r\n\r\nAI · start the model on the writing page first.\r\nOptional images. Guide never clicks or fills.\r\nHold to interrupt. Completed actions cannot be undone.",
+        "读内容 → 选一段 → 转写作，或换窗口再填入\r\n可输入“打开记事本，然后输入「春游」”或“从「A」读取包含「春游」的文字，填到「B」”\r\n本地指令支持“接管点击 500 300”“接管拖动 150 200 750 200”“接管滚动 500 500 -3”“按键 tab”\r\n输入「明天开会」，然后点击搜索按钮\r\n\r\nAI 模式  ·  先在写作页设置并启动模型\r\n勾选「附窗口画面」可在无标准控件时提议视觉点击、拖动或滚动（每步确认）。\r\n失败未提交时会自动重新观察并调整计划；任务中按住说话可中断。",
+        "Read text, pick a result, then send to draft or another window.\r\nTry “open Notepad then type Spring” or “from \"A\" read containing \"Spring\" fill into \"B\"”.\r\nLocal gestures: “point 500 300”, “drag 150 200 750 200”, “scroll 500 500 -3”, “press tab”.\r\ntype Meeting tomorrow then click Search\r\n\r\nAI · start a model from Writing first.\r\nCheck “Include window image” for visual click/drag/scroll proposals (each confirmed).\r\nPre-commit failures trigger bounded replanning. Hold to interrupt.",
     )
 }
 
 enum Work {
+    Transfer(Target, String, String),
     Controls,
     Read,
     Local(Vec<Action>, bool),
@@ -234,6 +260,14 @@ impl Request {
         match job {
             Work::Controls => self.work(None),
             Work::Read => self.collect_text(None),
+            Work::Transfer(from, contains, field) => {
+                self.progress(tr("正在核对来源和目标…", "Checking source and destination…"))?;
+                let rows = content::settle(None, || self.read_window(&from))?;
+                let selected = route::select(from, rows, &contains)?;
+                let steps = route::bind_transfer(&field, &selected.row.text)?;
+                self.source = Some(selected);
+                self.run(Work::Local(steps, false))
+            }
             Work::Local(steps, read) => {
                 let n = steps.len();
                 let mut note = String::new();
@@ -260,8 +294,19 @@ impl Request {
                 self.mode = mode;
                 self.valid()?;
                 planner.prepare(&self.gate)?;
+                // Task-scoped WGC stream: reused across turns and closed immediately on exit.
+                let mut watcher = if pictures {
+                    Some(WindowWatcher::open(&self.t).map_err(|_| Issue::NoFrame)?)
+                } else {
+                    None
+                };
+                let mut visual = vision::Tracker::default();
+                let mut wait_visual = false;
                 loop {
                     let step = task.turn();
+                    if step > task.max_turns() {
+                        return Err(Issue::Limit);
+                    }
                     self.progress(&format!(
                         "{} {step}   ·   {}",
                         tr("观察", "Observation"),
@@ -274,17 +319,89 @@ impl Request {
                     if unsafe { IsIconic(probe::hwnd(self.t.window)).as_bool() } {
                         return Err(Issue::Unavailable);
                     }
+                    if wait_visual {
+                        wait_visual = false;
+                        if let (Some(w), Some(prev)) = (watcher.as_mut(), visual.last_fingerprint().copied()) {
+                            let _ = vision::wait_for_settle(&prev, || {
+                                self.valid()?;
+                                w.sample_fingerprint().map_err(|_| Issue::NoFrame)
+                            })?;
+                        }
+                    }
                     let mut ax = WinAx::single()?;
-                    let list = self.observe(&mut ax, None, pictures)?;
+                    let list = match self.observe(&mut ax, None, pictures) {
+                        Ok(list) => list,
+                        Err(Issue::NoTransition) => {
+                            if let (Some(w), Some(prev)) = (watcher.as_mut(), visual.last_fingerprint().copied()) {
+                                let _ = vision::wait_for_settle(&prev, || {
+                                    self.valid()?;
+                                    w.sample_fingerprint().map_err(|_| Issue::NoFrame)
+                                })?;
+                            }
+                            match task.recover(&self.gate, recovery::Stage::AfterClick, Issue::NoTransition, "") {
+                                recovery::Decision::Replan(_) => {
+                                    self.after = None;
+                                    self.progress(tr(
+                                        "未见新控件，重新观察并调整计划…",
+                                        "No new controls seen; re-observing to replan…",
+                                    ))?;
+                                    match ax.controls(&self.t) {
+                                        Err(Issue::Unavailable) if pictures => Vec::new(),
+                                        res => res?,
+                                    }
+                                }
+                                recovery::Decision::Stop(e) => return Err(e),
+                            }
+                        }
+                        Err(e) => return Err(e),
+                    };
                     self.valid()?;
-                    let jpeg = if pictures {
-                        Some(freefall_windows::win::capture::one_window(&self.t).map_err(|_| Issue::NoFrame)?)
+                    let jpeg = if let Some(w) = watcher.as_mut() {
+                        let cached = w
+                            .sample_fingerprint()
+                            .ok()
+                            .and_then(|fp| visual.cached_jpeg_if_clean(&list, &fp))
+                            .map(|bytes| bytes.to_vec());
+                        if let Some(bytes) = cached {
+                            Some(bytes)
+                        } else {
+                            let (fp, bytes) = w.capture_jpeg().map_err(|_| Issue::NoFrame)?;
+                            let delta = visual.observe(&list, fp, bytes.clone());
+                            if visual.should_stop_unchanged() {
+                                return Err(Issue::VisualStall);
+                            }
+                            if step > 1 {
+                                if !delta.changed && !delta.controls_changed {
+                                    task.annotate_last("(window pixels and controls unchanged)");
+                                } else if let Some([x1, y1, x2, y2]) = delta.region {
+                                    task.annotate_last(&format!("(visual change region {x1}..{x2},{y1}..{y2})"));
+                                }
+                            }
+                            Some(bytes)
+                        }
                     } else {
                         None
                     };
                     self.valid()?;
                     self.progress(tr("模型正在规划，按住说话可中断…", "Planning. Hold to interrupt…"))?;
-                    let next = planner.decide(&task, &list, jpeg.as_deref(), &self.gate)?;
+                    let next = match planner.decide(&task, &list, jpeg.as_deref(), &self.gate) {
+                        Ok(next) => next,
+                        Err(e @ (Issue::InvalidPlan | Issue::Repeated))
+                            if mode != Mode::Guide && planner.supports_recovery() =>
+                        {
+                            match task.recover(&self.gate, recovery::Stage::ModelProposal, e, "") {
+                                recovery::Decision::Replan(_) => {
+                                    self.progress(tr(
+                                        "模型提议超出范围，重新规划下一步…",
+                                        "Proposal rejected; replanning next step…",
+                                    ))?;
+                                    continue;
+                                }
+                                recovery::Decision::Stop(err) => return Err(err),
+                            }
+                        }
+                        Err(e) => return Err(e),
+                    };
                     self.progress(tr("核对目标窗口和控件…", "Rechecking target…"))?;
                     match next {
                         Next::Reply(s) => {
@@ -314,16 +431,77 @@ impl Request {
                                 .map_err(|_| Issue::Stale)?;
                             return Ok(tr("仅做指引，没有执行此步。", "Guide only. No step executed.").into());
                         }
+                        Next::GuidePoint(at, note) => {
+                            let raw = probe::raw_window(probe::hwnd(self.t.window));
+                            if identify(raw.clone()).as_ref() != Some(&self.t) {
+                                return Err(Issue::Stale);
+                            }
+                            let rect = gesture::guide_box(at, raw.bounds)?;
+                            self.valid()?;
+                            self.events
+                                .send(Event::Mark(
+                                    rect,
+                                    format!("{} ({}, {})\r\n{note}", tr("视觉指引", "Visual guide"), at[0], at[1]),
+                                ))
+                                .map_err(|_| Issue::Stale)?;
+                            return Ok(
+                                tr("仅做视觉指引，没有执行此步。", "Visual guide only. No step executed.").into(),
+                            );
+                        }
+                        Next::Gesture(g, reason) => match self.apply_gesture(&g, &reason) {
+                            Ok(note) => {
+                                self.completed(step, &format!("{reason}  {note}"))?;
+                                task.receipt(Action::Gesture(g));
+                                visual.mark_action();
+                                wait_visual = true;
+                            }
+                            Err(e @ (Issue::Stale | Issue::Unavailable | Issue::InvalidPlan))
+                                if self.gate.waiting() && self.check_target().is_ok() =>
+                            {
+                                match task.recover(&self.gate, recovery::Stage::BeforeCommit, e, &reason) {
+                                    recovery::Decision::Replan(_) => {
+                                        self.after = None;
+                                        self.progress(tr(
+                                            "窗口状态变化未执行，正在重新规划…",
+                                            "Window changed before commit; replanning…",
+                                        ))?;
+                                        continue;
+                                    }
+                                    recovery::Decision::Stop(err) => return Err(err),
+                                }
+                            }
+                            Err(e) => return Err(e),
+                        },
                         Next::Act(action) => {
-                            let note = self.apply(&mut ax, &list, &action)?;
                             let name = match &action {
-                                Action::Click(n) | Action::SelectTab(n) => n,
-                                Action::Check { label, .. } => label,
-                                Action::Fill { field, .. } => field,
+                                Action::Click(n) | Action::SelectTab(n) => n.clone(),
+                                Action::Check { label, .. } => label.clone(),
+                                Action::Fill { field, .. } => field.clone(),
                                 _ => return Err(Issue::InvalidPlan),
                             };
-                            self.completed(step, &format!("{name}  {note}"))?;
-                            task.receipt(action);
+                            match self.apply(&mut ax, &list, &action) {
+                                Ok(note) => {
+                                    self.completed(step, &format!("{name}  {note}"))?;
+                                    task.receipt(action);
+                                    visual.mark_action();
+                                }
+                                Err(e @ (Issue::Missing | Issue::Ambiguous | Issue::Unavailable | Issue::Stale))
+                                    if self.gate.waiting() && self.check_target().is_ok() =>
+                                {
+                                    match task.recover(&self.gate, recovery::Stage::BeforeCommit, e, &name) {
+                                        recovery::Decision::Replan(_) => {
+                                            self.after = None;
+                                            self.progress(tr(
+                                                "该控件未执行，正在重新观察并调整计划…",
+                                                "Control skipped before commit; re-observing to replan…",
+                                            ))?;
+                                            continue;
+                                        }
+                                        recovery::Decision::Stop(err) => return Err(err),
+                                    }
+                                }
+                                Err(e) => return Err(e),
+                            }
                         }
                     }
                 }
@@ -332,6 +510,8 @@ impl Request {
     }
 }
 struct Request {
+    auto_actions: bool,
+    takeover: bool,
     read_after: bool,
     baseline: Option<Vec<Row>>,
     source: Option<Selection>,
@@ -356,10 +536,13 @@ impl Request {
         if self.since.elapsed() > LIMIT {
             return Err(Issue::Timeout);
         }
-        if !self
-            .t
-            .allowed(now.as_ref(), unsafe { GetForegroundWindow().0 as isize }, self.owner)
-        {
+        let fg = unsafe { GetForegroundWindow().0 as isize };
+        let allowed = if self.takeover {
+            self.t.allowed_for_takeover(now.as_ref(), fg, self.owner)
+        } else {
+            self.t.allowed(now.as_ref(), fg, self.owner)
+        };
+        if !allowed {
             return Err(Issue::Stale);
         }
         Ok(())
@@ -427,7 +610,17 @@ impl Request {
             self.observe(&mut WinAx::single()?, None, false)?;
         }
         self.after = Some(After::Verified);
-        self.confirm(title.to_owned())?;
+        if policy::needs_confirmation(
+            self.mode,
+            self.auto_actions,
+            &Action::Maximize,
+            self.after.as_ref(),
+            self.source.is_some(),
+        ) {
+            self.confirm(title.to_owned())?;
+        } else {
+            self.valid()?;
+        }
         if self.read_after {
             self.baseline = Some(self.read_window(&self.t)?);
         }
@@ -458,6 +651,7 @@ impl Request {
             Some(Action::Maximize) => return self.resize(SC_MAXIMIZE, tr("最大化窗口", "Maximize")),
             Some(Action::Minimize) => return self.resize(SC_MINIMIZE, tr("最小化窗口", "Minimize")),
             Some(Action::Restore) => return self.resize(SC_RESTORE, tr("还原窗口", "Restore")),
+            Some(Action::Gesture(g)) => return self.apply_gesture(&g, ""),
             _ => {}
         }
         if unsafe { IsIconic(probe::hwnd(self.t.window)).as_bool() } {
@@ -498,6 +692,106 @@ impl Request {
         };
         self.apply(&mut ax, &list, &action)
     }
+    fn apply_gesture(&mut self, gesture: &Gesture, reason: &str) -> Outcome {
+        self.valid()?;
+        let h = probe::hwnd(self.t.window);
+        if unsafe { IsIconic(h).as_bool() } {
+            return Err(Issue::Unavailable);
+        }
+        let raw = probe::raw_window(h);
+        if identify(raw.clone()).as_ref() != Some(&self.t) {
+            return Err(Issue::Stale);
+        }
+        let bounds = raw.bounds;
+        let _ = gesture.events(bounds)?;
+        let summary = match gesture {
+            Gesture::Point([x, y]) => format!("{} ({x}/1000, {y}/1000)", tr("视觉接管点击", "Visual click")),
+            Gesture::Drag([x, y], [x2, y2]) => {
+                format!("{} ({x},{y}) → ({x2},{y2})", tr("视觉接管拖动", "Visual drag"))
+            }
+            Gesture::Scroll([x, y], dy) => format!("{} ({x},{y}) {dy}", tr("视觉接管滚动", "Visual scroll")),
+            Gesture::Key(k) => format!("{}「{k}」", tr("安全导航按键", "Navigation key ")),
+        };
+        let header = if reason.is_empty() {
+            summary.clone()
+        } else {
+            format!("{summary}\n{}「{reason}」", tr("目标说明", "Target "))
+        };
+        // Visual pointer gestures (Point, Drag) ALWAYS confirm; scroll/key follow unified policy.
+        let action = Action::Gesture(gesture.clone());
+        if policy::needs_confirmation(
+            self.mode,
+            self.auto_actions,
+            &action,
+            self.after.as_ref(),
+            self.source.is_some(),
+        ) {
+            if let Some(rect) = gesture.preview_box(bounds)? {
+                let _ = self.events.send(Event::Mark(rect, header.clone()));
+            }
+            let desc = format!(
+                "{header}\n{}",
+                tr(
+                    "将短暂切换到目标窗口执行一次键鼠操作（请先松开 Ctrl/Shift/Alt/Win）。",
+                    "Briefly activates the target window for one bounded input (release Ctrl/Shift/Alt/Win)."
+                )
+            );
+            self.confirm(desc)?;
+        } else {
+            self.valid()?;
+        }
+        if unsafe { IsIconic(h).as_bool() } {
+            return Err(Issue::Unavailable);
+        }
+        let fresh = probe::raw_window(h);
+        if identify(fresh.clone()).as_ref() != Some(&self.t) || fresh.bounds != bounds {
+            return Err(Issue::Stale);
+        }
+        if self.read_after {
+            self.baseline = Some(self.read_window(&self.t)?);
+        }
+        let events = gesture.events(bounds)?;
+        // Activate target window before claiming the gate so an activation failure never looks committed.
+        unsafe {
+            let _ = SetForegroundWindow(h);
+        }
+        let waited = Instant::now();
+        while unsafe { GetForegroundWindow() } != h {
+            if waited.elapsed() > Duration::from_millis(600) {
+                return Err(Issue::Stale);
+            }
+            std::thread::sleep(Duration::from_millis(25));
+            self.valid()?;
+            let now = probe::raw_window(h);
+            if identify(now.clone()).as_ref() != Some(&self.t) || now.bounds != bounds {
+                return Err(Issue::Stale);
+            }
+        }
+        let binding = TargetBinding {
+            pid: self.t.pid,
+            start_time: self.t.created,
+        };
+        self.commit()?;
+        let mut input = WinInput::default();
+        let posted = input.post(&events, freefall_client_core::protocol::Mode::Drive, Some(binding));
+        let _ = input.release_all();
+        std::thread::sleep(Duration::from_millis(150));
+        unsafe {
+            let _ = SetForegroundWindow(probe::hwnd(self.owner));
+        }
+        self.after = None;
+        match posted {
+            Ok(_) => Ok(tr(
+                "已执行一次接管操作，请核对目标画面。",
+                "Gesture executed. Verify the window.",
+            )
+            .into()),
+            Err(err) if err.contains("release Shift, Ctrl, Alt and Win") => Err(Issue::ModifierHeld),
+            Err(err) if err.contains("off_target_window") => Err(Issue::Stale),
+            Err(_) => Err(Issue::Unconfirmed),
+        }
+    }
+
     fn apply(&mut self, ax: &mut WinAx, list: &[desktop::Control], action: &Action) -> Outcome {
         let i = action.resolve(list)?;
         let original = &list[i];
@@ -542,9 +836,16 @@ impl Request {
         } else {
             desc
         };
-        // A changed control list is not proof of a button's effect. Even
-        // auto-fill needs fresh confirmation immediately after an invocation.
-        if self.mode.review_step(action, self.after.as_ref()) {
+        // Unified permission policy: high-risk UIA buttons (checked on both real OS name and AutomationId),
+        // cross-window transfers, and pointer gestures always confirm; routine steps honor explicit auto_actions_v1 opt-in.
+        if policy::needs_confirmation(
+            self.mode,
+            self.auto_actions,
+            action,
+            self.after.as_ref(),
+            self.source.is_some(),
+        ) || (matches!(action, Action::Click(_)) && policy::is_high_risk_label(&original.id))
+        {
             self.confirm(desc)?;
         } else {
             self.valid()?;
@@ -656,6 +957,69 @@ impl Request {
     }
 }
 impl Window {
+    pub(super) fn toggle_auto_actions(&mut self) {
+        let busy = self.desktop.busy() || self.editor.busy();
+        let mut gate = AutoConfirm::from_saved(self.prefs.auto_actions_v1);
+        if gate.enabled() {
+            let stop = gate.revoke(busy);
+            self.prefs.auto_actions_v1 = gate.enabled();
+            if stop {
+                self.cancel_current();
+            }
+            let saved = self.persist();
+            unsafe {
+                SendMessageW(self.child(AUTO_ACT), BM_SETCHECK, Some(WPARAM(0)), None);
+            }
+            self.tell(if saved {
+                tr(
+                    "已关闭免确认，恢复逐步确认。",
+                    "Auto-actions revoked. Returning to step-by-step confirmation.",
+                )
+            } else {
+                tr(
+                    "已为本次关闭免确认，但未能写入配置，下次启动可能恢复。",
+                    "Auto-actions revoked for this run, but saving preferences failed; it may re-enable on restart.",
+                )
+            });
+            return;
+        }
+        if busy {
+            self.tell(tr(
+                "请先停止当前任务，再更改免确认设置。",
+                "Stop the active task before changing auto-actions.",
+            ));
+            return;
+        }
+        let warning = tr(
+            "开启后，单窗口内的常规填写、勾选、切换标签和非高风险按钮将跳过逐步确认。\n\n高风险按钮（如发送、删除、付款、提交）、跨窗口传值和视觉点拖操作仍会弹窗确认；你可随时取消勾选或按 Esc/停止。\n\n确认了解风险并开启免确认？",
+            "Routine in-window fills, checkboxes, tabs and ordinary buttons will run without per-step prompts.\n\nHigh-risk buttons (send, delete, pay, submit), cross-window transfers and visual pointer gestures still prompt. You can revoke anytime or press Esc/Stop.\n\nAcknowledge risks and enable?",
+        );
+        let acknowledged = ask(self.h, warning);
+        if gate.enable(self.desktop.busy() || self.editor.busy(), acknowledged) {
+            self.prefs.auto_actions_v1 = true;
+            let saved = self.persist();
+            unsafe {
+                SendMessageW(self.child(AUTO_ACT), BM_SETCHECK, Some(WPARAM(1)), None);
+            }
+            self.tell(if saved {
+                tr(
+                    "已开启免确认（高风险按钮、跨窗口传值与视觉点拖仍需确认）。",
+                    "Auto-actions enabled (high-risk buttons, transfers & pointer gestures still confirm).",
+                )
+            } else {
+                tr(
+                    "免确认仅本次生效，未能保存设置。",
+                    "Enabled for this session only. Settings could not be saved.",
+                )
+            });
+        } else {
+            unsafe {
+                SendMessageW(self.child(AUTO_ACT), BM_SETCHECK, Some(WPARAM(0)), None);
+            }
+            self.tell(tr("未开启免确认，保持逐步核对。", "Unchanged. Review remains active."));
+        }
+    }
+
     fn authorize_read(&self, t: &Target) -> bool {
         ask(
             self.h,
@@ -939,16 +1303,247 @@ impl Window {
             tr("请从列表中选择窗口。", "Select a window first.")
         });
     }
-    pub(super) fn start_desktop(&mut self, command: usize) {
-        let index = unsafe { SendMessageW(self.child(TARGET), CB_GETCURSEL, None, None).0 };
-        let Some(t) = self.desktop.targets.get(index as usize).cloned() else {
-            self.status(tr("请先选择目标窗口。", "Select a window first."));
+    fn launch_for(&mut self, exe: &'static str, line: String) {
+        use std::os::windows::ffi::OsStringExt;
+        use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+        let mut buf = [0; 1024];
+        let n = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+        if n == 0 || n >= buf.len() {
+            self.status(issue(Issue::Unavailable));
+            return;
+        }
+        let dir = PathBuf::from(std::ffi::OsString::from_wide(&buf[..n]));
+        if !ask(
+            self.h,
+            &format!("{} {exe}?\n\n{line}", tr("打开系统应用", "Open system app")),
+        ) {
+            return;
+        }
+        if text(self.child(REQUEST)) != line || Command::new(dir.join(exe)).current_dir(dir).spawn().is_err() {
+            self.status(tr(
+                "无法启动。请先打开应用，再选择窗口。",
+                "Could not start. Open the app and select its window.",
+            ));
+            return;
+        }
+        self.desktop.launching = Some(Launch {
+            line,
+            since: Instant::now(),
+            sampled: None,
+            last: None,
+        });
+        self.status(tr(
+            "正在等应用窗口。可点停止，不会重复启动。",
+            "Waiting for the window. Stop to cancel. No relaunch.",
+        ));
+        self.refresh();
+    }
+
+    fn await_window(&mut self) {
+        let current = text(self.child(REQUEST));
+        let Some(wait) = self.desktop.launching.as_mut() else {
             return;
         };
+        if wait.since.elapsed() > Duration::from_secs(12) || current != wait.line {
+            self.desktop.launching = None;
+            self.refresh_targets();
+            self.refresh();
+            self.status(tr(
+                "未锁定唯一窗口。请手动选择，不会再次启动。",
+                "Could not bind one window. Select it manually. No relaunch.",
+            ));
+            return;
+        }
+        if wait.sampled.is_some_and(|t| t.elapsed() < Duration::from_millis(250)) {
+            return;
+        }
+        wait.sampled = Some(Instant::now());
+        let Some(r) = route::parse(&wait.line) else {
+            self.end_desktop();
+            return;
+        };
+        let list: Vec<_> = probe::raw_windows().into_iter().filter_map(identify).collect();
+        let Ok(idx) = route::resolve(&list, &r.destination) else {
+            wait.last = None;
+            return;
+        };
+        let now = &list[idx];
+        if wait.last.as_ref() != Some(now) {
+            wait.last = Some(now.clone());
+            return;
+        }
+        let front = unsafe { GetForegroundWindow() };
+        if front != self.h {
+            if front == probe::hwnd(now.window) {
+                unsafe {
+                    let _ = SetForegroundWindow(self.h);
+                }
+            }
+            self.status(tr(
+                "窗口已打开，回到 Skydiving 继续核对。",
+                "Window found. Return to Skydiving to review.",
+            ));
+            return;
+        }
+        let expected = now.clone();
+        self.desktop.launching = None;
+        self.refresh();
+        self.begin_request(REVIEW, Some(expected));
+    }
+
+    pub(super) fn start_desktop(&mut self, command: usize) {
+        self.begin_request(command, None);
+    }
+
+    fn show_candidates(&self, name: &str, indices: &[usize]) {
+        let lines: Vec<_> = indices
+            .iter()
+            .filter_map(|&i| self.desktop.targets.get(i).map(label))
+            .collect();
+        if !lines.is_empty() {
+            set(
+                self.child(HELP),
+                &format!(
+                    "{}「{name}」\r\n\r\n{}",
+                    tr(
+                        "找到多个匹配窗口，请在上方下拉列表选择或写完整标题：",
+                        "Multiple windows match. Pick one above or use its full title:"
+                    ),
+                    lines.join("\r\n")
+                ),
+            );
+        }
+    }
+
+    fn begin_request(&mut self, command: usize, launched: Option<Target>) {
         let line = text(self.child(REQUEST));
         let choice = unsafe { SendMessageW(self.child(POLICY), CB_GETCURSEL, None, None).0 };
+        let routed = if command == REVIEW && matches!(choice, 0..=4) {
+            route::parse(&line)
+        } else {
+            None
+        };
+        let mut index = unsafe { SendMessageW(self.child(TARGET), CB_GETCURSEL, None, None).0 };
+        let mut flow = None;
+        let instruction = if let Some(route) = routed {
+            if route.transfer.is_some() && choice != 0 {
+                self.status(tr("请在本地模式下跨窗口读取。", "Choose Local mode to transfer."));
+                return;
+            }
+            self.refresh_targets();
+            if let Some(read) = route.transfer {
+                match route::resolve(&self.desktop.targets, &read.source) {
+                    Ok(i) => flow = Some((self.desktop.targets[i].clone(), read.contains, read.field)),
+                    Err(Issue::Ambiguous) => {
+                        let matches = route::candidates(&self.desktop.targets, &read.source);
+                        self.show_candidates(&read.source, &matches);
+                        self.status(tr(
+                            "多个来源窗口符合。请从下方核对完整标题。",
+                            "Multiple source windows match. Use an exact title shown below.",
+                        ));
+                        return;
+                    }
+                    Err(_) => {
+                        self.status(tr(
+                            "来源不存在。请先打开窗口或核对完整标题。",
+                            "Source window not found. Open it or check its full title.",
+                        ));
+                        return;
+                    }
+                }
+            }
+            match route::resolve(&self.desktop.targets, &route.destination) {
+                Ok(i) => {
+                    if launched
+                        .as_ref()
+                        .is_some_and(|expected| expected != &self.desktop.targets[i])
+                    {
+                        self.status(issue(Issue::Stale));
+                        return;
+                    }
+                    index = i as isize;
+                    unsafe {
+                        SendMessageW(self.child(TARGET), CB_SETCURSEL, Some(WPARAM(i)), None);
+                    }
+                    if route.task.is_empty() && flow.is_none() {
+                        let t = &self.desktop.targets[i];
+                        if ask(
+                            self.h,
+                            &format!("{}?\n{}", tr("切换到这个窗口", "Switch to this window"), label(t)),
+                        ) {
+                            let h = probe::hwnd(t.window);
+                            if identify(probe::raw_window(h)).as_ref() == Some(t) {
+                                unsafe {
+                                    if IsIconic(h).as_bool() {
+                                        let _ = ShowWindowAsync(h, SW_RESTORE);
+                                    }
+                                    let _ = SetForegroundWindow(h);
+                                }
+                            }
+                        }
+                        self.status(tr(
+                            "已选中窗口，请核对前台应用。",
+                            "Selected the window. Check which app is in front.",
+                        ));
+                        return;
+                    }
+                }
+                Err(Issue::Missing) if launched.is_none() => {
+                    if let Some(exe) = route::launcher(&route.destination) {
+                        self.launch_for(exe, line);
+                    } else {
+                        self.status(tr(
+                            "请先手动打开该应用，或填写已打开窗口的完整标题。",
+                            "Open this app first, or specify a full window title.",
+                        ));
+                    }
+                    return;
+                }
+                Err(Issue::Ambiguous) => {
+                    let matches = route::candidates(&self.desktop.targets, &route.destination);
+                    self.show_candidates(&route.destination, &matches);
+                    self.status(tr(
+                        "找到多个匹配窗口。请在列表中选一个或用完整标题。",
+                        "Multiple windows match. Select one in the list or use its full title.",
+                    ));
+                    return;
+                }
+                _ => {
+                    self.status(tr(
+                        "没有唯一匹配。请用完整标题指定窗口。",
+                        "No unique match. Specify the exact window title.",
+                    ));
+                    return;
+                }
+            }
+            route.task
+        } else {
+            line.clone()
+        };
+        let Some(t) = self.desktop.targets.get(index as usize).cloned() else {
+            self.status(tr(
+                "选择窗口或输入“打开记事本，然后输入「春游」”。",
+                "Select a window or type “open Notepad then type Spring”.",
+            ));
+            return;
+        };
+        let original = line;
+        let line = instruction;
         let mut source = None;
-        let job = if command == INSPECT {
+        let mut takeover = false;
+        let job = if let Some((from, contains, field)) = flow {
+            if from == t {
+                self.status(tr(
+                    "来源和目标不能是同一个窗口。",
+                    "Source and destination must be different windows.",
+                ));
+                return;
+            }
+            if !self.authorize_read(&from) {
+                return;
+            }
+            Work::Transfer(from, contains, field)
+        } else if command == INSPECT {
             Work::Controls
         } else if command == READ_TEXT
             || (choice == 0 && command == REVIEW && matches!(line.trim(), "读取窗口" | "读取内容" | "read window"))
@@ -1001,6 +1596,7 @@ impl Window {
                 ));
                 return;
             };
+            takeover = steps.iter().any(|s| matches!(s, Action::Gesture(_)));
             if prefix.is_some() && !self.authorize_read(&t) {
                 return;
             }
@@ -1019,7 +1615,16 @@ impl Window {
                 3 => Mode::AutoFill,
                 _ => return,
             };
-            let Ok(task) = Task::new(&line, mode) else {
+            let pictures = unsafe { SendMessageW(self.child(PICTURE), BM_GETCHECK, None, None).0 == 1 };
+            if !pictures && gesture::requested(&line).is_some() {
+                self.status(tr(
+                    "视觉定位操作需要勾选「附窗口画面」。",
+                    "Visual click/drag/scroll requires “Include window image”.",
+                ));
+                return;
+            }
+            let allow_gestures = pictures && mode != Mode::Guide;
+            let Ok(task) = Task::new(&line, mode).map(|t| t.with_visual(pictures, allow_gestures)) else {
                 self.status(tr(
                     "请输入 1 至 1800 字的单行任务。",
                     "Enter a single-line goal up to 1800 characters.",
@@ -1033,7 +1638,6 @@ impl Window {
                 ));
                 return;
             }
-            let pictures = unsafe { SendMessageW(self.child(PICTURE), BM_GETCHECK, None, None).0 == 1 };
             if pictures && self.prefs.provider == Provider::DeepSeek {
                 self.status(tr(
                     "当前 DeepSeek 入口仅使用控件，请取消附图或改选视觉模型。",
@@ -1064,7 +1668,12 @@ impl Window {
             } else {
                 tr("使用你指定的本机模型服务。", "Uses your configured local model server.")
             };
-            let scope = if pictures {
+            let scope = if allow_gestures {
+                tr(
+                    "每轮会发送该窗口画面，并在缺少标准控件时允许提议视觉点击、拖动或滚动（每步会先框选位置并请你确认）。",
+                    "Sends this window's image each turn and may propose visual click, drag or scroll (each highlighted and confirmed).",
+                )
+            } else if pictures {
                 tr(
                     "每轮还会发送这个窗口的画面，可能含私人内容。",
                     "Also sends this window's image each turn. Check for private content.",
@@ -1072,17 +1681,27 @@ impl Window {
             } else {
                 tr("不发送画面。", "No images.")
             };
-            let policy = match mode {
-                Mode::Review if choice == 4 || provider == Provider::ChatGPT => tr(
-                    "内置大脑可并行分析，可能额外调用模型并计费。每次操作都需确认。",
-                    "The bundled planner can run parallel analysis with extra model calls and fees. Review each action.",
-                ),
-                Mode::Review => tr("每一步都需要你确认。", "Review each action."),
-                Mode::Guide => tr("只指引，不操作。", "Guide only. No actions."),
-                Mode::AutoFill => tr(
-                    "本次允许自动填空，应用可能自动提交。其他动作和点击后的第一步需确认。",
-                    "Auto-fill may submit text. Review other actions and the step after each button.",
-                ),
+            let policy = if self.prefs.auto_actions_v1 && mode != Mode::Guide {
+                tr(
+                    "当前已开启「免确认」：常规操作自动执行；高风险按钮、跨窗口传值和视觉点拖仍需确认；最多重规划 2 次。",
+                    "Auto-actions ON: routine steps run automatically; high-risk buttons, transfers & pointer gestures still confirm; up to 2 replans.",
+                )
+            } else {
+                match mode {
+                    Mode::Review if choice == 4 || provider == Provider::ChatGPT => tr(
+                        "内置大脑可并行分析，可能额外调用模型并计费。每次操作都需确认；未提交步骤失败时最多重规划 2 次。",
+                        "The bundled planner can run parallel analysis with extra model calls. Review each action; up to 2 pre-commit replans.",
+                    ),
+                    Mode::Review => tr(
+                        "每一步都需要你确认；未提交步骤失败时最多重规划 2 次。",
+                        "Review each action. Up to 2 pre-commit replans.",
+                    ),
+                    Mode::Guide => tr("只指引，不操作。", "Guide only. No actions."),
+                    Mode::AutoFill => tr(
+                        "本次允许自动填空，应用可能自动提交。按钮、视觉接管和点击后的第一步仍需确认。",
+                        "Auto-fill may submit text. Review buttons, visual gestures and the step after each button.",
+                    ),
+                }
             };
             let ask_text = format!(
                 "{}\n{}  {}\n{}\n\n{}\n{}\n\n{}\n{}",
@@ -1091,8 +1710,8 @@ impl Window {
                 self.prefs.model,
                 destination,
                 tr(
-                    "本次发送任务、可见控件名称和步骤记录，最多 7 轮。",
-                    "Shares the goal, visible control names and step history for up to 7 turns."
+                    "本次发送任务、可见控件名称和步骤记录，最多 9 轮（含重规划）。",
+                    "Shares the goal, visible control names and step history for up to 9 turns (including replans)."
                 ),
                 scope,
                 policy,
@@ -1125,6 +1744,7 @@ impl Window {
                 self.status(issue(Issue::Model));
                 return;
             };
+            takeover = allow_gestures;
             Work::Model {
                 planner: Box::new(planner),
                 task,
@@ -1132,6 +1752,10 @@ impl Window {
                 pictures,
             }
         };
+        if text(self.child(REQUEST)) != original {
+            self.status(issue(Issue::Stale));
+            return;
+        }
         self.clear_mark();
         self.clear_results();
         set(self.child(HELP), "");
@@ -1139,7 +1763,10 @@ impl Window {
         let (reply, answer) = mpsc::channel();
         let gate = Arc::new(Gate::default());
         let since = Instant::now();
+        let target_window = t.window;
         let mut request = Request {
+            auto_actions: self.prefs.auto_actions_v1,
+            takeover,
             read_after: false,
             baseline: None,
             source,
@@ -1174,8 +1801,10 @@ impl Window {
             since,
             rx,
             reply,
-            line,
+            line: original,
             log: String::new(),
+            takeover,
+            target_window,
         });
         self.status(tr("正在核对目标窗口…", "Checking selected window…"));
         self.refresh();
@@ -1194,6 +1823,10 @@ impl Window {
         self.refresh();
     }
     pub(super) fn collect_desktop(&mut self) {
+        if self.desktop.launching.is_some() {
+            self.await_window();
+            return;
+        }
         if self
             .desktop
             .results
@@ -1204,11 +1837,10 @@ impl Window {
             self.refresh();
             self.status(issue(Issue::SourceChanged));
         }
-        if self
-            .desktop
-            .mark
-            .as_ref()
-            .is_some_and(|m| m.since.elapsed() > Duration::from_secs(3) || unsafe { GetForegroundWindow() } != self.h)
+        if self.desktop.pending.is_none()
+            && self.desktop.mark.as_ref().is_some_and(|m| {
+                m.since.elapsed() > Duration::from_secs(3) || unsafe { GetForegroundWindow() } != self.h
+            })
         {
             self.clear_mark();
         }
@@ -1220,7 +1852,9 @@ impl Window {
             self.refresh();
             return;
         }
-        if (p.gate.waiting() && unsafe { GetForegroundWindow() } != self.h) || text(self.child(REQUEST)) != p.line {
+        let fg = unsafe { GetForegroundWindow() };
+        let focus_ok = fg == self.h || (p.takeover && fg == probe::hwnd(p.target_window));
+        if (p.gate.waiting() && !focus_ok) || text(self.child(REQUEST)) != p.line {
             self.end_desktop();
             return;
         }
@@ -1249,7 +1883,14 @@ impl Window {
                 self.desktop.mark = Some(Mark::new(bounds));
             }
             Event::Preview(s) => {
-                if !ask(self.h, &s) || p.since.elapsed() > Duration::from_secs(60) || p.reply.send(true).is_err() {
+                let approved = ask(self.h, &s);
+                self.clear_mark();
+                let delivered = self
+                    .desktop
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| policy::resolve_preview(approved, p.since.elapsed(), &p.reply));
+                if !delivered {
                     self.end_desktop();
                     return;
                 }

@@ -48,6 +48,9 @@ def _clear_keys(monkeypatch):
         "GOOGLE_API_KEY",
         "OPENROUTER_API_KEY",
         "DEEPSEEK_API_KEY",
+        "DASHSCOPE_API_KEY",
+        "ARK_API_KEY",
+        "DOUBAO_API_KEY",
         "TYPESAFE_API_KEY",
     ):
         monkeypatch.delenv(name, raising=False)
@@ -168,6 +171,10 @@ def test_doctor_names_the_selected_model_and_its_key(monkeypatch):
         "Selected model: fake:demo (needs no key)",
         "Skydiving.app uses Demo, which needs no key.",
     ]
+    qwen_lines = selected_key_report(Config(provider="qwen:qwen-plus"), *app_selection(_Run("Qwen", True)))
+    assert "DASHSCOPE_API_KEY" in qwen_lines[0] and "DASHSCOPE_API_KEY" in qwen_lines[1]
+    doubao_lines = selected_key_report(Config(provider="doubao:doubao-seed-1-6"), *app_selection(_Run("Doubao", False)))
+    assert "ARK_API_KEY" in doubao_lines[0] and "no ARK_API_KEY is saved in the app" in doubao_lines[1]
     assert app_selection(_Run(None, True)) == (None, None)  # app never opened
 
 

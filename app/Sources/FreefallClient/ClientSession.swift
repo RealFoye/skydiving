@@ -23,6 +23,11 @@ public struct SessionConfig {
     /// the reported frontmost app stay limited to that app.
     public var isPrivate: Bool { captureMode.guardsFrames(targetApp: targetApp) }
     public var captureEnabled = true
+    /// Pause screen capture while idle (no active task, Live session, or insert)
+    /// and start it automatically when work begins.
+    public var captureOnDemand = false
+    /// Warm grace window (seconds) before stopping idle on-demand capture.
+    public var idleCaptureGrace: Double = 2.0
     /// Without an overlay (freefall-client), confirmations are answered by this policy.
     public var autoConfirm: Bool? = nil
     public var staleMs: Double = 1500
@@ -135,6 +140,7 @@ public final class ClientSession {
     var history: FrameHistory
     var frames: [UInt32: Mapping] = [:]
     var latest: Mapping?
+    var latestFrameJPEG: Data?
     /// Runs dry-run commands. Internal so tests can read what it recorded.
     let simulation = Executor(mode: .dryRun)
     /// Changes on every stop. A command checks it on the executor queue right
@@ -169,6 +175,27 @@ public final class ClientSession {
     var lastRanCmd: String?  // cmd_id of the last command this client finished
     var readingFocus = false
     var stateTimer: Timer?
+    var idleCaptureTimer: Timer?
+    var resumeFrameTimer: Timer?
+    var awaitingActivity = false
+    /// Strictly increasing frame sequence number across the entire session,
+    /// including when on-demand capture stops while idle and restarts later.
+    var highestFrameSeq: UInt32 = 0
+    /// When on-demand capture restarts after an earlier frame, defer the
+    /// triggering task event until the first fresh frame arrives (or a short timeout).
+    var awaitingFreshFrameAfterResume = false
+    private var deferredAfterResume: [() -> Void] = []
+    /// Test hooks for deterministic on-demand capture, wire verification, and confirmation-binding tests.
+    var captureStarter: (() -> Void)?
+    var captureStopper: (() -> Void)?
+    var confirmContextProvider: (() -> ConfirmContext)?
+    var onSendEvent: ((String, JSONValue) -> Void)?
+    var onSendMedia: ((MediaFrame) -> Void)?
+    var confirmGuard = ConfirmBindingGuard()
+    public var captureActive: Bool { capturing }
+    var captureNeeded: Bool {
+        awaitingActivity || planning || busy || live != nil || progressTask != nil || insertPending || !queue.isEmpty || inFlight != nil
+    }
 
     /// Speaks `say` lines; nil = silent. Replaceable (tests use a fake).
     public var speaker: SpeechEngine?
@@ -271,7 +298,7 @@ public final class ClientSession {
             self?.userStop()
         }
         overlay?.model.onConfirm = { [weak self] id, ok in
-            self?.send(EventType.confirmReply, ConfirmReply(confirmID: id, approved: ok))
+            self?.replyConfirm(id: id, approved: ok)
         }
         overlay?.drawing.store.onEvent = { [weak self] e in
             guard let self, !self.stopped else { return }
@@ -289,6 +316,16 @@ public final class ClientSession {
         appObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
         appObservers.removeAll()
         capturing = true  // no more retries
+        idleCaptureTimer?.invalidate()
+        idleCaptureTimer = nil
+        resumeFrameTimer?.invalidate()
+        resumeFrameTimer = nil
+        awaitingFreshFrameAfterResume = false
+        deferredAfterResume.removeAll()
+        awaitingActivity = false
+        highestFrameSeq = 0
+        latestFrameJPEG = nil
+        confirmGuard.clear()
         capturer?.stop()
         tap?.stop()
         stateTimer?.invalidate()
@@ -308,15 +345,86 @@ public final class ClientSession {
         connection.send(Envelope(type: EventType.sessionCreate, ts: clock.now(), data: data))
         events.log("connected to brain, mode \(config.mode.rawValue)")
         if config.captureEnabled {
-            startCapture()
+            if !config.captureOnDemand || captureNeeded {
+                ensureCaptureRunning()
+            }
         } else if config.blankFrames {
             startBlankFrames()
         }
         stateTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.publishState() }
     }
 
+    func ensureCaptureRunning() {
+        guard config.captureEnabled, !stopped else { return }
+        idleCaptureTimer?.invalidate()
+        idleCaptureTimer = nil
+        guard !capturing else { return }
+        if config.captureOnDemand && highestFrameSeq > 0 {
+            awaitingFreshFrameAfterResume = true
+            resumeFrameTimer?.invalidate()
+            resumeFrameTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: false) { [weak self] _ in
+                self?.flushDeferredAfterResume()
+            }
+        }
+        if let starter = captureStarter {
+            capturing = true
+            starter()
+        } else {
+            startCapture()
+        }
+    }
+
+    func runAfterFreshFrame(_ action: @escaping () -> Void) {
+        if awaitingFreshFrameAfterResume {
+            deferredAfterResume.append(action)
+        } else {
+            action()
+        }
+    }
+
+    func flushDeferredAfterResume() {
+        resumeFrameTimer?.invalidate()
+        resumeFrameTimer = nil
+        awaitingFreshFrameAfterResume = false
+        guard !deferredAfterResume.isEmpty else { return }
+        let queued = deferredAfterResume
+        deferredAfterResume.removeAll()
+        guard !stopped else { return }
+        for work in queued { work() }
+    }
+
+    func stopCapture() {
+        idleCaptureTimer?.invalidate()
+        idleCaptureTimer = nil
+        guard capturing else { return }
+        capturing = false
+        latestFrameJPEG = nil
+        if let stopper = captureStopper {
+            stopper()
+        } else {
+            capturer?.stop()
+            capturer = nil
+        }
+        events.log("capture paused while idle")
+    }
+
+    func scheduleIdleCaptureStop() {
+        guard config.captureEnabled, config.captureOnDemand, !captureNeeded else { return }
+        idleCaptureTimer?.invalidate()
+        idleCaptureTimer = nil
+        let grace = max(0, config.idleCaptureGrace)
+        if grace == 0 {
+            stopCapture()
+            return
+        }
+        idleCaptureTimer = Timer.scheduledTimer(withTimeInterval: grace, repeats: false) { [weak self] _ in
+            guard let self, !self.captureNeeded else { return }
+            self.stopCapture()
+        }
+    }
+
     func startCapture() {
-        let c = ScreenCapturer(options: configCapture(), clock: clock) { [weak self] f in
+        let c = ScreenCapturer(options: configCapture(), clock: clock, initialSeq: highestFrameSeq) { [weak self] f in
             DispatchQueue.main.async { self?.sendFrame(f) }
         }
         c.onLog = { [weak self] m in DispatchQueue.main.async { self?.events.log(m) } }
@@ -345,6 +453,7 @@ public final class ClientSession {
     func captureStartFailed(_ source: ScreenCapturer, error: Error, permitted: Bool) {
         guard capturer === source, !source.stopped else { return }
         capturing = false
+        flushDeferredAfterResume()
         let cause = error as NSError
         let message: String
         if !permitted {
@@ -400,6 +509,7 @@ public final class ClientSession {
 
     func send<T: Encodable>(_ type: String, _ payload: T) {
         guard let data = try? JSONValue.from(payload) else { return }
+        onSendEvent?(type, data)
         connection.send(Envelope(type: type, session: sessionID, ts: clock.now(), data: data))
     }
 
@@ -423,7 +533,11 @@ public final class ClientSession {
     /// model task: the title may be model text, so it is never remembered.
     public func sendText(_ text: String, replay: Bool = false, pointer: ClientState.Point? = nil) {
         resumeInput()
-        send(EventType.inputTextAppend, InputTextAppend(text: text, replay: replay ? true : nil, pointer: pointer))
+        awaitingActivity = true
+        ensureCaptureRunning()
+        runAfterFreshFrame { [weak self] in
+            self?.send(EventType.inputTextAppend, InputTextAppend(text: text, replay: replay ? true : nil, pointer: pointer))
+        }
     }
 
     public func requestWriting(_ request: WritingRequest) -> Bool {
@@ -444,15 +558,37 @@ public final class ClientSession {
     public func endAudio(dictationID: UUID? = nil) -> ClientState.Point {
         let p = Displays.pointer
         let pointer = ClientState.Point(x: Double(p.x).rounded(), y: Double(p.y).rounded())
-        send(EventType.inputAudioEnd, InputAudioEnd(pointer: pointer, dictationID: dictationID?.uuidString))
+        if dictationID == nil {
+            awaitingActivity = true
+            ensureCaptureRunning()
+            runAfterFreshFrame { [weak self] in
+                self?.send(EventType.inputAudioEnd, InputAudioEnd(pointer: pointer, dictationID: nil))
+            }
+        } else {
+            send(EventType.inputAudioEnd, InputAudioEnd(pointer: pointer, dictationID: dictationID?.uuidString))
+        }
         return pointer
     }
 
-    public func taskAction(_ type: String, id: String) { send(type, ["task_id": id]) }
+    public func taskAction(_ type: String, id: String) {
+        if type == EventType.taskActivate {
+            awaitingActivity = true
+            ensureCaptureRunning()
+            runAfterFreshFrame { [weak self] in
+                self?.send(type, ["task_id": id])
+            }
+            return
+        }
+        send(type, ["task_id": id])
+    }
 
     /// Planner context from the local memory ("" clears it on the brain).
-    public func setMemory(_ text: String) {
-        send(EventType.memorySet, ["text": text.prefixScalars(WireLimits.memoryChars)])  // the brain refuses longer
+    public func setMemory(_ text: String, clearPaths: Bool = false) {
+        var payload: [String: JSONValue] = ["text": .string(text.prefixScalars(WireLimits.memoryChars))]
+        if clearPaths {
+            payload["clear_paths"] = .bool(true)
+        }
+        send(EventType.memorySet, JSONValue.object(payload))  // the brain refuses longer
     }
 
     /// Ask the brain to type `text` into the focused field. It runs as a
@@ -463,7 +599,11 @@ public final class ClientSession {
         guard let t = AnswerText.forInsert(text) else { return false }
         resumeInput()
         insertPending = true
-        send(EventType.answerInsert, ["text": t])
+        awaitingActivity = true
+        ensureCaptureRunning()
+        runAfterFreshFrame { [weak self] in
+            self?.send(EventType.answerInsert, ["text": t])
+        }
         return true
     }
 
@@ -492,6 +632,8 @@ public final class ClientSession {
     /// the live model continuously via `sendAudio`; no `endAudio` needed.
     public func startLive(provider: String? = nil) {
         resumeInput()
+        awaitingActivity = true
+        ensureCaptureRunning()
         send(EventType.liveStart, LiveStart(provider: provider, speak: speakLive))
     }
 
@@ -505,13 +647,25 @@ public final class ClientSession {
         // Private mode, the process the capture is bound to); the query's own
         // `app` is ignored.
         let target = config.targetApp ?? q.app
+        let allowFullScreenOCR = config.targetApp == nil
         let bound = config.isPrivate ? capturer?.bound : nil
         let mapping = latest
+        let frameJPEG = latestFrameJPEG
         let t0 = Date()
         axWork.async { [weak self] in
             let app = AXSearch.app(target: target, bound: bound)
-            let (name, els) = AXSearch.elements(of: app, mapping: mapping)
+            let (name, axEls) = AXSearch.elements(of: app, mapping: mapping)
             let wins = AXSearch.windowRects(of: app, mapping: mapping)
+            var els = axEls
+            let canRunOCR = app != nil || allowFullScreenOCR
+            if canRunOCR, els.count < ScreenOCR.sparseAXThreshold, let jpeg = frameJPEG, let mapping {
+                let secureGlobal = app.map { SecureFields.rects(pid: $0.processIdentifier) } ?? []
+                let securePx = ScreenOCR.securePixelRects(globalRects: secureGlobal, mapping: mapping)
+                let allowedRects: [CGRect]? = app != nil
+                    ? wins.compactMap { r in r.count == 4 ? CGRect(x: r[0], y: r[1], width: r[2], height: r[3]) : nil }
+                    : nil
+                els += ScreenOCR.recognize(jpeg: jpeg, excludingSecureRects: securePx, allowedRects: allowedRects)
+            }
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.send(EventType.axResult, AXResult(queryID: q.query_id, app: name, elements: els, windows: wins,
@@ -554,16 +708,30 @@ public final class ClientSession {
     }
 
     func sendFrame(_ f: CapturedFrame) {
-        guard connection.isOpen else { return }
-        lastCaptureFailure = nil
-        connection.send(media: MediaFrame(kind: .jpeg, ts: f.ts, seq: f.seq, payload: f.jpeg))
-        send(EventType.mediaFrameMeta, f.meta)
-        history.record(seq: f.seq, ts: f.ts, changedRect: f.changedRect)
-        frames[f.seq] = f.mapping
+        guard connection.isOpen || onSendMedia != nil else { return }
+        let seq = f.seq > highestFrameSeq ? f.seq : highestFrameSeq &+ 1
+        highestFrameSeq = seq
+        let normalized = seq == f.seq
+            ? f
+            : CapturedFrame(jpeg: f.jpeg, seq: seq, ts: f.ts, width: f.width, height: f.height,
+                            display: f.display, changedRect: f.changedRect, cropped: f.cropped, windows: f.windows)
+        let media = MediaFrame(kind: .jpeg, ts: normalized.ts, seq: normalized.seq, payload: normalized.jpeg)
+        onSendMedia?(media)
+        if connection.isOpen {
+            lastCaptureFailure = nil
+            connection.send(media: media)
+            send(EventType.mediaFrameMeta, normalized.meta)
+        }
+        history.record(seq: normalized.seq, ts: normalized.ts, changedRect: normalized.changedRect)
+        frames[normalized.seq] = normalized.mapping
         if frames.count > 64, let oldest = frames.keys.min() { frames[oldest] = nil }
-        latest = f.mapping
-        events.frame(f)
-        refreshElements(seq: f.seq, mapping: f.mapping)
+        latest = normalized.mapping
+        latestFrameJPEG = normalized.jpeg
+        events.frame(normalized)
+        refreshElements(seq: normalized.seq, mapping: normalized.mapping)
+        if awaitingFreshFrameAfterResume {
+            flushDeferredAfterResume()
+        }
     }
 
     // MARK: element tables (ax.elements)
@@ -722,9 +890,15 @@ public final class ClientSession {
                 // The first response can take seconds. A confirmation
                 // is waiting for the user to click or type.
                 planning = l.label == "Thinking" || l.label == "Working"
+                if planning {
+                    awaitingActivity = false
+                    ensureCaptureRunning()
+                }
                 if l.label == "Paused" || l.label == "Listening" {
                     takeoverPending = false
+                    if l.label == "Paused" { awaitingActivity = false }
                     halt(nack: nil)
+                    scheduleIdleCaptureStop()
                 }
                 if l.label == "Listening", overlay?.model.confirm != nil {
                     // A late idle update must not answer an open confirmation.
@@ -761,9 +935,12 @@ public final class ClientSession {
                 if t.state == "active", progressTask != t.task_id {
                     progressTask = t.task_id
                     actionNumber = 0
+                    awaitingActivity = false
+                    ensureCaptureRunning()
                 } else if t.task_id == progressTask && (t.state == "done" || t.state == "stopped") {
                     progressTask = nil
                     actionNumber = 0
+                    awaitingActivity = false
                     // A full task list also contains old terminal records.
                     // Only the task we were showing can end the current indication.
                     if t.state == "done", overlay?.model.state != .error, overlay?.model.confirm == nil {
@@ -772,6 +949,7 @@ public final class ClientSession {
                     } else {
                         overlay?.model.hideCursor()
                     }
+                    scheduleIdleCaptureStop()
                 }
                 events.task(t)
             }
@@ -780,7 +958,13 @@ public final class ClientSession {
         case EventType.liveState:
             if let l = try? env.payload(LiveState.self) {
                 live = l.on ? l : nil
-                if !l.on { voice.flush() }
+                awaitingActivity = false
+                if l.on {
+                    ensureCaptureRunning()
+                } else {
+                    voice.flush()
+                    scheduleIdleCaptureStop()
+                }
                 overlay?.model.set(state: l.on ? .listening : .idle)
                 if let e = l.error { overlay?.model.showError(e) }
                 events.liveState(l)
@@ -825,14 +1009,40 @@ public final class ClientSession {
         return min(asked, cap)
     }
 
+    func currentConfirmContext() -> ConfirmContext {
+        if let provider = confirmContextProvider { return provider() }
+        let front = Apps.frontmost?.localizedName
+        return ConfirmContext(
+            frontmostApp: front,
+            focusRole: lastFocus?.role,
+            focusTitle: lastFocus?.title,
+            focusContext: lastFocus?.context
+        )
+    }
+
+    func replyConfirm(id: String, approved: Bool) {
+        let allow: Bool
+        if approved {
+            allow = confirmGuard.approve(confirmID: id, current: currentConfirmContext())
+            if !allow {
+                events.log("confirmation invalidated: target changed before approval")
+            }
+        } else {
+            confirmGuard.cancel(confirmID: id)
+            allow = false
+        }
+        send(EventType.confirmReply, ConfirmReply(confirmID: id, approved: allow))
+    }
+
     func confirm(_ r: ConfirmRequest) {
+        confirmGuard.propose(confirmID: r.confirm_id, cmdID: r.cmd_id ?? "", context: currentConfirmContext())
         if let o = overlay {
             o.model.requestConfirm(id: r.confirm_id, summary: r.summary,
                                    countdown: Self.confirmWait(requested: r.countdown_s, limit: confirmCountdown))
         } else {
             let ok = config.autoConfirm ?? false
             events.log("confirmation \(ok ? "approved" : "denied") by --confirm policy")
-            send(EventType.confirmReply, ConfirmReply(confirmID: r.confirm_id, approved: ok))
+            replyConfirm(id: r.confirm_id, approved: ok)
         }
     }
 
@@ -1057,6 +1267,10 @@ public final class ClientSession {
             finish(cmd, ExecOutcome(ok: false, error: "mode_unavailable", via: "none"))
             return
         }
+        if let staleReason = confirmGuard.verifyAndConsume(cmdID: cmd.cmd_id, current: currentConfirmContext()) {
+            finish(cmd, ExecOutcome(ok: false, error: staleReason, via: "none"))
+            return
+        }
         let ticket = generation
         let mapping = cmd.frame_seq.flatMap { frames[$0] } ?? latest
         let parsed = CommandParser.parse(cmd.line, width: mapping?.shotW, height: mapping?.shotH)
@@ -1219,7 +1433,13 @@ public final class ClientSession {
         let ids = ([inFlight] + queue.map { Optional($0) }).compactMap { $0?.cmd_id }
         queue.removeAll()
         insertPending = false
+        confirmGuard.clear()
         if scope == .escape {
+            resumeFrameTimer?.invalidate()
+            resumeFrameTimer = nil
+            awaitingFreshFrameAfterResume = false
+            deferredAfterResume.removeAll()
+            awaitingActivity = false
             correctionClip = nil
             events.cancelDictation(false) // this halt already sends an escape
             voice.flush()

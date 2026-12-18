@@ -135,6 +135,17 @@ import Testing
             == ["OpenRouter (DeepSeek model)"])
     }
 
+    @Test func switchingToQwenOrDoubaoAsksAgainAndNamesCloudVendor() {
+        var consent = Disclosure.Consent()
+        consent.accept(Disclosure.recipients(provider: "DeepSeek", model: "deepseek-flash", liveProvider: nil, openAIKey: false))
+        let qwen = Disclosure.recipients(provider: "Qwen", model: "qwen-vl-plus", liveProvider: nil, openAIKey: false)
+        #expect(qwen == ["Alibaba Cloud"])
+        #expect(!consent.covers(qwen) && consent.unaccepted(qwen) == ["Alibaba Cloud"])
+        let doubao = Disclosure.recipients(provider: "Doubao", model: "doubao-1.5-vision-pro-32k", liveProvider: nil, openAIKey: false)
+        #expect(doubao == ["Volcengine"])
+        #expect(!consent.covers(doubao) && consent.unaccepted(doubao) == ["Volcengine"])
+    }
+
     /// Turning Live on adds the Live model's company: the accepted set does
     /// not cover it, so the app asks again and names who is new.
     @Test func liveOnAddsGoogleAndAsks() {

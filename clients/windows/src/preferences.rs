@@ -94,6 +94,8 @@ pub struct Preferences {
     pub shortcut: Option<Shortcut>,
     #[serde(default = "voice_default")]
     pub voice: Option<Shortcut>,
+    #[serde(default)]
+    pub auto_actions_v1: bool,
 }
 
 fn voice_default() -> Option<Shortcut> {
@@ -110,6 +112,7 @@ impl Default for Preferences {
             remember: false,
             shortcut: Some(Shortcut::default()),
             voice: voice_default(),
+            auto_actions_v1: false,
         }
     }
 }
@@ -226,12 +229,25 @@ mod tests {
         };
         prefs.save(&path).unwrap();
         let mut raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(raw.as_object().unwrap().len(), 5);
+        assert_eq!(raw.as_object().unwrap().len(), 6);
         assert_eq!(raw["voice"]["key"], 82);
+        assert_eq!(raw["auto_actions_v1"], false);
         assert_eq!(Preferences::load(&path).unwrap(), prefs);
+        // Legacy files without auto_actions_v1 always default to false (never silently opt in).
+        raw.as_object_mut().unwrap().remove("auto_actions_v1");
+        std::fs::write(&path, raw.to_string()).unwrap();
+        assert!(!Preferences::load(&path).unwrap().auto_actions_v1);
+        // Legacy unknown confirmation keys are strictly rejected.
+        raw["confirmRisky"] = false.into();
+        std::fs::write(&path, raw.to_string()).unwrap();
+        assert!(Preferences::load(&path).is_none());
+        raw.as_object_mut().unwrap().remove("confirmRisky");
+        prefs.auto_actions_v1 = true;
         prefs.shortcut = None;
         prefs.save(&path).unwrap();
-        assert_eq!(Preferences::load(&path).unwrap().shortcut, None);
+        let reloaded = Preferences::load(&path).unwrap();
+        assert!(reloaded.auto_actions_v1);
+        assert_eq!(reloaded.shortcut, None);
         raw["token"] = "synthetic".into();
         std::fs::write(&path, raw.to_string()).unwrap();
         assert!(Preferences::load(&path).is_none());

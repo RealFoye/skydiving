@@ -2,6 +2,13 @@
 
 ## Unreleased · 未发布
 
+- 共享大脑与双端安全可靠性全面升级：普通任务默认上限提升至 16 轮（复合与原生绘画自动 20 轮、180 秒；Windows 单窗口同步放宽至 16 步），并新增连续无画面变化停滞保护与 `_needs_settle` 非执行轮次零空等；补齐中文 macOS 常见系统应用别名映射；新增可核验语义路径复用（`freefall paths`，剥离隐私参数与未脱敏人名/正文，支持与「清空记忆」联动清理且异常隔离不拖垮主任务）；MCP `freefall_act` 增加可选本机核验参数（`wait_change`/`expect_text`，防止操作前已存在文字误判成功）。
+- Mac 客户端新增默认开启的任务期按需屏幕采集（恢复采集保持单调帧序号并等待首帧新图）、确认三点上下文绑定（弹窗→批准→执行任一阶段目标切换即以 `confirm_stale` 拒绝）、系统内置离线 Vision OCR 兜底（限定目标应用可见窗口并排除密码框）及通义千问/豆包预设。
+- Windows 客户端新增统一显式免确认策略（跨窗口传值、视觉点拖及简繁体/驼峰高风险按钮永不豁免，且修复确认拒绝线程竞态）、任务期 WGC 16×16 亮度指纹变化检测与重试防旧图、自主应用路由、目标绑定视觉手势接管、有限多步失败恢复以及 OpenAI/通义千问/豆包预设。
+- Shared brain and cross-platform reliability upgrades: raised default task budgets to 16 turns (20 for compound/drawing tasks, 180 s; Windows single-window raised to 16 steps), added visual stall protection and `_needs_settle` skip on non-mutating turns, expanded Chinese macOS/Windows app aliases, added verified semantic shortcut learning (`freefall paths`, privacy-filtered, synced with memory clear, error-isolated), and added optional local change/text verification to MCP `freefall_act`.
+- macOS client adds default-on task-scoped on-demand screen capture (with monotonic frame sequences and post-resume fresh-frame gating), 3-point confirmation context binding (`confirm_stale`), offline Vision OCR scoped to target app windows while excluding password fields, and Qwen/Doubao presets.
+- Windows client adds unified opt-in auto-confirm (never bypassing cross-window transfers, pointer clicks/drags, or Simplified/Traditional/camelCase high-risk buttons, with race-free denial handling), task-scoped WGC 16×16 luminance change detection with live-fingerprint retry verification, app routing, target-bound visual gestures, bounded pre-commit failure recovery, and OpenAI/Qwen/Doubao presets.
+
 - Mac 和带内置服务的 Windows 可从软件发起 ChatGPT 登录，浏览器授权后使用订阅中的 Codex 额度。Windows 新增读取选定窗口、跨步骤引用和经核对的跨窗口填写。
 - Start ChatGPT sign-in in the Mac app or the Windows build with its bundled runtime. Authorize in your browser to use Codex plan access. Windows adds window text extraction, result reuse and reviewed transfers between windows.
 

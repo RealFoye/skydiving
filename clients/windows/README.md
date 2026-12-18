@@ -1,5 +1,33 @@
 # Skydiving for Windows · Windows 11 x64 源码预览
 
+## 安全加固、16 步预算与画面新鲜度 · Confirmation hardening, 16-step budget & frame freshness
+
+- **确认拒绝零竞争与高风险识别增强**：拒绝、超时或关闭确认弹窗时严格阻止后台收到批准信号；高风险按钮识别同时覆盖简体/繁体中文及英文驼峰复合词（如 `SendButton`、`DeleteAccount`、`SignOut`），关闭免确认若写盘失败会明确提醒。
+- **重试指纹核验与 16 步任务预算**：模型重试复用缓存截图前先核对实时 16×16 亮度指纹防旧图；单窗口动作预算提升至 16 步（兼容旧版 `/v1/window` 服务端），补齐文件资源管理器、系统设置、终端、火狐、截图工具、便笺等常见中英文别名。
+
+- **Race-free denial & stronger risk matching**: denying, timing out, or closing a confirmation dialog never sends approval to the worker thread; high-risk button detection covers Simplified/Traditional Chinese and camelCase/PascalCase English labels, and persistence failures on revoking auto-confirm are reported explicitly.
+- **Live-fingerprint retry check & 16-step budget**: cached screenshots are reused on retries only when the live 16×16 luminance fingerprint is unchanged; single-window tasks support up to 16 actions (preserving backward compatibility with older `/v1/window` servers) and expand common Windows app aliases.
+
+## 权限统一、画面感知与多模型预设 · Unified auto-confirm, frame sensing & model presets
+
+- **统一权限与显式免确认**：设置页提供「允许免确认执行常规窗口操作」（默认关闭），仅空闲状态阅读风险并同意后生效，运行中关闭立即停机。跨窗口传值、视觉点击/拖动以及真实控件名命中高风险词（发送/删除/付款/转账/提交/发布等）的按钮永不免确认。
+- **任务期画面变化检测**：AI 勾选附图后仅在任务期复用单窗口 WGC 采集流（结束即关），通过本地 16×16 亮度指纹检测画面稳定、复用未变画面并把变化反馈写入轮次记录；连续 2 步无画面且无控件变化时自动停止，减少无效模型调用。
+- **更多模型预设**：除 ChatGPT 订阅、DeepSeek、OpenRouter、Ollama、LM Studio 外，新增 OpenAI API、通义千问（DashScope）和豆包（火山方舟 Ark）直连预设。
+
+- **Unified opt-in auto-confirm**: Settings → “Auto-confirm routine window actions” (off by default, requires idle modal risk acknowledgement; revoking while busy stops immediately). Cross-window transfers, visual pointer clicks/drags, and high-risk UIA buttons (send/delete/pay/transfer/submit/publish/format) always require confirmation.
+- **Task-scoped frame change detection**: Reuses one window-bound WGC stream during opted-in visual tasks (closed immediately on drop), runs local 16×16 luminance diffs for settle detection and retry cache reuse, and stops after 2 unchanged actions (`VisualStall`).
+- **Additional model presets**: Added OpenAI API, Qwen (DashScope), and Doubao (Volcengine Ark) alongside ChatGPT plan, DeepSeek, OpenRouter, Ollama, and LM Studio.
+
+## 自主路由、视觉接管与失败恢复 · Routing, visual gestures & recovery
+
+- **自动打开与跨窗口路由**：支持 `打开记事本，然后输入「春游」`、`切换到「练习窗口」，再点击搜索按钮`、`从「窗口A」读取包含「春游」的文字，填到「B」的「关键词」`。系统应用仅允许从系统目录启动白名单程序并等待稳定；多窗口重名时列出候选供选择。
+- **视觉定位与目标绑定键鼠**：本地支持 `接管点击`/`接管拖动`/`接管滚动`/`按键`（窗口千分比坐标 1–999，仅安全导航键）。AI 勾选「附窗口画面」后可在无标准控件窗口提议单步视觉操作，每步先在屏幕上框选目标并弹出确认，通过目标绑定的 `SendInput` 执行且拒绝用户按住修饰键时的输入。
+- **多步骤失败恢复**：提交前失败或按钮后未出现新控件时，最多自动重规划 2 次；已提交或结果不确定的操作绝不自动重试。
+
+- **App routing & cross-window transfer**: “open Notepad then type Spring”, “switch to Practice then click Search”, “from "A" read containing "Spring" fill into "B" field "Keyword"”. Lists all candidates when ambiguous.
+- **Visual positioning & target-bound gestures**: Local (`point`, `drag`, `scroll`, `press`) and opted-in AI visual proposals (1–999 window thousandths). Every gesture highlights its target and requires explicit confirmation.
+- **Pre-commit failure recovery**: Up to 2 bounded replan turns on pre-commit skips or no-transition clicks; committed/unconfirmed actions never auto-retry.
+
 ## 登录 ChatGPT · Sign in to ChatGPT
 
 完整构建需包含下文的 brain 目录。打开「模型与快捷键」，选择「ChatGPT 订阅」再点「登录 ChatGPT」。首次会询问是否下载约 128 MB 的官方 Codex 组件。校验后通过系统浏览器授权，回到应用即可起草、整理内容或运行窗口任务。无需密钥或终端。实际额度和模型能力依账号而定。请先用虚构内容测试。
@@ -43,9 +71,9 @@ Open the widget or press Ctrl + Alt + S. Choose **One window → Practice**. Ret
 
 ## 模型和边界 · Models and limits
 
-本地指令无需密钥。AI 模式可直连 DeepSeek、OpenRouter 或已启动的本机 Ollama、LM Studio。选择 Skydiving · 8765 时，须另启可信本机服务，写作需支持 `writing.draft`，窗口规划需支持 `/v1/window`。只指引模式不点击。自动填空仅对本次空白输入框生效，应用可能自动提交。其他操作逐步核对。默认不附图，启用后按轮发送选定窗口图像。暂不提供 Mac 的全局接管、连续视频或画布绘制。结果不明时检查目标，避免重复操作。
+本地指令无需密钥。AI 模式可直连 ChatGPT 订阅、OpenAI API、DeepSeek、OpenRouter、通义千问（DashScope）、豆包（火山方舟 Ark）或已启动的本机 Ollama、LM Studio。选择 Skydiving · 8765 时，须另启可信本机服务，写作需支持 `writing.draft`，窗口规划需支持 `/v1/window`。只指引模式不点击，勾选附图后支持视觉框选指引。自动填空仅对本次空白输入框生效，应用可能自动提交；设置页显式开启「免确认执行常规窗口操作」后仅跳过同窗口常规低风险操作，高风险按钮、视觉点击/拖动与跨窗口传值永远逐步核对。默认不附图，启用后仅在任务期间按轮检测变化并发送选定窗口图像，在缺少标准控件时允许提议单步视觉点击、拖动或滚动（每步确认）。暂不提供连续视频或全局无约束接管。结果不明时检查目标，避免重复操作。
 
-Use DeepSeek, OpenRouter, or locally running Ollama or LM Studio. Skydiving on port 8765 requires a separate trusted service with `writing.draft` for writing and `/v1/window` for window planning. Guide only never clicks. Auto-fill applies to empty fields for one task. Apps may submit automatically. Other actions require review. Optional images share the selected window per turn. No desktop takeover, continuous video or canvas drawing in this preview. Verify uncertain results before retrying.
+Use ChatGPT plan, OpenAI API, DeepSeek, OpenRouter, Qwen (DashScope), Doubao (Volcengine Ark), or locally running Ollama or LM Studio. Skydiving on port 8765 requires a separate trusted service with `writing.draft` for writing and `/v1/window` for window planning. Guide only never clicks and supports visual highlight boxes with images. Auto-fill applies to empty fields for one task; opted-in auto-confirm only skips routine low-risk in-window steps and never bypasses high-risk buttons, visual clicks/drags, or cross-window transfers. Optional images use a task-scoped window stream with local change detection and unlock reviewed single-step visual click/drag/scroll proposals when standard controls are unavailable. No continuous video or unbounded desktop takeover. Verify uncertain results before retrying.
 
 ## 可选内置规划 · Optional bundled planner
 

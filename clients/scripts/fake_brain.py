@@ -25,9 +25,15 @@ async def main(args) -> None:
             assert ws.request.path == "/v1/window"
             assert ws.request.headers.get("X-Skydiving-Window") == "2"
             if args.window_protocol == "1":
-                # Emulate the old service which didn't recognize the header.
+                # Emulate the old service which didn't recognize either header.
                 # Its decoder still rejects any unknown observation fields.
                 del ws.request.headers["X-Skydiving-Window"]
+                if "X-Skydiving-Window-Features" in ws.request.headers:
+                    del ws.request.headers["X-Skydiving-Window-Features"]
+            elif args.window_protocol == "2":
+                # Emulate a v2 service before gestures/recovery feature negotiation.
+                if "X-Skydiving-Window-Features" in ws.request.headers:
+                    del ws.request.headers["X-Skydiving-Window-Features"]
         await hub.websocket(ws)
 
     async with serve(dispatch, "127.0.0.1", 0, max_size=8 << 20, origins=[None]) as server:
@@ -40,5 +46,5 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--provider", default="fake:demo")
     ap.add_argument("--data-dir", required=True)
-    ap.add_argument("--window-protocol", choices=("1", "2"))
+    ap.add_argument("--window-protocol", choices=("1", "2", "3"))
     asyncio.run(main(ap.parse_args()))

@@ -1,6 +1,10 @@
 //! Bounded, one-window planning. Observations are data, decisions are
 //! proposals. Only the UI worker can re-resolve and commit an action.
-use crate::desktop::{Action, Control, Gate, Issue, Kind, clean};
+use crate::desktop::{
+    Action, Control, Gate, Issue, Kind, clean,
+    gesture::{self, Gesture},
+    recovery,
+};
 use crate::service::{Provider, Setup};
 use freefall_client_core::{
     protocol::DEFAULT_BRAIN_URL,
@@ -10,7 +14,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
-pub const MAX_STEPS: usize = 6;
+pub const MAX_STEPS: usize = 16;
 pub const MAX_CONTROLS: usize = 100;
 #[cfg(any(windows, test))]
 const PROMPT: &str = include_str!("../../../src/freefall/window_prompt.txt");
@@ -33,27 +37,78 @@ impl Mode {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
 enum Decision {
-    Click { id: usize },
-    Check { id: usize, checked: bool },
-    Tab { id: usize },
-    Fill { id: usize, text: String },
-    Guide { id: usize, text: String },
-    Answer { text: String },
-    Finish { text: String },
+    Click {
+        id: usize,
+    },
+    Check {
+        id: usize,
+        checked: bool,
+    },
+    Tab {
+        id: usize,
+    },
+    Fill {
+        id: usize,
+        text: String,
+    },
+    Guide {
+        id: usize,
+        text: String,
+    },
+    #[serde(rename = "guide_point")]
+    GuidePoint {
+        x: i32,
+        y: i32,
+        text: String,
+    },
+    Point {
+        x: i32,
+        y: i32,
+        label: String,
+    },
+    Drag {
+        x: i32,
+        y: i32,
+        x2: i32,
+        y2: i32,
+        label: String,
+    },
+    Scroll {
+        x: i32,
+        y: i32,
+        dy: i32,
+        label: String,
+    },
+    Press {
+        key: String,
+        label: String,
+    },
+    Answer {
+        text: String,
+    },
+    Finish {
+        text: String,
+    },
+    Invalid {},
 }
 
 #[derive(PartialEq, Debug)]
 pub enum Next {
     Act(Action),
+    Gesture(Gesture, String),
     Guide(usize, String),
+    GuidePoint([i32; 2], String),
     Reply(String),
 }
 
 pub struct Task {
     goal: String,
     mode: Mode,
+    pictures: bool,
+    allow_gestures: bool,
     history: Vec<String>,
     applied: Vec<Action>,
+    recovery: recovery::Tracker,
 }
 impl Task {
     pub fn new(goal: &str, mode: Mode) -> Result<Self, Issue> {
@@ -63,12 +118,62 @@ impl Task {
         Ok(Self {
             goal: goal.to_owned(),
             mode,
+            pictures: false,
+            allow_gestures: false,
             history: vec![],
             applied: vec![],
+            recovery: recovery::Tracker::default(),
         })
+    }
+    pub fn with_visual(mut self, pictures: bool, allow_gestures: bool) -> Self {
+        self.pictures = pictures;
+        self.allow_gestures = allow_gestures && self.mode != Mode::Guide;
+        self
     }
     pub fn turn(&self) -> usize {
         self.history.len() + 1
+    }
+    pub fn max_turns(&self) -> usize {
+        MAX_STEPS + 1 + recovery::MAX_RECOVERIES
+    }
+    pub fn recoveries(&self) -> usize {
+        self.recovery.count()
+    }
+    pub fn annotate_last(&mut self, note: &str) {
+        if let Some(last) = self.history.last_mut()
+            && !note.trim().is_empty()
+            && clean(note)
+        {
+            let combined = format!("{last} {note}");
+            *last = combined.chars().take(800).collect();
+        }
+    }
+    pub fn recover(&mut self, gate: &Gate, stage: recovery::Stage, issue: Issue, detail: &str) -> recovery::Decision {
+        let decision = self.recovery.handle(gate, stage, issue, detail);
+        if let recovery::Decision::Replan(ref note) = decision {
+            if stage == recovery::Stage::AfterClick
+                && let Some(last) = self.history.last_mut()
+            {
+                let combined = format!("{last}; {note}");
+                *last = combined.chars().take(800).collect();
+            } else {
+                self.history.push(note.chars().take(800).collect());
+            }
+        }
+        decision
+    }
+    pub fn eligible_gestures(&self) -> Vec<&'static str> {
+        let mut ops = Vec::new();
+        if self.pictures {
+            ops.push("guide_point");
+        }
+        if self.mode != Mode::Guide && self.allow_gestures && self.applied.len() < MAX_STEPS {
+            if self.pictures {
+                ops.extend_from_slice(&["point", "drag", "scroll"]);
+            }
+            ops.push("press");
+        }
+        ops
     }
     fn eligible_action(&self, control: &Control, list: &[Control]) -> Option<&'static str> {
         if self.mode == Mode::Guide || self.applied.len() >= MAX_STEPS {
@@ -119,7 +224,19 @@ impl Task {
                 })
             })
             .collect();
-        json!({"goal":self.goal,"mode":if self.mode==Mode::Guide{"guide"}else{"act"},"controls":items,"history":self.history,"capabilities":caps})
+        let mut state = json!({"goal":self.goal,"mode":if self.mode==Mode::Guide{"guide"}else{"act"},"controls":items,"history":self.history,"capabilities":caps});
+        let gestures = self.eligible_gestures();
+        if !gestures.is_empty() {
+            state["gestures"] = json!(gestures);
+        }
+        if self.recovery.count() > 0 {
+            state["recovery"] = json!({
+                "count": self.recovery.count(),
+                "remaining": self.recovery.remaining(),
+                "last_reason": self.recovery.last_reason().unwrap_or(""),
+            });
+        }
+        state
     }
     pub fn decide(&self, raw: &str, list: &[Control]) -> Result<Next, Issue> {
         if raw.len() > 20000 {
@@ -138,11 +255,43 @@ impl Task {
                 .ok_or(Issue::Missing)
         };
         let valid = |s: &str| !s.trim().is_empty() && s.chars().count() <= 512 && clean(s);
+        let valid_label = |s: &str| !s.trim().is_empty() && s.chars().count() <= 150 && clean(s);
         let (id, action) = match proposal {
             Decision::Guide { id, text } if valid(&text) => {
                 control(id)?;
                 return Ok(Next::Guide(id - 1, text));
             }
+            Decision::GuidePoint { x, y, text } if self.pictures && valid(&text) => {
+                if !(1..1000).contains(&x) || !(1..1000).contains(&y) {
+                    return Err(Issue::InvalidPlan);
+                }
+                return Ok(Next::GuidePoint([x, y], text));
+            }
+            Decision::Point { x, y, label }
+                if self.mode != Mode::Guide && self.allow_gestures && self.pictures && valid_label(&label) =>
+            {
+                let g = Gesture::point([x, y])?;
+                return self.check_gesture(g, label);
+            }
+            Decision::Drag { x, y, x2, y2, label }
+                if self.mode != Mode::Guide && self.allow_gestures && self.pictures && valid_label(&label) =>
+            {
+                let g = Gesture::drag([x, y], [x2, y2])?;
+                return self.check_gesture(g, label);
+            }
+            Decision::Scroll { x, y, dy, label }
+                if self.mode != Mode::Guide && self.allow_gestures && self.pictures && valid_label(&label) =>
+            {
+                let g = Gesture::scroll([x, y], dy)?;
+                return self.check_gesture(g, label);
+            }
+            Decision::Press { key, label }
+                if self.mode != Mode::Guide && self.allow_gestures && valid_label(&label) =>
+            {
+                let g = Gesture::key(&key)?;
+                return self.check_gesture(g, label);
+            }
+            Decision::Invalid {} => return Err(Issue::InvalidPlan),
             Decision::Finish { .. } if self.mode == Mode::Guide => return Err(Issue::InvalidPlan),
             Decision::Finish { text } | Decision::Answer { text }
                 if !text.trim().is_empty()
@@ -188,16 +337,40 @@ impl Task {
         Ok(Next::Act(action))
     }
 
+    fn check_gesture(&self, g: Gesture, label: String) -> Result<Next, Issue> {
+        if self.applied.len() >= MAX_STEPS {
+            return Err(Issue::Limit);
+        }
+        let action = Action::Gesture(g.clone());
+        // Never repeat the exact same point click or drag twice; scrolling or navigation keys may repeat up to MAX_STEPS.
+        if matches!(g, Gesture::Point(_) | Gesture::Drag(_, _)) && self.applied.contains(&action) {
+            return Err(Issue::Repeated);
+        }
+        let _ = gesture::SAFE_KEYS;
+        Ok(Next::Gesture(g, label))
+    }
+
     pub fn receipt(&mut self, action: Action) {
         let line = match &action {
             Action::Fill { field, value } => format!("verified fill {field:?} = {value:?}"),
             Action::Check { label, checked } => format!("verified checkbox {label:?} checked={checked}"),
             Action::SelectTab(name) => format!("verified selected tab {name:?}"),
             Action::Click(name) => format!("invoked {name:?} once, effect unverified"),
+            Action::Gesture(Gesture::Point([x, y])) => {
+                format!("performed visual click at ({x},{y}), effect unverified")
+            }
+            Action::Gesture(Gesture::Drag([x, y], [x2, y2])) => {
+                format!("performed visual drag ({x},{y})->({x2},{y2}), effect unverified")
+            }
+            Action::Gesture(Gesture::Scroll([x, y], dy)) => {
+                format!("performed visual scroll at ({x},{y}) dy={dy}, effect unverified")
+            }
+            Action::Gesture(Gesture::Key(k)) => format!("pressed navigation key {k:?}, effect unverified"),
             _ => unreachable!(),
         };
         self.history.push(line.chars().take(800).collect());
         self.applied.push(action);
+        self.recovery.reset_streak();
     }
 }
 
@@ -234,11 +407,18 @@ fn direct(setup: &Setup, state: &Value, jpeg: Option<&str>) -> Vec<u8> {
     v.to_string().into_bytes()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Negotiated {
+    pub v2: bool,
+    pub gestures: bool,
+    pub recovery: bool,
+}
+
 pub struct Planner {
     setup: Setup,
     socket: Option<Box<dyn Transport + Send>>,
     bundled: bool,
-    negotiated: Option<bool>,
+    negotiated: Option<Negotiated>,
     pictures: bool,
 }
 fn receive(socket: &mut (impl Transport + ?Sized), gate: &Gate, timeout: u64) -> Result<String, Issue> {
@@ -258,19 +438,37 @@ fn receive(socket: &mut (impl Transport + ?Sized), gate: &Gate, timeout: u64) ->
     }
 }
 
-fn negotiate(raw: &str, pictures: bool) -> Result<bool, Issue> {
+fn negotiate(raw: &str, pictures: bool) -> Result<Negotiated, Issue> {
     let hello: Value = serde_json::from_str(raw).map_err(|_| Issue::Model)?;
     if hello == json!({"window":1}) {
-        return Ok(false);
+        return Ok(Negotiated {
+            v2: false,
+            gestures: false,
+            recovery: false,
+        });
     }
-    let images = hello["images"].as_bool().ok_or(Issue::Model)?;
-    if hello != json!({"window":2, "images":images}) {
+    let obj = hello.as_object().ok_or(Issue::Model)?;
+    if obj.get("window") != Some(&json!(2)) {
         return Err(Issue::Model);
     }
+    let images = obj.get("images").and_then(Value::as_bool).ok_or(Issue::Model)?;
+    let (gestures, recovery) = if obj.len() == 2 {
+        (false, false)
+    } else if obj.len() == 4 {
+        let g = obj.get("gestures").and_then(Value::as_bool).ok_or(Issue::Model)?;
+        let r = obj.get("recovery").and_then(Value::as_bool).ok_or(Issue::Model)?;
+        (g, r)
+    } else {
+        return Err(Issue::Model);
+    };
     if pictures && !images {
         return Err(Issue::VisionUnavailable);
     }
-    Ok(true)
+    Ok(Negotiated {
+        v2: true,
+        gestures,
+        recovery,
+    })
 }
 
 impl Planner {
@@ -335,6 +533,20 @@ impl Planner {
         Ok(())
     }
 
+    pub fn supports_recovery(&self) -> bool {
+        if !self.bundled && self.setup.provider != Provider::Existing {
+            return true;
+        }
+        self.negotiated.is_some_and(|n| n.recovery)
+    }
+
+    pub fn supports_gestures(&self) -> bool {
+        if !self.bundled && self.setup.provider != Provider::Existing {
+            return true;
+        }
+        self.negotiated.is_some_and(|n| n.gestures)
+    }
+
     pub fn decide(&mut self, task: &Task, list: &[Control], jpeg: Option<&[u8]>, gate: &Gate) -> Result<Next, Issue> {
         if !gate.waiting() {
             return Err(Issue::Stale);
@@ -346,9 +558,17 @@ impl Planner {
         let mut state = task.observation(list);
         let jpeg = jpeg.map(base64);
         let raw = if self.bundled || self.setup.provider == Provider::Existing {
+            let negotiated = self.negotiated.ok_or(Issue::Model)?;
             let socket = self.socket.as_deref_mut().ok_or(Issue::Model)?;
-            if self.negotiated == Some(false) {
-                state.as_object_mut().ok_or(Issue::Model)?.remove("capabilities");
+            let obj = state.as_object_mut().ok_or(Issue::Model)?;
+            if !negotiated.v2 {
+                obj.remove("capabilities");
+            }
+            if !negotiated.gestures {
+                obj.remove("gestures");
+            }
+            if !negotiated.recovery {
+                obj.remove("recovery");
             }
             if !gate.waiting() {
                 return Err(Issue::Stale);
@@ -477,20 +697,134 @@ mod tests {
     }
     #[test]
     fn window_negotiation_keeps_v1_and_rejects_unavailable_vision() {
-        assert_eq!(negotiate(r#"{"window":1}"#, false), Ok(false));
-        assert_eq!(negotiate(r#"{"window":2,"images":true}"#, true), Ok(true));
+        assert_eq!(
+            negotiate(r#"{"window":1}"#, false),
+            Ok(Negotiated {
+                v2: false,
+                gestures: false,
+                recovery: false
+            })
+        );
+        assert_eq!(
+            negotiate(r#"{"window":2,"images":true}"#, true),
+            Ok(Negotiated {
+                v2: true,
+                gestures: false,
+                recovery: false
+            })
+        );
+        assert_eq!(
+            negotiate(r#"{"window":2,"images":true,"gestures":true,"recovery":true}"#, true),
+            Ok(Negotiated {
+                v2: true,
+                gestures: true,
+                recovery: true
+            })
+        );
         assert_eq!(
             negotiate(r#"{"window":2,"images":false}"#, true),
             Err(Issue::VisionUnavailable)
         );
-        assert_eq!(negotiate(r#"{"window":2,"images":false}"#, false), Ok(true));
+        assert_eq!(
+            negotiate(r#"{"window":2,"images":false}"#, false),
+            Ok(Negotiated {
+                v2: true,
+                gestures: false,
+                recovery: false
+            })
+        );
         for invalid in [
             r#"{"window":2}"#,
             r#"{"window":3,"images":true}"#,
             r#"{"window":2,"images":"yes"}"#,
+            r#"{"window":2,"images":true,"gestures":true}"#,
+            r#"{"window":2,"images":true,"gestures":"yes","recovery":true}"#,
         ] {
             assert_eq!(negotiate(invalid, false), Err(Issue::Model));
         }
+    }
+
+    #[test]
+    fn visual_gestures_require_opt_in_and_images_and_block_duplicate_clicks() {
+        let list = sample();
+        let plain = Task::new("点击图标", Mode::Review).unwrap();
+        assert!(plain.observation(&list).get("gestures").is_none());
+        assert_eq!(
+            plain.decide(r#"{"op":"point","x":500,"y":300,"label":"图标"}"#, &list),
+            Err(Issue::InvalidPlan)
+        );
+
+        let no_pic = Task::new("按导航键", Mode::Review).unwrap().with_visual(false, true);
+        assert_eq!(no_pic.observation(&list)["gestures"], json!(["press"]));
+        assert_eq!(
+            no_pic.decide(r#"{"op":"point","x":500,"y":300,"label":"图标"}"#, &list),
+            Err(Issue::InvalidPlan)
+        );
+        assert_eq!(
+            no_pic.decide(r#"{"op":"press","key":"PageDown","label":"下一页"}"#, &list),
+            Ok(Next::Gesture(Gesture::Key("pagedown"), "下一页".into()))
+        );
+
+        let mut visual = Task::new("视觉点击画笔", Mode::AutoFill)
+            .unwrap()
+            .with_visual(true, true);
+        assert_eq!(
+            visual.observation(&list)["gestures"],
+            json!(["guide_point", "point", "drag", "scroll", "press"])
+        );
+        let Next::Gesture(g, label) = visual
+            .decide(r#"{"op":"point","x":400,"y":250,"label":"画笔"}"#, &[])
+            .unwrap()
+        else {
+            panic!("expected gesture");
+        };
+        assert_eq!(label, "画笔");
+        assert!(Mode::AutoFill.confirm(&Action::Gesture(g.clone())));
+        visual.receipt(Action::Gesture(g));
+        assert_eq!(
+            visual.decide(r#"{"op":"point","x":400,"y":250,"label":"画笔"}"#, &[]),
+            Err(Issue::Repeated)
+        );
+        assert!(matches!(
+            visual.decide(r#"{"op":"drag","x":100,"y":100,"x2":600,"y2":600,"label":"画线"}"#, &[]),
+            Ok(Next::Gesture(Gesture::Drag([100, 100], [600, 600]), _))
+        ));
+        let guide = Task::new("在哪里", Mode::Guide).unwrap().with_visual(true, true);
+        assert_eq!(guide.observation(&[])["gestures"], json!(["guide_point"]));
+        assert_eq!(
+            guide.decide(r#"{"op":"point","x":400,"y":250,"label":"画笔"}"#, &[]),
+            Err(Issue::InvalidPlan)
+        );
+        assert_eq!(
+            guide.decide(r#"{"op":"guide_point","x":400,"y":250,"text":"点这里"}"#, &[]),
+            Ok(Next::GuidePoint([400, 250], "点这里".into()))
+        );
+    }
+
+    #[test]
+    fn recovery_records_history_preserves_applied_and_enforces_budget() {
+        let mut task = Task::new("填入并点击", Mode::Review).unwrap();
+        let list = sample();
+        let gate = Gate::default();
+        task.receipt(Action::Click("搜索".into()));
+        assert_eq!(task.turn(), 2);
+        // AfterClick annotates the click receipt so history.len() stays aligned with the next wire turn (2).
+        let d1 = task.recover(&gate, recovery::Stage::AfterClick, Issue::NoTransition, "");
+        assert!(matches!(d1, recovery::Decision::Replan(_)));
+        assert_eq!(task.turn(), 2);
+        let obs = task.observation(&list);
+        assert_eq!(obs["recovery"]["count"], 1);
+        assert_eq!(obs["recovery"]["remaining"], 1);
+        assert!(obs["history"][0].as_str().unwrap().contains("no new UIA control"));
+        // Previously committed click is STILL blocked from repeating!
+        assert_eq!(task.decide(r#"{"op":"click","id":2}"#, &list), Err(Issue::Repeated));
+        // ModelProposal pushes a new turn entry (turn advances 2 -> 3).
+        let d2 = task.recover(&gate, recovery::Stage::ModelProposal, Issue::Repeated, "搜索");
+        assert!(matches!(d2, recovery::Decision::Replan(_)));
+        assert_eq!(task.turn(), 3);
+        // Budget (2) exhausted.
+        let d3 = task.recover(&gate, recovery::Stage::BeforeCommit, Issue::Missing, "关键词");
+        assert_eq!(d3, recovery::Decision::Stop(Issue::Missing));
     }
 
     #[test]

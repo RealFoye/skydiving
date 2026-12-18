@@ -126,5 +126,8 @@ def test_native_subscription_smoke_check_is_wired_to_windows():
     workflow = root / "scripts/alpha/check.yml"
     if not workflow.exists():
         workflow = root / ".github/workflows/check.yml"
+    import re
+    refs = re.findall(r"uses: actions/setup-python@(\S+)", workflow.read_text())
+    assert len(refs) == 2 and refs[0] == refs[1] and re.fullmatch("[0-9a-f]{40}", refs[0])
     assert "python -I -B clients/windows/tests/check_subscription.py" in workflow.read_text().split("  windows:")[-1]
     assert (root / "clients/windows/tests/check_subscription.py").is_file()

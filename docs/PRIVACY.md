@@ -16,6 +16,10 @@ In Local mode, approving `local ocr` reads one window on the device without a mo
 
 An explicit request to open a closed application can trigger local App Paths and Start menu lookups. The client does not keep an inventory or append discovered paths to model requests. Verify the full path before approving each launch. Offline signature checks for third-party apps do not check online revocation or guarantee the behavior of an app or its plug-ins.
 
+并行窗口使用独立的内置会话。每路只向所选模型提供该路指令、应用名、可见控件名称与位置及步骤记录。多路可能同时计费。窗口标题、本地进程及窗口标识用于选窗与复核。分路不启用附图、识字、录音、剪贴板、跨窗口传值或实体输入。每步操作都要单独核对。执行期间仅检查 Esc 和前台窗口以便紧急停止，不记录其他按键。
+
+Parallel windows use separate bundled sessions. The provider receives each task's request, app name, visible control names and locations, and step history separately. Multiple requests can incur simultaneous charges. Titles and process/window identifiers are used for local selection and checks. Images, OCR, audio, clipboard, transfers and physical input are disabled for these tasks. Review each action. The temporary emergency monitor checks only Esc and foreground ownership during execution.
+
 ## macOS · 什么会离开电脑？
 
 - 连接后，应用默认仅在任务或实时会话期间按需采集屏幕（可在「设置 → 隐私」关闭按需模式恢复常开采集），空闲约 2 秒后自动暂停。按所选范围和模型，屏幕图像、窗口信息与辅助功能文字会交给本机服务处理，部分可能随请求发给模型提供方。当目标应用无障碍控件过少时，Mac 端可使用系统内置离线 Vision OCR 识别目标应用可见窗口内的文字，并自动屏蔽密码框区域。优先选择单个应用，先关掉敏感内容。

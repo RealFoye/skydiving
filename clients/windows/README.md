@@ -14,6 +14,14 @@ Control-only sessions supply control labels and bounds without surrounding field
 
 To exercise the packaged transport, put the `planner_http` test executable next to a staged app and its `brain/` folder. Run `python clients/windows/tests/check_session.py PATH_TO_TEST_EXE` in a fresh fixture directory. The provider, images and controls are synthetic.
 
+## 并行窗口 · Parallel windows
+
+在写作页配置内置大脑，进入单窗口操作页，点「并行窗口」。可提前输入「一边在浏览器查价格，一边在记事本整理提纲」。为两到三项独立任务分别选窗、编辑和勾选，再核对模型与分享范围。每项最多 512 字。无需先开启附图。避免把前一步的结果交给另一路，依赖步骤应放在同一任务中。
+
+每项使用独立的本机进程、控件表和回复通道。只显示经过核验的控件位置，每个按下和填写都单独批准。在对应卡片点「核对」后再批准，50 秒后失效。可单独暂停、停止，或点全部停止。保持 Skydiving 窗口在前台。切走或按 Esc 会要求停止整组，已经发出的动作无法撤回。目标被遮挡、有受保护内容或无法检查时，彩色指示光标可能隐藏。
+
+Start the bundled service in Writing. Choose **Parallel** from window controls. Assign two or three independent requests to different windows, check each entry, then review the provider and scope. Each goal can have up to 512 characters. Review each press or fill in its own card. Reviews expire after 50 seconds. Keep Skydiving in front. Pause or stop individual tasks, or stop the group with Esc. Leaving Skydiving also stops the group. Indicators may be hidden if the target is occluded, protected or unverifiable. Stopping cannot undo an action already submitted. See the [protocol](../../protocol/parallel-windows.md).
+
 ## 打开本机应用 · Opening a local app
 
 在执行模式输入 `打开 Word` 或 `open Chrome`。已打开时只匹配相应应用。目标尚未运行时，Skydiving 会在本机核对系统目录或 App Paths 和开始菜单中名称相符的安装记录。请在弹窗中核对完整路径，批准后还会再次核对文件与进程身份。每次启动都要单独批准，按 Esc 或切走会取消待处理的确认。只指引模式不启动程序。

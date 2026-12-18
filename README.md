@@ -35,9 +35,9 @@ For screen tasks, Skydiving gives your chosen model the current screen and avail
 
 ## Work in several windows
 
-In Background on Mac, choose **Parallel tasks** in the floating bar or try “Look for picnic notes in Notes while checking next week in Calendar.” Assign two or three independent tasks to separate apps. Review the sharing scope before starting. Each numbered cursor is an indicator. Review every button press and fill. Pause or stop individual tasks, or press Esc twice to stop the group.
+On Windows, see [Parallel windows](clients/windows/README.md). In Background on Mac, choose **Parallel tasks** in the floating bar or try “Look for picnic notes in Notes while checking next week in Calendar.” Assign two or three independent tasks to separate apps. Review the sharing scope before starting. Each numbered cursor is an indicator. Review every button press and fill. Pause or stop individual tasks, or press Esc twice to stop the group.
 
-Each selected app needs one eligible standard window. Parallel tasks use named controls without screen images, physical mouse or keyboard input. Keep dependent steps and transfers in a single sequential task. See [privacy and control](docs/PRIVACY.md) and the [parallel window protocol](protocol/parallel-windows.md).
+On Mac each selected app needs one eligible standard window. Windows can use separate windows of the same process while Skydiving stays in front. Parallel tasks use named controls without screen images, physical mouse or keyboard input. Keep dependent steps and transfers in a single sequential task. See [privacy and control](docs/PRIVACY.md) and the [parallel window protocol](protocol/parallel-windows.md).
 
 ## From a request to a draft
 

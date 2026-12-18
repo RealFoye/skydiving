@@ -360,12 +360,21 @@ extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             WM_ACTIVATEAPP if wp.0 == 0 => APP_FOCUS_CHANGES.set(APP_FOCUS_CHANGES.get().wrapping_add(1)),
             WM_COMMAND => {
                 let code = (wp.0 >> 16) as u32;
-                if code == BN_CLICKED
+                let id = wp.0 & 0xffff;
+                if desk::lanes::actions(id) {
+                    if let Some(ticket) = desk::lanes::notification(h, id, code, lp) {
+                        let _ = PostMessageW(Some(h), ACTION, WPARAM(id), LPARAM(ticket));
+                    }
+                } else if code == BN_CLICKED
                     || code == EN_CHANGE
                     || (matches!(wp.0 & 0xffff, PROVIDER | TARGET | POLICY | RESULTS) && code == CBN_SELCHANGE)
                 {
                     let _ = PostMessageW(Some(h), ACTION, WPARAM(wp.0 & 0xffff), LPARAM(0));
                 }
+            }
+            WM_ACTIVATE if (wp.0 & 0xffff) == WA_INACTIVE as usize => {
+                desk::lanes::emergency(h);
+                return DefWindowProcW(h, msg, wp, lp);
             }
             WM_SYSCOMMAND if wp.0 & 0xfff0 == SC_MINIMIZE as usize => {
                 let _ = PostMessageW(Some(h), ACTION, WPARAM(FOLD), LPARAM(0));
@@ -386,7 +395,10 @@ extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 let dc = HDC(wp.0 as *mut _);
                 let id = GetDlgCtrlID(HWND(lp.0 as *mut _));
                 let _ = SetBkColor(dc, PAPER);
-                let _ = SetTextColor(dc, if matches!(id, 1 | 2 | 107 | 108) { TEAL } else { INK });
+                let _ = SetTextColor(
+                    dc,
+                    desk::lanes::color(id as usize).unwrap_or(if matches!(id, 1 | 2 | 107 | 108) { TEAL } else { INK }),
+                );
                 return LRESULT(GetClassLongPtrW(h, GCLP_HBRBACKGROUND) as isize);
             }
             _ => return DefWindowProcW(h, msg, wp, lp),
@@ -432,6 +444,7 @@ impl Drop for Window {
         // SAFETY: window, class and GDI resources are owned by this UI thread.
         unsafe {
             let _ = KillTimer(Some(self.h), 1);
+            let _ = KillTimer(Some(self.h), desk::lanes::TIMER);
             let _ = DestroyWindow(self.h);
             if let Ok(instance) = GetModuleHandleW(None) {
                 let _ = UnregisterClassW(w!("Skydiving.Writer"), Some(instance.into()));
@@ -654,6 +667,7 @@ impl Window {
             button(REFRESH, tr("刷新窗口", "Refresh"))?;
             button(INSPECT, tr("查看控件", "Controls"))?;
             button(READ_TEXT, tr("读内容", "Read text"))?;
+            desk::lanes::build(&control)?;
             control(
                 RESULTS,
                 w!("COMBOBOX"),
@@ -814,6 +828,8 @@ impl Window {
                 let _ = SetForegroundWindow(self.h);
                 let focus = if self.settings {
                     if self.worker.is_none() { PROVIDER } else { SETTINGS }
+                } else if self.desktop.parallel() {
+                    self.lane_focus()
                 } else if self.editor.busy() {
                     GENERATE
                 } else {
@@ -998,6 +1014,7 @@ impl Window {
             place(WORD, w - p - px(443), bottom - px(59), px(106), px(37));
             place(SAVE, w - p - px(329), bottom - px(59), px(94), px(37));
             place(OPEN, w - p - px(228), bottom - px(59), px(228), px(37));
+            self.layout_lanes(w, bottom, p);
         }
     }
 
@@ -1063,6 +1080,7 @@ impl Window {
             self.policy_changed();
         }
         self.setup_controls();
+        self.refresh_lanes();
     }
     fn selected(&self) -> Provider {
         let idx = unsafe { SendMessageW(self.child(PROVIDER), CB_GETCURSEL, None, None).0 };
@@ -1611,6 +1629,7 @@ impl Window {
         if self.editor.busy()
             || (!body.is_empty() && !self.editor.saved(&body))
             || !text(self.child(REQUEST)).is_empty()
+            || self.has_lane_drafts()
         {
             return ask(
                 self.h,
@@ -1633,6 +1652,9 @@ impl Window {
         }
     }
     fn action(&mut self, id: usize) {
+        if self.desktop.parallel() && !matches!(id, STOP | FLOAT_ACTION | FLOAT_OPEN | FOLD | SETTINGS) {
+            return;
+        }
         if self.voice.is_some() || self.desktop.busy() {
             match id {
                 STOP | FLOAT_ACTION => self.cancel_current(),
@@ -1813,6 +1835,7 @@ pub fn run() -> windows::core::Result<()> {
                         match msg.wParam.0 {
                             caption::CANCEL | caption::EDIT => win.caption_action(msg.wParam.0, msg.lParam.0),
                             floating::FLOAT_TALK => win.begin_voice(Trigger::Button),
+                            id if desk::lanes::actions(id) => win.lane_action(id, msg.lParam.0),
                             id => win.action(id),
                         }
                         continue;
@@ -1832,6 +1855,10 @@ pub fn run() -> windows::core::Result<()> {
                         if win.folded {
                             win.float.show(true);
                         }
+                        continue;
+                    }
+                    WM_TIMER if msg.wParam.0 == desk::lanes::TIMER => {
+                        win.collect_lanes();
                         continue;
                     }
                     WM_TIMER if msg.wParam.0 == 2 => {
@@ -1972,6 +1999,7 @@ pub fn check_controls(dir: &Path) -> Result<(), ()> {
             return Err(());
         }
     }
+    win.check_lanes()?;
     // Offline result picker: never enumerate or open external windows.
     {
         use freefall_windows::desktop::{Target, content::Row};

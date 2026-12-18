@@ -2,11 +2,13 @@
 //! The owner supplies exactly that window's observations, checks identity and
 //! focus three times, and performs approved actions. There is deliberately no
 //! display capture, clipboard, generic keyboard, URL or launch backend here.
+mod lane;
 use super::transmit;
 use crate::lines::{self, Button, Line};
 use crate::media::{self, MediaKind};
 use crate::protocol::*;
 use crate::transport::{Incoming, Transport};
+pub use lane::LaneTag;
 use serde::Serialize;
 use serde_json::json;
 use std::collections::HashSet;
@@ -28,6 +30,9 @@ pub enum Update {
 
 pub struct WindowClient<T: Transport> {
     pipe: T,
+    lane: Option<LaneTag>,
+    paused_at: Option<u32>,
+    task_id: Option<serde_json::Value>,
     started: Instant,
     id: u64,
     session: Option<String>,
@@ -47,6 +52,15 @@ pub struct WindowClient<T: Transport> {
 
 impl<T: Transport> WindowClient<T> {
     pub fn begin(pipe: T, app: &str, mode: Mode, pictures: bool) -> Result<Self, String> {
+        Self::open(pipe, app, mode, pictures, None)
+    }
+
+    pub fn begin_lane(pipe: T, tag: LaneTag) -> Result<Self, String> {
+        let app = tag.app().to_owned();
+        Self::open(pipe, &app, Mode::Background, false, Some(tag))
+    }
+
+    fn open(pipe: T, app: &str, mode: Mode, pictures: bool, lane: Option<LaneTag>) -> Result<Self, String> {
         if !matches!(mode, Mode::Background | Mode::Guide)
             || app.trim().is_empty()
             || app.chars().count() > 256
@@ -56,6 +70,9 @@ impl<T: Transport> WindowClient<T> {
         }
         let mut client = Self {
             pipe,
+            lane,
+            task_id: None,
+            paused_at: None,
             started: Instant::now(),
             id: 0,
             session: None,
@@ -72,15 +89,16 @@ impl<T: Transport> WindowClient<T> {
             used: HashSet::new(),
             closed: false,
         };
-        client.send(
-            ev::SESSION_CREATE,
-            &json!({
-                "client": "freefall-windows/gui", "displays": [], "modes": [mode],
-                "mode": mode, "platform": "windows", "capture": "app", "target_app": app,
-                "input_backend": "uia", "capabilities": ["ax.elements"],
-                "app_notes": false, "confirmations": true,
-            }),
-        )?;
+        let mut data = json!({
+            "client": "freefall-windows/gui", "displays": [], "modes": [mode],
+            "mode": mode, "platform": "windows", "capture": "app", "target_app": app,
+            "input_backend": "uia", "capabilities": ["ax.elements"],
+            "app_notes": false, "confirmations": true,
+        });
+        if let Some(tag) = &client.lane {
+            tag.attach(&mut data);
+        }
+        client.send(ev::SESSION_CREATE, &data)?;
         Ok(client)
     }
 
@@ -96,7 +114,9 @@ impl<T: Transport> WindowClient<T> {
     }
 
     fn table(&self) -> String {
-        format!("w{}", self.table_seq)
+        self.lane
+            .as_ref()
+            .map_or_else(|| format!("w{}", self.table_seq), |lane| lane.table(self.table_seq))
     }
 
     /// Publish an initial observation and a new one only when state is needed.
@@ -179,6 +199,27 @@ impl<T: Transport> WindowClient<T> {
         self.send(ev::INPUT_TEXT_APPEND, &json!({"text":goal}))
     }
 
+    /// The parent pauses only between proposals. Never carry an approval
+    /// across a pause, or resume on the old observation.
+    pub fn pause(&mut self, paused: bool) -> Result<(), String> {
+        if self.lane.is_none()
+            || self.closed
+            || !self.sent
+            || self.reviewing.is_some()
+            || self.in_flight.is_some()
+            || self.approval.is_some()
+            || paused == self.paused_at.is_some()
+            || self.paused_at == Some(self.seq)
+        {
+            return Err("invalid pause boundary".into());
+        }
+        self.paused_at = paused.then_some(self.seq);
+        self.send(
+            ev::CLIENT_STATE,
+            &json!({"pointer":{"x":0,"y":0}, "held":[], "lane_paused":paused}),
+        )
+    }
+
     pub fn confirm(&mut self, id: &str, approved: bool) -> Result<(), String> {
         let review = self.reviewing.take().ok_or("unexpected reply")?;
         if self.closed || review.confirm_id != id {
@@ -233,7 +274,7 @@ impl<T: Transport> WindowClient<T> {
     }
 
     pub fn poll(&mut self, timeout: Duration) -> Result<Option<Update>, String> {
-        if self.closed || self.in_flight.is_some() || self.reviewing.is_some() {
+        if self.closed || self.in_flight.is_some() || self.reviewing.is_some() || self.paused_at.is_some() {
             return Err("session not ready".into());
         }
         let Some(message) = self.pipe.recv(timeout)? else {
@@ -251,18 +292,37 @@ impl<T: Transport> WindowClient<T> {
             return Err("unexpected end of session".into());
         };
         let env: Envelope = serde_json::from_str(&text).map_err(|_| "malformed envelope")?;
-        let event = BrainEvent::parse(&text)?;
+        let accepted = match &self.lane {
+            Some(lane) => lane.accepts(&env),
+            None => !env.lane_tagged(),
+        };
+        if !accepted {
+            return Err("wrong lane or unsafe command".into());
+        }
+        let session = env.session.clone();
+        let event = BrainEvent::from_checked_envelope(env)?;
+        if self.lane.is_some()
+            && let BrainEvent::TaskUpdated(t) = &event
+        {
+            if !self.sent
+                || (!t.task_id.is_i64() && t.task_id.as_str().is_none_or(|s| s.trim().is_empty()))
+                || self.task_id.as_ref().is_some_and(|id| id != &t.task_id)
+            {
+                return Err("different task".into());
+            }
+            self.task_id = Some(t.task_id.clone());
+        }
         if self.session.is_none() {
             if let BrainEvent::SessionCreated(c) = event
                 && !c.session.is_empty()
-                && env.session.as_ref() == Some(&c.session)
+                && session.as_ref() == Some(&c.session)
             {
                 self.session = Some(c.session);
                 return Ok(Update::Ready);
             }
             return Err("missing session.created".into());
         }
-        if env.session != self.session {
+        if session != self.session {
             return Err("different session".into());
         }
         match event {
@@ -304,6 +364,13 @@ impl<T: Transport> WindowClient<T> {
     }
 
     fn permitted(&self, line: &Line) -> bool {
+        if self.lane.is_some() {
+            return match line {
+                Line::NoInput { verb } => matches!(verb.as_str(), "done" | "say" | "note" | "point"),
+                Line::Wait { .. } | Line::PressElement { .. } | Line::TypeElement { .. } => true,
+                _ => false,
+            };
+        }
         match line {
             Line::NoInput { .. } | Line::Wait { .. } => true,
             Line::TypeElement { .. } | Line::PressElement { .. } => self.mode == Mode::Background,
@@ -343,6 +410,16 @@ impl<T: Transport> WindowClient<T> {
                 .and_then(|s| s.parse().ok()),
             _ => None,
         };
+        if self.lane.is_some()
+            && (command.target.is_some()
+                || (matches!(&line, Line::NoInput { verb } if verb == "point") && number.is_none())
+                || !matches!(
+                    command.line.split_whitespace().next(),
+                    Some("press" | "type" | "point" | "wait" | "done" | "say" | "note")
+                ))
+        {
+            return Err("not a lane command".into());
+        }
         match (number, &command.element) {
             (Some(n), Some(reference))
                 if n > 0
@@ -442,6 +519,161 @@ mod tests {
         assert!(client.task("another").is_err());
         assert_eq!(read(&mut b).kind, ev::INPUT_TEXT_APPEND);
         (client, b)
+    }
+
+    const GROUP: &str = "11e83090-759b-4701-b334-ea3a40c12345";
+
+    fn tags(mut data: Value) -> Value {
+        data["lane_id"] = json!("2");
+        data["lane_label"] = json!("Fixture");
+        data["lane_color"] = json!("#047568");
+        data
+    }
+
+    fn lane_session() -> (WindowClient<MemTransport>, MemTransport) {
+        let (a, mut t) = mem_pair();
+        let tag = LaneTag::new(2, "Fixture", GROUP, "123-789-111").unwrap();
+        let mut c = WindowClient::begin_lane(a, tag).unwrap();
+        let first = read(&mut t);
+        assert_eq!(first.data["lane_window"], "123-789-111");
+        assert_eq!(first.data["lane_group"], GROUP);
+        assert_eq!(first.data["lane_label"], "Fixture");
+        assert_eq!(first.data["lane_id"], "2");
+        assert_eq!(first.data["lane_color"], "#047568");
+        assert_eq!(first.data["capabilities"], json!(["ax.elements"]));
+        assert_eq!(first.data["modes"], json!(["background"]));
+        assert_eq!(first.data["confirmations"], true);
+        event(&mut t, ev::SESSION_CREATED, tags(json!({"session":"s","brain":"test"})));
+        assert_eq!(c.poll(Duration::ZERO).unwrap(), Some(Update::Ready));
+        assert!(c.observe([120, 80], vec![element("Test")], Some(&[0])).is_err());
+        c.observe([120, 80], vec![element("Test")], None).unwrap();
+        assert_eq!(read(&mut t).data["table"], "l2w1");
+        c.task("search").unwrap();
+        assert_eq!(read(&mut t).kind, ev::INPUT_TEXT_APPEND);
+        (c, t)
+    }
+
+    fn lane_command() -> Value {
+        let mut el = cmd();
+        el["element"]["table"] = json!("l2w1");
+        el["ax_only"] = json!(true);
+        tags(json!({"cmds":[el]}))
+    }
+
+    #[test]
+    fn caller_cannot_widen_lane_or_spoof_labels() {
+        for (n, app, group, window) in [
+            (4, "Fixture", GROUP, "1"),
+            (1, "Fixture\nFake", GROUP, "1"),
+            (3, "Fixture", "other", "1"),
+            (2, "Fixture", GROUP, "A title"),
+            (2, "Fixture", GROUP, "../1"),
+        ] {
+            assert!(LaneTag::new(n, app, group, window).is_err());
+        }
+        let (a, mut t) = mem_pair();
+        let mut c = WindowClient::begin_lane(a, LaneTag::new(2, "Fixture", GROUP, "1").unwrap()).unwrap();
+        event(&mut t, ev::SESSION_CREATED, json!({"session":"s","brain":"old"}));
+        assert!(c.poll(Duration::ZERO).is_err());
+        let (mut c, mut t) = start(Mode::Background, false);
+        event(&mut t, ev::COMMANDS, lane_command());
+        assert!(c.poll(Duration::ZERO).is_err());
+        assert!(BrainEvent::parse(&encode(ev::COMMANDS, Some("s"), 0., 1, &lane_command())).is_err());
+    }
+
+    #[test]
+    fn lane_commands_require_tags_scope_and_an_exact_control() {
+        for (key, value) in [
+            ("target", json!({"x":1,"y":2})),
+            ("image", json!({})),
+            ("ax_only", json!(false)),
+            ("mode", json!("drive")),
+            ("lane_id", json!("2")),
+            ("line", json!("click 1 1")),
+            ("line", json!("press ctrl+c")),
+            ("line", json!("point 5 10")),
+            ("element", json!({"table":"l3w1","n":1})),
+        ] {
+            let (mut c, mut t) = lane_session();
+            let mut data = lane_command();
+            data["cmds"][0][key] = value;
+            event(&mut t, ev::COMMANDS, data);
+            assert!(c.poll(Duration::ZERO).is_err(), "{key}");
+        }
+        for (key, val) in [
+            ("lane_id", json!("1")),
+            ("lane_id", json!(2)),
+            ("lane_label", json!("Other")),
+            ("lane_color", json!("#245AD3")),
+            ("lane_window", json!("other")),
+        ] {
+            let (mut c, mut t) = lane_session();
+            let mut data = lane_command();
+            data[key] = val;
+            event(&mut t, ev::COMMANDS, data);
+            assert!(c.poll(Duration::ZERO).is_err(), "{key}");
+        }
+    }
+
+    #[test]
+    fn pause_requires_new_observation_and_never_reuses_approval() {
+        let (mut c, mut t) = lane_session();
+        c.pause(true).unwrap();
+        assert_eq!(
+            read(&mut t).data,
+            json!({"held":[],"pointer":{"x":0,"y":0},"lane_paused":true})
+        );
+        assert!(c.pause(false).is_err());
+        assert!(c.poll(Duration::ZERO).is_err());
+        c.observe([120, 80], vec![element("Test")], None).unwrap();
+        assert_eq!(read(&mut t).data["unchanged"], true);
+        c.pause(false).unwrap();
+        assert_eq!(read(&mut t).data["lane_paused"], false);
+        event(
+            &mut t,
+            ev::CONFIRM_REQUEST,
+            tags(json!({"cmd_id":"c","confirm_id":"r","operation":"press #1",
+            "element_table":"l2w1","summary":"Test","countdown_s":60})),
+        );
+        assert!(matches!(c.poll(Duration::ZERO).unwrap(), Some(Update::Review(_))));
+        assert!(c.pause(true).is_err());
+        c.confirm("r", true).unwrap();
+        assert!(c.pause(true).is_err());
+        assert_eq!(read(&mut t).data["confirm_id"], "r");
+        event(&mut t, ev::COMMANDS, lane_command());
+        assert!(matches!(
+            c.poll(Duration::ZERO).unwrap(),
+            Some(Update::Execute { approved: true, .. })
+        ));
+        assert!(c.pause(true).is_err());
+        c.finish("c", true).unwrap();
+        event(&mut t, ev::COMMANDS, lane_command());
+        assert!(c.poll(Duration::ZERO).is_err());
+    }
+
+    #[test]
+    fn same_pipe_cannot_change_task_or_offer_another_lanes_review() {
+        let (mut c, mut t) = lane_session();
+        event(
+            &mut t,
+            ev::TASK_UPDATED,
+            tags(json!({"title":"search","task_id":1,"state":"active"})),
+        );
+        assert_eq!(c.poll(Duration::ZERO).unwrap(), Some(Update::Progress));
+        event(
+            &mut t,
+            ev::TASK_UPDATED,
+            tags(json!({"title":"search","task_id":2,"state":"done"})),
+        );
+        assert!(c.poll(Duration::ZERO).is_err());
+        let (mut c, mut t) = lane_session();
+        event(
+            &mut t,
+            ev::CONFIRM_REQUEST,
+            tags(json!({"cmd_id":"c","confirm_id":"r","operation":"press #1",
+            "element_table":"l1w1","summary":"Test","countdown_s":60})),
+        );
+        assert!(c.poll(Duration::ZERO).is_err());
     }
 
     fn cmd() -> Value {

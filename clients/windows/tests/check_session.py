@@ -14,6 +14,9 @@ from PIL import Image
 def check(command):
     replies = ['type #1 "纸飞机"', 'point #1 "搜索"', 'press #2']
     seen = []
+    concurrent = {"LaneAlpha": "press #2", "LaneBeta": 'type #1 "青竹"', "LaneGamma": 'type #1 "银杏"'}
+    overlap = threading.Barrier(3, timeout=20)
+    parallel = []
 
     class Stub(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -24,12 +27,23 @@ def check(command):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             assert body["stream"] and body["model"] == "fixture-model"
             prompt = json.dumps(body["messages"], ensure_ascii=False)
-            i = len(seen)
-            assert i < len(replies)
             assert "搜索" in prompt and "Delete" in prompt
-            assert ("data:image" in prompt) == (i == 1)
-            seen.append(i)
-            msg = {"choices": [{"delta": {"content": replies[i] + '\ndone "完成"\n'}}]}
+            markers = [name for name in concurrent if name in prompt]
+            if markers:
+                marker, = markers
+                i = list(concurrent).index(marker) + 1
+                assert f"Fixture{i}.exe" in prompt and "data:image" not in prompt
+                assert "0f279156-925a-4c50-9ae3-7f0b7486bc45" not in prompt and "-827-333" not in prompt
+                parallel.append(marker)
+                overlap.wait()
+                reply = concurrent[marker]
+            else:
+                i = len(seen)
+                assert i < len(replies)
+                assert ("data:image" in prompt) == (i == 1)
+                seen.append(i)
+                reply = replies[i]
+            msg = {"choices": [{"delta": {"content": reply + '\ndone "完成"\n'}}]}
             result = ("data: " + json.dumps(msg) + "\n\ndata: [DONE]\n\n").encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -61,6 +75,8 @@ def check(command):
             server.shutdown()
             thread.join(timeout=2)
     assert seen == [0, 1, 2]
+    assert sorted(parallel) == sorted(concurrent)
+    print("Three isolated workers overlapped. Review and pause stayed independent.")
     print("Verified private v1 controls, guide with synthetic JPEG, and exact review + acknowledgement.")
 
 

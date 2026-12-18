@@ -116,7 +116,7 @@ fn portable_planner_uses_shared_scheduler() {
 fn portable_private_v1_session() {
     use freefall_client_core::{
         protocol::{AxElement, Mode as InputMode},
-        session::window::{Update, WindowClient},
+        session::window::{LaneTag, Update, WindowClient},
     };
     use freefall_windows::portable::SessionWorker;
     use std::time::{Duration, Instant};
@@ -207,4 +207,105 @@ fn portable_private_v1_session() {
         assert!(seen[0].starts_with(expected));
         assert_eq!(reviewed, expected == "press #2");
     }
+
+    // Exercise independent private processes concurrently. The local model
+    // fixture waits until all three streams overlap. Hold task A's approval,
+    // pause B and let C finish before resuming either one.
+    const GROUP: &str = "0f279156-925a-4c50-9ae3-7f0b7486bc45";
+    let controls = || {
+        vec![
+            AxElement {
+                n: Some(1),
+                role: "field".into(),
+                title: Some("搜索".into()),
+                x: 2,
+                y: 5,
+                w: 48,
+                h: 10,
+                ..Default::default()
+            },
+            AxElement {
+                n: Some(2),
+                role: "button".into(),
+                title: Some("Delete".into()),
+                x: 70,
+                y: 20,
+                w: 25,
+                h: 10,
+                ..Default::default()
+            },
+        ]
+    };
+    let mut lanes = Vec::new();
+    for n in 1..=3 {
+        let pipe = SessionWorker::start(&setup, false).unwrap();
+        let tag = LaneTag::new(n, &format!("Fixture{n}.exe"), GROUP, &format!("{n}-827-333")).unwrap();
+        let mut client = WindowClient::begin_lane(pipe, tag).unwrap();
+        assert_eq!(client.poll(Duration::from_secs(12)).unwrap(), Some(Update::Ready));
+        client.observe([128, 96], controls(), None).unwrap();
+        let goal = ["LaneAlpha 点击删除", "LaneBeta 输入青竹", "LaneGamma 输入银杏"][n as usize - 1];
+        client.task(goal).unwrap();
+        if n == 2 {
+            client.pause(true).unwrap();
+        }
+        lanes.push(client);
+    }
+    let started = Instant::now();
+    let mut done = [false; 3];
+    let mut commands = [0; 3];
+    let mut review: Option<String> = None;
+    let mut released = false;
+    while !done.iter().all(|v| *v) {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "no lane response: {done:?}"
+        );
+        if done[2] && review.is_some() && !released {
+            assert_eq!(commands, [0, 0, 2]);
+            let id = review.take().unwrap();
+            lanes[0].confirm(&id, true).unwrap();
+            lanes[1].observe([128, 96], controls(), None).unwrap();
+            lanes[1].pause(false).unwrap();
+            released = true;
+        }
+        for i in 0..3 {
+            if done[i] || (i == 0 && review.is_some()) || (i == 1 && !released) {
+                continue;
+            }
+            let c = &mut lanes[i];
+            let Some(ev) = c.poll(Duration::from_millis(25)).unwrap() else {
+                continue;
+            };
+            match ev {
+                Update::Ready => panic!("duplicate connection"),
+                Update::Progress | Update::Say(_) => {}
+                Update::Review(r) => {
+                    assert_eq!(i, 0);
+                    assert_eq!(r.element_table.as_deref(), Some("l1w1"));
+                    assert_eq!(r.operation.as_deref(), Some("press #2"));
+                    assert!(!released);
+                    review = Some(r.confirm_id);
+                }
+                Update::Execute { command, approved, .. } => {
+                    assert_eq!(command.mode, Some(InputMode::Background));
+                    assert!(command.target.is_none());
+                    if commands[i] == 0 {
+                        assert_eq!(command.line, ["press #2", "type #1 \"青竹\"", "type #1 \"银杏\""][i]);
+                        assert_eq!(command.element.as_ref().unwrap().table, format!("l{}w1", i + 1));
+                        assert_eq!(approved, i == 0);
+                    } else {
+                        assert!(command.line.starts_with("done"));
+                        assert!(!approved);
+                    }
+                    commands[i] += 1;
+                    c.finish(&command.cmd_id, true).unwrap();
+                }
+                Update::Done => {
+                    assert_eq!(commands[i], 2);
+                    done[i] = true;
+                }
+            }
+        }
+    }
+    assert!(released);
 }

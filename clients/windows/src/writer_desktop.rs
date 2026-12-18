@@ -4,7 +4,6 @@ use super::*;
 use freefall_client_core::backend::Input as _;
 use freefall_client_core::privacy::TargetBinding;
 use freefall_windows::agent::{self, Mode, Next, Planner, Task};
-use freefall_windows::desktop::Gate;
 use freefall_windows::desktop::content::{self, Row, Selection};
 use freefall_windows::desktop::gesture::{self, Gesture};
 use freefall_windows::desktop::policy::{self, AutoConfirm};
@@ -13,6 +12,7 @@ use freefall_windows::desktop::recovery;
 use freefall_windows::desktop::route;
 use freefall_windows::desktop::vision;
 use freefall_windows::desktop::{self, Action, Issue, Kind, Target};
+use freefall_windows::desktop::{Gate, lanes::LaneHandle};
 use freefall_windows::win::{ax::WinAx, capture::WindowWatcher, input::WinInput, probe};
 use std::sync::mpsc;
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
@@ -23,6 +23,8 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::core::BSTR;
 
+#[path = "writer_lanes.rs"]
+pub(super) mod lanes;
 #[path = "writer_launch.rs"]
 mod launch;
 use launch::Launch;
@@ -39,6 +41,8 @@ enum Event {
     Preview(String),
     Contents(Target, Vec<Row>),
     LocalOcr(String),
+    LanePreview(Instant, String),
+    LanePoint(Instant, [i32; 4], [i32; 4]),
     Done(Outcome),
 }
 struct Pending {
@@ -53,6 +57,7 @@ struct Pending {
 }
 #[derive(Default)]
 pub(super) struct Panel {
+    lanes: lanes::Board,
     launching: Option<Launch>,
     pub open: bool,
     other: String,
@@ -69,12 +74,15 @@ impl Panel {
     pub fn has_reading(&self) -> bool {
         self.has_results() || self.ocr_since.is_some()
     }
+    pub fn parallel(&self) -> bool {
+        self.lanes.open
+    }
     pub fn busy(&self) -> bool {
-        self.pending.is_some() || self.launching.is_some()
+        self.pending.is_some() || self.launching.is_some() || self.lanes.busy()
     }
     pub fn cancel(&mut self) -> bool {
         let started = self.launching.take().is_some_and(|l| l.submitted());
-        self.pending.take().is_some_and(|p| p.gate.cancel()) || started
+        self.lanes.cancel() | self.pending.take().is_some_and(|p| p.gate.cancel()) | started
     }
 }
 fn identify(raw: freefall_windows::winlist::RawWindow) -> Option<Target> {
@@ -268,7 +276,52 @@ impl Request {
         .into())
     }
 
+    fn spawn(mut self, job: Work) -> Result<(), Issue> {
+        std::thread::Builder::new()
+            .name("window".into())
+            .spawn(move || {
+                // SAFETY: each worker has its own MTA lifetime. No UIA reference
+                // leaves this thread or outlives its per-task initialization.
+                let result = unsafe {
+                    if RoInitialize(RO_INIT_MULTITHREADED).is_ok() {
+                        let result = self.run(job);
+                        RoUninitialize();
+                        result
+                    } else {
+                        Err(Issue::Unavailable)
+                    }
+                };
+                let _ = self.events.send(Event::Done(result));
+            })
+            .map(|_| ())
+            .map_err(|_| Issue::Unavailable)
+    }
+
     fn run(&mut self, job: Work) -> Outcome {
+        if self.lane.is_some() {
+            let Work::Session {
+                setup,
+                goal,
+                mode: Mode::Review,
+                pictures: false,
+            } = job
+            else {
+                return Err(Issue::InvalidPlan);
+            };
+            if self.auto_actions
+                || self.takeover
+                || self.source.is_some()
+                || self.read_after
+                || self.baseline.is_some()
+                || self.after.is_some()
+                || self.mode != Mode::Review
+                || !desktop::lanes::independent(&goal)
+            {
+                return Err(Issue::InvalidPlan);
+            }
+            self.lane_checkpoint()?;
+            return self.shared_session(setup, &goal, false);
+        }
         match job {
             Work::Session {
                 setup,
@@ -537,6 +590,7 @@ impl Request {
     }
 }
 struct Request {
+    lane: Option<LaneHandle>,
     auto_actions: bool,
     takeover: bool,
     read_after: bool,
@@ -553,13 +607,17 @@ struct Request {
 }
 impl Request {
     fn valid(&self) -> Result<(), Issue> {
-        if !self.gate.waiting() {
+        if !self.gate.waiting() || self.lane.as_ref().is_some_and(LaneHandle::stopped) {
             return Err(Issue::Stale);
         }
         self.check_target()
     }
     fn check_target(&self) -> Result<(), Issue> {
-        let now = identify(probe::raw_window(probe::hwnd(self.t.window)));
+        let raw = probe::raw_window(probe::hwnd(self.t.window));
+        if self.lane.is_some() && (self.takeover || raw.iconic) {
+            return Err(Issue::Stale);
+        }
+        let now = identify(raw);
         if self.since.elapsed() > LIMIT {
             return Err(Issue::Timeout);
         }
@@ -575,7 +633,18 @@ impl Request {
         Ok(())
     }
     fn confirm(&mut self, description: String) -> Result<(), Issue> {
+        self.lane_checkpoint()?;
         self.valid()?;
+        if self.lane.is_some() {
+            self.events
+                .send(Event::LanePreview(Instant::now(), description))
+                .map_err(|_| Issue::Stale)?;
+            if self.reply.recv_timeout(lanes::REVIEW_LIMIT) != Ok(true) {
+                return Err(Issue::Stale);
+            }
+            self.since = Instant::now();
+            return self.valid();
+        }
         let preview = format!(
             "{}\n\n{}\n\n{}",
             label(&self.t),
@@ -594,7 +663,10 @@ impl Request {
     }
     fn commit(&self) -> Result<(), Issue> {
         self.valid()?;
-        self.gate.claim()
+        match &self.lane {
+            Some(lane) => lane.claim(),
+            None => self.gate.claim(),
+        }
     }
     fn observe(
         &mut self,
@@ -723,6 +795,9 @@ impl Request {
         self.gesture_with_review(gesture, reason, None)
     }
     fn gesture_with_review(&mut self, gesture: &Gesture, reason: &str, reviewed: Option<session::Reviewed>) -> Outcome {
+        if self.lane.is_some() {
+            return Err(Issue::InvalidPlan);
+        }
         self.valid()?;
         let h = probe::hwnd(self.t.window);
         if unsafe { IsIconic(h).as_bool() } {
@@ -834,6 +909,11 @@ impl Request {
         action: &Action,
         reviewed: Option<session::Reviewed>,
     ) -> Outcome {
+        if self.lane.is_some()
+            && (reviewed.is_none() || !matches!(action, Action::Click(_) | Action::SelectTab(_) | Action::Fill { .. }))
+        {
+            return Err(Issue::InvalidPlan);
+        }
         let i = action.resolve(list)?;
         let original = &list[i];
         let node = ax.live(i, &self.t, original, None)?;
@@ -1810,7 +1890,8 @@ impl Window {
         let gate = Arc::new(Gate::default());
         let since = Instant::now();
         let target_window = t.window;
-        let mut request = Request {
+        let request = Request {
+            lane: None,
             auto_actions: self.prefs.auto_actions_v1,
             takeover,
             read_after: false,
@@ -1825,19 +1906,7 @@ impl Window {
             events,
             reply: answer,
         };
-        let started = std::thread::Builder::new().name("window".into()).spawn(move || {
-            // Explicit MTA lifetime. All UIA references drop before teardown.
-            let outcome = unsafe {
-                if RoInitialize(RO_INIT_MULTITHREADED).is_ok() {
-                    let outcome = request.run(job);
-                    RoUninitialize();
-                    outcome
-                } else {
-                    Err(Issue::Unavailable)
-                }
-            };
-            let _ = request.events.send(Event::Done(outcome));
-        });
+        let started = request.spawn(job);
         if started.is_err() {
             self.status(issue(Issue::Unavailable));
             return;
@@ -1943,6 +2012,7 @@ impl Window {
                 }
                 self.desktop.pending.as_mut().unwrap().since = Instant::now();
             }
+            Event::LanePreview(..) | Event::LanePoint(..) => self.end_desktop(),
             Event::LocalOcr(text) => self.show_local_ocr(&text),
             Event::Contents(source, rows) => {
                 self.show_results(source, rows);

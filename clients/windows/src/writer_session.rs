@@ -5,7 +5,7 @@ use super::*;
 use freefall_client_core::{
     lines::{self, Line},
     protocol::{Mode as WireMode, WireCommand},
-    session::window::{Update, WindowClient},
+    session::window::{LaneTag, Update, WindowClient},
 };
 use freefall_windows::{
     desktop::{
@@ -221,6 +221,7 @@ impl Request {
 
     fn review(&mut self, obs: &Observation, action: &Action, summary: &str) -> Result<Reviewed, Issue> {
         let context = self.verify_observation(obs, action)?;
+        self.lane_point(&context, action)?;
         let mut image = None;
         let description = match action {
             Action::Click(n) => format!("{}「{n}」", tr("点击", "Click ")),
@@ -271,7 +272,7 @@ impl Request {
     }
 
     fn needs_local_review(&self, obs: &Observation, action: &Action) -> Result<bool, Issue> {
-        if matches!(action, Action::Gesture(_)) {
+        if self.lane.is_some() || matches!(action, Action::Gesture(_)) {
             return Ok(true);
         }
         let controls = &obs.view.context.controls;
@@ -322,6 +323,12 @@ impl Request {
             gesture::guide_box(obs.view.normalized(p.x as i64, p.y as i64)?, context.bounds)?
         };
         self.valid()?;
+        if self.lane.is_some() {
+            if command.target.is_some() || command.element.is_none() {
+                return Err(Issue::InvalidPlan);
+            }
+            return self.lane_indicator(&context, rect);
+        }
         self.events
             .send(Event::Mark(
                 rect,
@@ -332,13 +339,23 @@ impl Request {
 
     pub(super) fn shared_session(&mut self, setup: Setup, goal: &str, pictures: bool) -> Outcome {
         self.progress(tr("正在启动本机共享会话…", "Starting a private session…"))?;
+        if self.lane.is_some() && (pictures || self.mode != Mode::Review || self.takeover) {
+            return Err(Issue::InvalidPlan);
+        }
         let pipe = SessionWorker::start(&setup, pictures)?;
         let mode = if self.mode == Mode::Guide {
             WireMode::Guide
         } else {
             WireMode::Background
         };
-        let mut client = WindowClient::begin(pipe, &self.t.image, mode, pictures).map_err(|_| Issue::NoBrain)?;
+        let mut client = if let Some(lane) = &self.lane {
+            let window = format!("{}-{}-{}", self.t.pid, self.t.window, self.t.created);
+            let tag = LaneTag::new(lane.id(), &self.t.image, lane.group(), &window).map_err(|_| Issue::InvalidPlan)?;
+            WindowClient::begin_lane(pipe, tag)
+        } else {
+            WindowClient::begin(pipe, &self.t.image, mode, pictures)
+        }
+        .map_err(|_| Issue::NoBrain)?;
         let result = self.drive_session(&mut client, goal, pictures);
         client.stop();
         result
@@ -352,6 +369,23 @@ impl Request {
         let mut completed = Vec::<Action>::new();
         let mut steps = 0;
         loop {
+            if self.lane.as_ref().is_some_and(LaneHandle::paused) && obs.is_some() {
+                // No outstanding permit, action or review may cross this
+                // boundary. The server also requires a fresh UIA observation.
+                client.pause(true).map_err(|_| Issue::Stale)?;
+                self.lane_checkpoint()?;
+                let fresh = self.publish(client, false)?;
+                if obs
+                    .as_ref()
+                    .is_none_or(|before: &Observation| before.view.context != fresh.view.context)
+                {
+                    return Err(Issue::Stale);
+                }
+                obs = Some(fresh);
+                client.pause(false).map_err(|_| Issue::Stale)?;
+                last = Instant::now();
+            }
+            self.lane_checkpoint()?;
             if start.elapsed() > Duration::from_secs(440) || last.elapsed() > Duration::from_secs(55) {
                 return Err(Issue::Timeout);
             }
@@ -364,6 +398,7 @@ impl Request {
             let Some(event) = client.poll(Duration::from_millis(20)).map_err(|_| Issue::Model)? else {
                 continue;
             };
+            self.lane_checkpoint()?;
             self.valid()?;
             last = Instant::now();
             match event {
@@ -426,6 +461,7 @@ impl Request {
                         Line::Wait { ms } => {
                             let until = Instant::now() + Duration::from_millis(ms);
                             while Instant::now() < until {
+                                self.lane_checkpoint()?;
                                 if !self.gate.waiting() {
                                     return Err(Issue::Stale);
                                 }
@@ -471,6 +507,7 @@ impl Request {
                         }
                     }
                     client.finish(&command.cmd_id, true).map_err(|_| Issue::Unconfirmed)?;
+                    self.lane_checkpoint()?;
                     if refresh {
                         obs = Some(self.publish(client, pictures)?)
                     }

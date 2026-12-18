@@ -2,6 +2,7 @@
 //! matching, implicit send, or search for a substitute target.
 pub mod content;
 pub mod gesture;
+pub mod lanes;
 #[cfg(any(windows, test))]
 pub(crate) mod launch;
 pub mod ocr;

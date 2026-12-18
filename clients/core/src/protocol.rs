@@ -162,6 +162,16 @@ pub struct Envelope {
     pub data: Value,
 }
 
+impl Envelope {
+    pub(crate) fn lane_tagged(&self) -> bool {
+        let tagged = |v: &Value| v.as_object().is_some_and(|m| m.keys().any(|k| k.starts_with("lane_")));
+        tagged(&self.data)
+            || self.data["cmds"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(tagged))
+    }
+}
+
 // ------------------------------------------------------------------ client -> brain
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -431,6 +441,13 @@ pub enum BrainEvent {
 impl BrainEvent {
     pub fn parse(text: &str) -> Result<BrainEvent, String> {
         let env: Envelope = serde_json::from_str(text).map_err(|e| format!("bad envelope: {e}"))?;
+        if env.lane_tagged() {
+            return Err("unexpected parallel task".into());
+        }
+        Self::from_checked_envelope(env)
+    }
+
+    pub(crate) fn from_checked_envelope(env: Envelope) -> Result<BrainEvent, String> {
         fn data<T: serde::de::DeserializeOwned>(env: &Envelope) -> Result<T, String> {
             serde_json::from_value(env.data.clone()).map_err(|e| format!("bad {} data: {e}", env.kind))
         }

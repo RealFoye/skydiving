@@ -1,4 +1,6 @@
-# 安装与自检 · Agent setup guide
+# Mac 安装与自检 · Mac setup guide
+
+Windows 11 x64 请看 [Windows 源码预览 / Windows source preview](../clients/windows/README.md). The commands below are for macOS.
 
 [中文](../README.zh-CN.md) · [English](../README.md) · [Privacy](PRIVACY.md)
 

@@ -1,22 +1,22 @@
-**English** · [简体中文](README.zh-CN.md)　　[Setup](docs/AGENT_START.md) · [Privacy](docs/PRIVACY.md) · [Changelog](CHANGELOG.md)　　[![macOS source checks](https://github.com/RealFoye/skydiving/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/RealFoye/skydiving/actions/workflows/check.yml)
+**English** · [简体中文](README.zh-CN.md)　　[Setup](docs/AGENT_START.md) · [Privacy](docs/PRIVACY.md) · [Changelog](CHANGELOG.md)　　[![macOS and Windows source checks](https://github.com/RealFoye/skydiving/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/RealFoye/skydiving/actions/workflows/check.yml)
 
 # Skydiving · An open-source alternative to OpenAI Skydive
 
-**Speak or type a request in the floating bar on your Mac.** Skydiving reads the screen and the controls your apps expose. You decide how much help you want.
+**Speak or type a request in a floating window.** [Build for Mac](docs/AGENT_START.md) or try the [Windows 11 x64 source preview](clients/windows/README.md). On Mac, choose how much help you want.
 
 | Let it act | Follow along | Preview first |
 | --- | --- | --- |
 | **Background** tries to stay out of your way. Enable **Take over** to let Skydiving use your mouse and keyboard. | **Show me** marks controls with outlines and arrows. You do the clicking. | **Rehearse** shows where it would click and what it would type without changing the target app. |
 
-**macOS 14+ · v0.1.0-alpha · Build from source · MIT**
+**macOS 14+ · v0.1.0-alpha · Build from source · MIT** · Chinese and English interface, cloud models or local Ollama.
 
-Chinese and English interface. Choose a cloud model or local Ollama. On-device Mandarin dictation requires macOS 26+.
+**Windows preview** · Try a three-step task in the practice window, draft text or save a new Word document. Window images are optional. [Build and test on Windows](clients/windows/README.md).
 
 Maintained by **RealFoye**. Built on [Freefall](https://github.com/walidboulanouar/freefall) v0.2.0 (MIT). This project is independent of OpenAI and Freefall. [Third-party notices](THIRD_PARTY_NOTICES.md)
 
 ![Skydiving floating bar with keyboard, settings and microphone controls](docs/media/skydiving.png)
 
-## Install with your coding agent
+## Install on Mac with your coding agent
 
 <details>
 <summary>Expand to copy a setup prompt for Codex, Claude Code or another coding agent on your Mac</summary>
@@ -27,7 +27,7 @@ Maintained by **RealFoye**. Built on [Freefall](https://github.com/walidboulanou
 
 Prefer to build it yourself? Follow the [setup guide](docs/AGENT_START.md) or use the commands below.
 
-## How does it choose the next step?
+## How does the Mac client choose the next step?
 
 For screen tasks, Skydiving gives your chosen model the current screen and available controls. The model plans actions. The Mac client runs them in order and reports the results. The next round uses an updated view of the screen. Results depend on what the app exposes and whether the model can interpret images.
 
@@ -51,7 +51,7 @@ Multi-step requests can use earlier results. Independent text or screen analyses
 
 Offline tests cover the previews. Live WeChat and QQ delivery and drawing inside Notes still need device testing. Writing to an app depends on its version, permissions and the selected mode. If the result is unclear, check the app before trying again.
 
-## Install it yourself
+## Build on macOS
 
 Use macOS 14 or later, Xcode or Command Line Tools with Swift 6, and Python 3.11+ or uv. Python 3.12 is recommended. The first build downloads dependencies.
 
@@ -77,6 +77,6 @@ Keep the source folder in place. The installer creates `.venv` there and updates
 - **Close sensitive windows first.** A connected session can keep collecting images and UI text between tasks. Stopping actions or hiding the cursor can leave the session connected. Quit Skydiving to end sharing. Live mode may continuously transmit audio and images and incur charges.
 - **By default, Skydiving asks before sending messages, deleting files or making payments.** Opting out persists across restarts and may allow unintended sends, deletions or payments. Use disposable examples while evaluating the app.
 - On-device Mandarin dictation requires macOS 26+, a supported device and language assets. Typing works without it. See [Voice that stays on your Mac](docs/AGENT_START.md#local-voice) for local Whisper. A cloud model may still receive the transcript.
-- This early macOS release has no Windows GUI, notarized installer or automatic in-app updates. See [privacy and storage](docs/PRIVACY.md) for details.
+- The Mac app has no notarized installer or automatic in-app updates. The [Windows preview](clients/windows/README.md) uses one selected window and optional local Mandarin voice files. See [privacy and storage](docs/PRIVACY.md).
 
 [Development and testing](docs/AGENT_START.md#development) · [MIT license](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)

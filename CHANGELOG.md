@@ -2,6 +2,11 @@
 
 ## Unreleased · 未发布
 
+- [Windows 11 x64 源码预览](clients/windows/README.md)加入悬浮窗、可选普通话语音、写作和新建 TXT、DOCX。先在练习窗口试填字、勾选和点击。AI 任务默认不附图，逐轮按选定窗口声明候选操作。完整语音需另配本地模型。
+- The Windows source preview adds a floating window, optional local Mandarin dictation, document writing and single-window tasks. The local planning service supports both window protocol versions. Windows checks build the client and test hidden controls independently of the Mac job.
+
+### macOS · Mac 客户端
+
 - 新建 Word 文档或纯文本文件时，可以指定原文或让模型起草。起草后可修改并核对，确认写入时会校验文件，遇到同名文件不会覆盖。当前空白 Word 文档仍需核对窗口。
 - 普通桌面任务中按住说话键插话，或在执行中输入下一条指令，会请求停止旧任务。可以先核对已执行的部分，在悬浮窗编辑后提交剩余操作。实时语音会话不走此流程。
 - 多步骤调度优先推进后面有依赖的分析分支，仍限制最多三个并发步骤。日志按步骤记录规划、读屏、推理、执行和等待画面所用的毫秒数。

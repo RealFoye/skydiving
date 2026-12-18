@@ -1,6 +1,8 @@
 # For coding agents · 给编程 Agent
 
-**Installing Skydiving for someone?** Follow [docs/AGENT_START.md](docs/AGENT_START.md) step by step. Each step says what success looks like and what to do when it fails.
+**Windows 11 x64** · [Windows source preview / Windows 源码预览](clients/windows/README.md). Use the Rust build and offline test there. 请使用该页的 Rust 构建和离线自检步骤。以下安装步骤仅用于 Mac。
+
+**Installing Skydiving for someone on Mac?** Follow [docs/AGENT_START.md](docs/AGENT_START.md) step by step. Each step says what success looks like and what to do when it fails.
 
 **替别人安装 Skydiving？** 按 [docs/AGENT_START.md](docs/AGENT_START.md) 一步步做，每一步都写了怎么算成功、失败了怎么办。
 

@@ -1,22 +1,22 @@
-[English](README.md) · **简体中文**　　[安装指南](docs/AGENT_START.md) · [隐私](docs/PRIVACY.md) · [更新记录](CHANGELOG.md)　　[![macOS 源码检查](https://github.com/RealFoye/skydiving/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/RealFoye/skydiving/actions/workflows/check.yml)
+[English](README.md) · **简体中文**　　[安装指南](docs/AGENT_START.md) · [隐私](docs/PRIVACY.md) · [更新记录](CHANGELOG.md)　　[![macOS 和 Windows 源码检查](https://github.com/RealFoye/skydiving/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/RealFoye/skydiving/actions/workflows/check.yml)
 
 # Skydiving · 类似 OpenAI Skydive 的开源桌面助手
 
-**在 Mac 上用中文说出你想做的事，或在悬浮窗里打字。** Skydiving 能看屏幕、读取按钮和输入框。你可以让它动手，也可以只让它指路。
+**用中文说出你想做的事，或在悬浮窗里打字。** [安装 Mac 版](docs/AGENT_START.md) 或试用 [Windows 11 x64 源码预览版](clients/windows/README.md)。在 Mac 上可以选择下列方式。
 
 | 替你做 | 带你做 | 先演练 |
 | --- | --- | --- |
 | 选「后台」让它尽量不打断你。允许「接管」后，它可以用你的鼠标和键盘。 | 选「指引」，它在屏幕上圈出目标、画箭头，由你点击。 | 选「演练」，先看它打算点哪里、输入什么，不改动目标应用。 |
 
-**macOS 14+ · v0.1.0-alpha · 源码安装 · MIT**
+**macOS 14+ · v0.1.0-alpha · 源码安装 · MIT** · 中英文界面，支持云端模型或本机 Ollama。
 
-界面支持中文和英文。可以选云端模型或本机 Ollama。本机普通话听写需要 macOS 26+。
+**Windows 预览版** · 可以在练习窗口里连做三步，也可以起草文字、新建 Word 文档。是否附上选定窗口的画面由你决定。[构建与自检](clients/windows/README.md)
 
 由 **RealFoye** 维护，基于 [Freefall](https://github.com/walidboulanouar/freefall) v0.2.0（MIT）。本项目独立开发，与 OpenAI 及 Freefall 团队无隶属关系。[第三方许可声明](THIRD_PARTY_NOTICES.md)
 
 ![Skydiving 的桌面悬浮窗，带有键盘、设置和麦克风入口](docs/media/skydiving.png)
 
-## 交给你的 Agent 安装
+## 交给你的 Agent 安装 Mac 版
 
 <details>
 <summary>展开安装提示词，复制给 Mac 上的 Codex、Claude Code 或其他编程助手</summary>
@@ -51,7 +51,7 @@
 
 这些预览有离线测试。微信和 QQ 实发、备忘录逐笔绘制仍需实机验证。实际写入取决于应用版本、权限和执行模式。结果不明时请先检查目标应用，避免重复操作。
 
-## 自己动手安装
+## 自己动手安装 Mac 版
 
 准备 macOS 14 以上系统、带 Swift 6 的 Xcode 或命令行工具，以及 Python 3.11+ 或 uv。推荐 Python 3.12。初次安装需要联网下载依赖。
 
@@ -77,6 +77,6 @@ open app/build/Skydiving.app
 - **先关闭敏感窗口。** 连接期间可能持续采集画面和界面文字。停止操作或光标消失后，连接仍可能保留。要结束共享，退出 Skydiving。打开云端实时模式可能持续传输画面和声音并产生费用。
 - **发送、删除和付款等风险操作默认需要确认。** 可选的“免确认执行”会持续生效，错误操作可能直接发送消息、删除文件或付款。首次试用请用无敏感信息的测试内容。
 - 本机普通话听写需要 macOS 26+、支持该功能的设备和系统语言资源。也可以使用键盘输入，或按[本机语音说明](docs/AGENT_START.md#local-voice)连接本地 Whisper 服务。本机转写后的文字仍可能发给云模型。
-- 这是早期 macOS 版本。Windows 图形界面、经过 Apple 公证的安装包、应用内自动更新尚未提供。完整数据流和文件位置见[隐私说明](docs/PRIVACY.md)。
+- Mac 版暂未提供 Apple 公证安装包和应用内自动更新。[Windows 预览版](clients/windows/README.md)按选定窗口操作，可另配本机中文听写。数据流和文件位置见[隐私说明](docs/PRIVACY.md)。
 
 [开发与验证](docs/AGENT_START.md#development) · [MIT 许可](LICENSE) · [第三方许可声明](THIRD_PARTY_NOTICES.md)

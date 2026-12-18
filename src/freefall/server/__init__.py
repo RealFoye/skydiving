@@ -47,6 +47,10 @@ class Hub:
         self.sessions = set()
 
     async def websocket(self, ws):
+        if ws.request.path == "/v1/window":
+            from .window import serve_window
+            await serve_window(ws, self.cfg)
+            return
         if ws.request.path != "/v1/session":
             await ws.close(1008, "expected /v1/session")
             return

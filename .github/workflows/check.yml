@@ -29,3 +29,15 @@ jobs:
           ./scripts/check.sh
       - name: Run Python and Swift tests
         run: make test
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build the Windows preview
+        run: cargo build --locked --manifest-path clients/Cargo.toml -p freefall-windows --bin skydiving
+      - name: Test client logic, protocol and hidden Win32 controls
+        run: cargo test --locked --manifest-path clients/Cargo.toml --workspace --lib --test spec --test session_fake --test writer_preview

@@ -9,6 +9,8 @@ runs/
 .scratch/
 .tools/
 clients/windows/packaging/out/
+ggml-*.bin
+Speech.exe
 .DS_Store
 *.egg-info/
 build/

@@ -91,3 +91,22 @@ def test_the_public_checks_run_on_every_push_to_main_and_every_pull_request():
     assert "  push:\n    branches: [main]" in on
     assert "  pull_request:" in on and "pull_request_target" not in text
     assert "permissions:\n  contents: read" in text
+
+
+def test_windows_source_preview_keeps_both_platforms_buildable():
+    for name in ("README.md", "README.zh-CN.md"):
+        first = "\n".join((ROOT / name).read_text().splitlines()[:15])
+        assert "Windows 11 x64" in first and "(clients/windows/README.md)" in first
+        assert "(docs/AGENT_START.md)" in first
+    for path in ("clients/core/Cargo.toml", "clients/core/fixtures/frame.jpg", "clients/windows/Cargo.toml",
+                 "clients/windows/src/bin/skydiving.rs", "clients/windows/speech/transcribe.cpp",
+                 "clients/Cargo.lock", "src/freefall/window_prompt.txt"):
+        assert (ROOT / path).is_file(), path
+    workflow = ROOT / "scripts/alpha/check.yml"
+    if not workflow.exists():
+        workflow = ROOT / ".github/workflows/check.yml"
+    text = workflow.read_text()
+    assert "runs-on: macos-latest" in text and "runs-on: windows-latest" in text
+    assert "cargo build --locked" in text and "--bin skydiving" in text
+    assert "cargo test --locked" in text and "--test writer_preview" in text
+    assert "FREEFALL_WINDOWS_E2E" not in text

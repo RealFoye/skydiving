@@ -2,7 +2,13 @@
 
 [中文](../README.zh-CN.md) · [English](../README.md)
 
-## 什么会离开电脑？
+## Windows 11 x64 · 源码预览
+
+[Windows 客户端](../clients/windows/README.md)的本地指令和可选普通话转写在本机运行。AI 写作请求发送写作要求。确认 AI 窗口任务后，所选模型会收到指令、可见控件名称、候选操作和本次步骤记录。显式选择附图还会发送目标窗口图像。名称、记录和图片可能暴露私人信息。云端模型可能收费。偏好保存在 `%LOCALAPPDATA%\Skydiving\writer.json`，选择记住的密钥保存在 Windows 凭据管理器。停止无法撤销已提交的操作。
+
+Local commands and optional Mandarin dictation run on the PC. AI writing shares the prompt. Approved AI window tasks share the request, visible control labels, eligible actions and task history with the chosen provider. Window images are opt-in. These inputs can contain sensitive information and incur charges. Preferences stay under LocalAppData. Saved keys use Windows Credential Manager. Stopping cannot undo submitted actions.
+
+## macOS · 什么会离开电脑？
 
 - 连接后，应用可以采集屏幕图像、窗口信息与辅助功能文字。按所选范围和模型，这些内容会交给本机服务处理，部分可能随请求发给模型提供方。优先选择单个应用，先关掉敏感内容。
 - 麦克风用于语音。普通话本机听写或本地 Whisper 可在本机转写，文字仍可能发给云模型。云端听写会发送音频，云端朗读会发送回复文字。实时模式可能持续传输声音和画面。安全检查和模型路由也可能涉及其他服务，请阅读共享说明中的接收方。

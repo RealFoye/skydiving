@@ -150,6 +150,11 @@
       "required": ["mode", "modes"],
       "additionalProperties": false,
       "properties": {
+        "lane_id": {"type": "string", "enum": ["1", "2", "3"]},
+        "lane_label": {"type": "string", "minLength": 1, "maxLength": 80},
+        "lane_color": {"type": "string", "enum": ["#245AD3", "#047568", "#8544B8"]},
+        "lane_group": {"type": "string", "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-4[0-9a-f]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$"},
+        "lane_window": {"type": "string", "pattern": "^[A-Za-z0-9.:_-]{1,128}$"},
         "client": {"type": "string", "maxLength": 128},
         "displays": {"type": "array", "items": {"$ref": "#/$defs/Display"}},
         "modes": {"type": "array", "items": {"enum": ["dry-run", "background", "drive", "guide"]}},
@@ -278,6 +283,7 @@
       "description": "Sent on change. With a target app, frontmost_app is the target's name or null: another app's name is never sent.",
       "type": "object", "required": ["held", "pointer"], "additionalProperties": false,
       "properties": {
+        "lane_paused": {"type": "boolean"},
         "held": {"type": "array", "items": {"type": "string"}},
         "frontmost_app": {"type": ["string", "null"]},
         "pointer": {"type": "object", "required": ["x", "y"], "additionalProperties": false,
@@ -364,6 +370,9 @@
       "x-events": ["session.created"], "x-direction": "brain-to-client", "x-swift": "SessionCreated",
       "type": "object", "required": ["session", "brain"], "additionalProperties": false,
       "properties": {
+        "lane_id": {"type": "string", "enum": ["1", "2", "3"]},
+        "lane_label": {"type": "string", "minLength": 1, "maxLength": 80},
+        "lane_color": {"type": "string", "enum": ["#245AD3", "#047568", "#8544B8"]},
         "session": {"type": "string"},
         "brain": {"type": "string"},
         "provider": {"type": ["string", "null"]},
@@ -387,6 +396,9 @@
       "x-events": ["computer.commands"], "x-direction": "brain-to-client", "x-swift": "CommandsEvent",
       "type": "object", "required": ["cmds"], "additionalProperties": false,
       "properties": {
+        "lane_id": {"type": "string", "enum": ["1", "2", "3"]},
+        "lane_label": {"type": "string", "minLength": 1, "maxLength": 80},
+        "lane_color": {"type": "string", "enum": ["#245AD3", "#047568", "#8544B8"]},
         "cmds": {"type": "array", "items": {"$ref": "#/$defs/WireCommand"}},
         "turn": {"type": "string"},
         "frame_seq": {"type": "integer", "minimum": 0}
@@ -430,6 +442,9 @@
       "description": "A client without UI answers from its policy; the default is deny. A timeout is a denial.",
       "type": "object", "required": ["confirm_id", "summary", "countdown_s"], "additionalProperties": false,
       "properties": {
+        "lane_id": {"type": "string", "enum": ["1", "2", "3"]},
+        "lane_label": {"type": "string", "minLength": 1, "maxLength": 80},
+        "lane_color": {"type": "string", "enum": ["#245AD3", "#047568", "#8544B8"]},
         "confirm_id": {"type": "string"},
         "cmd_id": {"type": ["string", "null"]},
         "operation": {"type": "string", "description": "Exact command line approved for this command ID, never evaluated as code."},
@@ -443,6 +458,9 @@
       "x-events": ["ink.draw"], "x-direction": "brain-to-client", "x-swift": "InkDraw",
       "type": "object", "required": ["shape", "params"], "additionalProperties": false,
       "properties": {
+        "lane_id": {"type": "string", "enum": ["1", "2", "3"]},
+        "lane_label": {"type": "string", "minLength": 1, "maxLength": 80},
+        "lane_color": {"type": "string", "enum": ["#245AD3", "#047568", "#8544B8"]},
         "shape": {"enum": ["circle", "rect", "arrow", "line", "text", "clear"]},
         "params": {"type": "object"},
         "color": {"type": "string"},
@@ -460,6 +478,9 @@
       "x-events": ["task.updated"], "x-direction": "brain-to-client", "x-swift": "TaskUpdated",
       "type": "object", "required": ["task_id", "state", "title"], "additionalProperties": false,
       "properties": {
+        "lane_id": {"type": "string", "enum": ["1", "2", "3"]},
+        "lane_label": {"type": "string", "minLength": 1, "maxLength": 80},
+        "lane_color": {"type": "string", "enum": ["#245AD3", "#047568", "#8544B8"]},
         "task_id": {"type": ["integer", "string"]},
         "state": {"enum": ["active", "queued", "done", "stopped"]},
         "title": {"type": "string"},

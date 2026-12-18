@@ -10,6 +10,7 @@ from .. import draw
 from ..act.quartz import DryRunBackend
 from ..act.executor import Executor, ExecResult
 from ..act.keys import KEY_CODES
+from ..brain.lanes import ALLOWED as LANE_VERBS
 from ..brain.loop import Brain
 from ..clock import ActionTiming
 from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Command, describe_command, parse_line
@@ -159,6 +160,8 @@ class WireGate(SafetyGate):
         return approved is True
 
     async def assess(self, cmd, *args, **kwargs):
+        if getattr(self.s, "lane", None) and (cmd.verb not in LANE_VERBS or cmd.pen_path):
+            return Verdict("deny", "parallel tasks require named controls")
         v = await super().assess(cmd, *args, **kwargs)
         targets = kwargs.get("targets", ())
         if self.delivery and cmd.verb == "press" and targets and all(search_field(el) for el in targets):
@@ -241,6 +244,9 @@ class WireSink(Executor):
 
     async def execute(self, cmd, frame):
         s = self.s
+        lane = getattr(s, "lane", None)
+        if lane and (s.mode != "background" or cmd.verb not in LANE_VERBS or cmd.pen_path):
+            return ExecResult(cmd, error="lane_command_refused")
         if self.scripted and not s.scripted_ok(s.mode):
             return ExecResult(cmd, error="dry_run_only")
         if s.mode == "guide" and cmd.verb not in GUIDE_VERBS:
@@ -319,7 +325,7 @@ class WireSink(Executor):
             frame_seq=frame.seq,
             mode=s.mode,
         )
-        if point := target(cmd, frame):
+        if not lane and (point := target(cmd, frame)):
             item["target"] = point
         if cmd.verb == "copy":
             # The picture is cut from the frame the model looked at, so it is
@@ -333,7 +339,7 @@ class WireSink(Executor):
                 return ExecResult(cmd, error="no element table")
             # The client resolves #N in this table and re-reads the element.
             item["element"] = dict(table=cmd.args["table"], n=cmd.args["el"])
-            if cmd.args.get("ax_only"):
+            if lane or cmd.args.get("ax_only"):
                 # The line took the gate's fast path: no click or keys at the
                 # element's centre if AX focus fails (ax_focus_failed).
                 item["ax_only"] = True

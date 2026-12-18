@@ -33,6 +33,12 @@ For screen tasks, Skydiving gives your chosen model the current screen and avail
 
 **Try a guided task.** Select **Show me** and ask “Where is the search field on this page?” Skydiving will try to point it out while you keep control of the mouse. To explore the interface without a key, start with the scripted Demo.
 
+## Work in several windows
+
+In Background on Mac, choose **Parallel tasks** in the floating bar or try “Look for picnic notes in Notes while checking next week in Calendar.” Assign two or three independent tasks to separate apps. Review the sharing scope before starting. Each numbered cursor is an indicator. Review every button press and fill. Pause or stop individual tasks, or press Esc twice to stop the group.
+
+Each selected app needs one eligible standard window. Parallel tasks use named controls without screen images, physical mouse or keyboard input. Keep dependent steps and transfers in a single sequential task. See [privacy and control](docs/PRIVACY.md) and the [parallel window protocol](protocol/parallel-windows.md).
+
 ## From a request to a draft
 
 ![Opening a WeChat draft from the floating bar to review the group and message](docs/media/walkthrough.gif)

@@ -138,6 +138,7 @@ extension AppState {
     /// Only an explicit user request can enter a local helper. They
     /// don't gain authority from a model, and cannot promote a simulated run.
     func localDenial(for app: String, continuing: Bool = false, afterWrite: Bool = false) -> String? {
+        guard laneBoard == nil else { return tr("请先关闭并行任务面板。", "Close the parallel tasks panel first.") }
         if writeLocked && !(continuing && afterWrite) { return tr("请先核对上次写入的结果。", "Check the previous write first.") }
         guard disclosureAccepted else { return tr("请先确认数据共享说明。", "Review data sharing first.") }
         guard effectiveMode == .background || (effectiveMode == .drive && driveConsent) else {

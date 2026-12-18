@@ -165,7 +165,7 @@ final class AppState: ObservableObject {
     @Published var mode: InputMode {
         didSet {
             defaults.set(mode.rawValue, forKey: "mode")
-            if mode != oldValue { awaitingTaskStart = false; wordTarget = nil; cancelLocalAction(); cancelDictation() }
+            if mode != oldValue { laneBoard?.stopAll(); awaitingTaskStart = false; wordTarget = nil; cancelLocalAction(); cancelDictation() }
             if mode != oldValue, let active = session {
                 active.close()
                 session = nil
@@ -176,15 +176,30 @@ final class AppState: ObservableObject {
             }
         }
     }
-    @Published var brainURL: String { didSet { defaults.set(brainURL, forKey: "brainURL") } }
-    @Published var provider: String { didSet { defaults.set(provider, forKey: "provider") } }
-    @Published var model: String { didSet { defaults.set(model, forKey: "model") } }
+    @Published var brainURL: String {
+        didSet {
+            if brainURL != oldValue { laneBoard?.stopAll() }
+            defaults.set(brainURL, forKey: "brainURL")
+        }
+    }
+    @Published var provider: String {
+        didSet {
+            if provider != oldValue { laneBoard?.stopAll() }
+            defaults.set(provider, forKey: "provider")
+        }
+    }
+    @Published var model: String {
+        didSet {
+            if model != oldValue { laneBoard?.stopAll() }
+            defaults.set(model, forKey: "model")
+        }
+    }
     @Published var driveConsent: Bool { didSet { defaults.set(driveConsent, forKey: "driveConsent"); if !driveConsent && mode == .drive { mode = .background } } }
     /// Only an explicit choice in the new risk dialog opts in. Never inherit
     /// the old confirmRisky=false flag from an earlier build.
     @Published private(set) var confirmRisky = true
     var canChangeConfirmation: Bool {
-        !listening && !transcribing && !live && overlay.model.confirm == nil &&
+        laneBoard == nil && !listening && !transcribing && !live && overlay.model.confirm == nil &&
             pendingText.isEmpty && TaskBook.activeIndex(session: brainSession, in: tasks) == nil
             && demo != .running && !localBusy
     }
@@ -223,6 +238,15 @@ final class AppState: ObservableObject {
         }
     }
     var barChanged: (() -> Void)?
+    @Published var laneBoard: LaneBoard?
+    var presentLanes: () -> Void = {}
+    var laneActivityChanged: () -> Void = {}
+    @Published var showLaneCursors = true {
+        didSet {
+            defaults.set(showLaneCursors, forKey: "showLaneCursors")
+            overlay.model.showLaneCursors = showLaneCursors
+        }
+    }
     @Published var chatDraft: ChatDraft? {
         didSet {
             if oldValue?.recipient != chatDraft?.recipient || oldValue?.kind != chatDraft?.kind || oldValue?.channel != chatDraft?.channel {
@@ -312,7 +336,10 @@ final class AppState: ObservableObject {
     /// the model to a company not in it asks again before any frame or audio
     /// goes there.
     @Published var consent: Disclosure.Consent {
-        didSet { defaults.set(consent.stored, forKey: "disclosureRecipients") }
+        didSet {
+            if consent != oldValue { laneBoard?.stopAll() }
+            defaults.set(consent.stored, forKey: "disclosureRecipients")
+        }
     }
     /// Live was asked for, but its company is not accepted yet: the
     /// disclosure names it, and accepting turns Live on.
@@ -549,6 +576,7 @@ final class AppState: ObservableObject {
         let storedCountdown = d.object(forKey: "countdown") as? Int ?? 3
         countdown = min(10, max(1, storedCountdown))
         showBuddy = d.object(forKey: "showBuddy") as? Bool ?? true
+        showLaneCursors = d.object(forKey: "showLaneCursors") as? Bool ?? true
         speed = d.object(forKey: "speed") as? Double ?? 0.5
         letModelSeeFreefall = d.bool(forKey: "seeFreefall")
         drawingOn = d.object(forKey: "drawingOn") as? Bool ?? true
@@ -599,6 +627,7 @@ final class AppState: ObservableObject {
         overlay.model.automaticCursor = true
         overlay.model.followPointer = false
         overlay.model.visible = showBuddy
+        overlay.model.showLaneCursors = showLaneCursors
         overlay.model.statusInBar = showFloatingBar
         overlay.model.onFeedback = { [weak self] state, text in
             guard let self else { return }
@@ -683,7 +712,8 @@ final class AppState: ObservableObject {
     var sharedApp: String? { privateApp.isEmpty ? nil : privateApp }
 
     var menuBarActivity: MenuBarActivity {
-        MenuBarActivity(label: status == .connected ? label : .idle, microphoneOpen: listening || live)
+        MenuBarActivity(label: laneBoard?.busy == true ? .working : (status == .connected ? label : .idle),
+                        microphoneOpen: listening || live)
     }
 
     /// The streaming indicator line, while connected.
@@ -704,6 +734,7 @@ final class AppState: ObservableObject {
     /// A capture change takes effect on a fresh session.
     func captureChanged(_ changed: Bool) {
         guard changed else { return }
+        laneBoard?.stopAll()
         wordTarget = nil
         cancelLocalAction()
         guard session != nil else { return }
@@ -716,6 +747,7 @@ final class AppState: ObservableObject {
         consent.accept(shownRecipients)
         needsDisclosure = false
         wantsLive = false
+        if laneBoard != nil { presentLanes(); return }
         if liveWanted {
             setLive(true)  // connects too when needed
         } else if wanted || !pendingText.isEmpty || demo == .running {
@@ -767,8 +799,40 @@ final class AppState: ObservableObject {
 
     private var connectionAttempt = UUID()
 
+    /// Wipe the ordinary connection before showing any parallel goals.
+    /// Its capture preferences, history and physical inputs stay separate.
+    func openLanes(goals: [String] = []) {
+        if laneBoard != nil { presentLanes(); return }
+        guard canOpenLanes else {
+            let reason = tr("请先结束当前任务，选择后台模式和非演示模型。", "Finish the current task and select Background with a non-demo model.")
+            floatingNotice = .failure(reason)
+            voiceFeedback = reason
+            return
+        }
+        connectionAttempt = UUID()
+        session?.close()
+        session = nil
+        brainSession = nil
+        status = .off
+        label = .idle
+        floatingNotice = nil
+        voiceFeedback = nil
+        overlay.model.bubble = nil
+        overlay.model.set(state: .idle)
+        overlay.setVisibleToCapture(false)
+        let board = LaneBoard(goals: goals)
+        laneBoard = board
+        board.changed = { [weak self, weak board] in
+            guard let self, self.laneBoard === board else { return }
+            self.objectWillChange.send()
+            self.laneActivityChanged()
+        }
+        presentLanes()
+    }
+
     /// Start the local brain if needed (and allowed), then open the session.
     func connect() {
+        guard laneBoard == nil else { return }
         awaitingTaskStart = false
         if writingSent { writingUnavailable() }
         cancelDictation()
@@ -839,6 +903,7 @@ final class AppState: ObservableObject {
 
     /// A key or the model changed: restart the brain we started so it picks them up.
     func brainSettingsChanged() {
+        laneBoard?.stopAll()
         cancelLocalAction()
         cancelDictation()
         switch BrainLaunch.settingsChange(brainRunning: brain.running, sessionOpen: session != nil) {
@@ -887,6 +952,7 @@ final class AppState: ObservableObject {
     }
 
     func openSession(at url: URL) {
+        guard laneBoard == nil else { return }
         session?.close()
         var cfg = SessionConfig()
         cfg.brainURL = url
@@ -1016,7 +1082,7 @@ final class AppState: ObservableObject {
     /// (origin "model") and it never becomes a remembered task or preference.
     func ask(_ text: String, replay: Bool = false, preserveDraft: Bool = false, pointer: ClientState.Point? = nil) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty, !localBusy else { return }
+        guard !t.isEmpty, !localBusy, laneBoard == nil else { return }
         if dictationID != nil { cancelDictation() }
         if !replay && forcedMode == nil && !live && !writeLocked &&
             (pendingCorrection != nil || activeDesktopTask || (!pendingText.isEmpty && Self.explicitCorrection(t))) {
@@ -1037,6 +1103,11 @@ final class AppState: ObservableObject {
         floatingNotice = nil
         lastDocument = nil
         if !preserveDraft { voiceFeedback = nil }
+        if !replay, forcedMode == nil, !live, effectiveMode == .background, let goals = LanePlan.allocation(t) {
+            openLanes(goals: goals)
+            if laneBoard != nil, !preserveDraft { draft = "" }
+            return
+        }
         if !replay && forcedMode == nil && routeDraft(t) {
             reviewInput = preserveDraft ? t : nil
             if !preserveDraft { draft = "" }
@@ -1074,6 +1145,7 @@ final class AppState: ObservableObject {
     /// A safe first run: a dry-run session (nothing is posted to any app) with
     /// the picked model, or the scripted Demo model when no key is set.
     func runDemo() {
+        guard laneBoard == nil else { return }
         if let missing = missingKey {
             demo = .failed(missing + tr("也可返回选择演示模型。", " Or go back and pick the Demo model."))
             return
@@ -1094,6 +1166,7 @@ final class AppState: ObservableObject {
     static let instantDemoText = "scroll down"
 
     func runInstantDemo() {
+        guard laneBoard == nil else { return }
         demo = .running
         demoInstant = true
         demoSaid = ""
@@ -1117,6 +1190,7 @@ final class AppState: ObservableObject {
     }
 
     func stop() {
+        laneBoard?.stopAll()
         awaitingTaskStart = false
         pendingCorrection = nil
         workflowStatus = nil
@@ -1132,7 +1206,7 @@ final class AppState: ObservableObject {
     /// Live on: the mic streams continuously to the live model, which watches
     /// the screen and acts through the same safety gate and modes.
     func setLive(_ on: Bool) {
-        if on == live || (on && (localBusy || writeLocked)) { return }
+        if on == live || (on && (localBusy || writeLocked || laneBoard != nil)) { return }
         if !on { wantsLive = false; endLive(notify: true); return }
         // Live streams the mic to its model: refused while the voice stays on
         // this Mac (the brain refuses it too), before asking for any consent.
@@ -1203,7 +1277,7 @@ final class AppState: ObservableObject {
     /// current mode (Dry run only shows it). The popover closes first so
     /// focus goes back to that app.
     func insertAnswer(after delay: TimeInterval = 0.35) {
-        guard let answer else { return }
+        guard laneBoard == nil, let answer else { return }
         guard let session, status == .connected else {
             answerNote = tr("未连接模型服务。", "Not connected to the brain.")
             return

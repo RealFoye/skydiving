@@ -35,6 +35,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// The menu-bar icon and shortcut share the same centred window.
     var commandPanel: NSPanel?
     var floatingBar: NSPanel?
+    var lanePanel: NSPanel?
     var captionPanel: CaptionPanel?
     var captionEscape: [Any] = []
     private var indicatorObserver: AnyCancellable?
@@ -94,6 +95,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         state.showDisclosure = { [weak self] in
             guard let self, self.windows["onboarding"]?.isVisible != true else { return }
+            self.lanePanel?.orderOut(nil)
             self.show("disclosure")
         }
 
@@ -101,6 +103,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         state.shortcutsChanged = { [weak self] in self?.registerShortcuts() }
         state.barChanged = { [weak self] in self?.refreshBar(); self?.positionCaption() }
         state.captionChanged = { [weak self] in self?.refreshCaption() }
+        state.presentLanes = { [weak self] in self?.showLanePanel() }
+        state.laneActivityChanged = { [weak self] in
+            guard let self else { return }
+            self.refreshIndicator()
+            if self.state.laneBoard?.needsReview == true { self.lanePanel?.orderFrontRegardless() }
+        }
         refreshBar()
         state.shortcutRecording = { [weak self] recording in
             guard let self else { return }
@@ -149,6 +157,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func openCommandBox() {
+        if state.laneBoard != nil { showLanePanel(); return }
         guard state.onboarded else { show("onboarding"); return }
         let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
         NSApp.activate(ignoringOtherApps: true)
@@ -235,6 +244,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ n: Notification) {
+        state.laneBoard?.stopAll()
         state.cancelPlanLogin()
         state.cancelLocalAction()
         state.cancelDictation()
@@ -254,7 +264,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         b.title = ""
         b.imagePosition = .imageOnly
         let help = tr("按住 \(state.companion.talk.display) 说话", "Hold \(state.companion.talk.display) to talk")
-        b.toolTip = state.status == .connected ? help + " · " + state.sendingText : help
+        if let board = state.laneBoard {
+            b.toolTip = tr("并行任务", "Parallel tasks") + " · " + board.notice
+        } else {
+            b.toolTip = state.status == .connected ? help + " · " + state.sendingText : help
+        }
         b.setAccessibilityLabel("Skydiving\(word). " + (b.toolTip ?? ""))
     }
 

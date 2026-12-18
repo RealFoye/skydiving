@@ -834,6 +834,45 @@ public final class Executor {
         }
     }
 
+    /// A parallel lane never goes through execute(), executeElement() or
+    /// typeIntoElement(). Those paths may change focus or fall back to events.
+    /// Called only on the lane's AX queue. Once an AX call has begun a timeout
+    /// is an uncertain result and the lane must end without retry.
+    func executeLane(_ wire: WireCommand, action: Command, entry: ElementEntry<AXNode>, window: LaneWindow,
+                     approved: LaneWindow.Check?, binding: ConfirmBindingGuard, permitted: () -> Bool) -> ExecOutcome {
+        func fail(_ reason: String) -> ExecOutcome { ExecOutcome(ok: false, error: reason, via: "none") }
+        guard mode == .background, targetApp == window.identity.app, held.isEmpty, permitted(),
+              let fresh = window.check(entry, action: action) else { return fail("stale_target") }
+        if case .pointElement = action {
+            guard permitted() else { return fail("stale_target") }
+            return ExecOutcome(ok: true, via: "overlay", postedAt: clock.now(), cursor: fresh.center)
+        }
+        var gate = binding
+        guard wire.ax_only == true, let approved, approved.sameFocus(as: fresh), gate.hasApproval(for: wire.cmd_id),
+              gate.verifyAndConsume(cmdID: wire.cmd_id, current: fresh.context,
+                                    operation: wire.line, table: wire.element?.table) == nil else { return fail("confirm_stale") }
+        let node = entry.ref
+        let started = clock.now()
+        let result: AXError
+        let via: String
+        switch action {
+        case .pressElement:
+            guard !node.isSecure, permitted() else { return fail("stale_target") }
+            result = AXUIElementPerformAction(node.element, kAXPressAction as CFString)
+            via = "ax-press"
+        case .typeElement(_, let text):
+            guard !node.isSecure, node.characterCount == 0, permitted() else { return fail("stale_target") }
+            result = AXUIElementSetAttributeValue(node.element, kAXValueAttribute as CFString, text as CFString)
+            via = "ax-value"
+            guard result == .success, permitted(), !node.isSecure, node.characterCount == text.utf16.count else {
+                return fail("unverified")
+            }
+        default: return fail("mode_unavailable")
+        }
+        guard result == .success else { return fail("unverified") }
+        return ExecOutcome(ok: true, via: via, postedAt: started, cursor: fresh.center)
+    }
+
     // MARK: - Stop
 
     /// Release every held key and button. Returns the names released

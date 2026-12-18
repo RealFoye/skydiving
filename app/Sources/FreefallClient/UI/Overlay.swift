@@ -97,6 +97,17 @@ struct OverlayRootView: View {
                         .allowsHitTesting(false)
                 }
             }
+            if model.visible && model.showLaneCursors {
+                ForEach(model.laneCursors.values.sorted(by: { $0.id < $1.id })) { lane in
+                    let position = local(lane.point(at: pose.time))
+                    if CGRect(origin: .zero, size: size).contains(position) {
+                        LanePointer(lane: lane, tip: position, size: size)
+                            .opacity(lane.opacity(at: pose.time))
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
+                }
+            }
             if model.showsPill && onThisScreen {
                 // Keep the entire approval card, including its buttons, on this display.
                 let halfWidth: CGFloat = model.confirm == nil ? 155 : 195
@@ -121,6 +132,37 @@ struct OverlayRootView: View {
             }
         }
         .accessibilityHidden(model.confirm == nil && model.state == .idle)
+    }
+}
+
+/// The target is in global Quartz points. Clamp the capsule independently
+/// of the tip so a window against a display edge still has a readable label.
+private struct LanePointer: View {
+    let lane: BuddyModel.LaneCursor
+    let tip: CGPoint
+    let size: CGSize
+
+    var body: some View {
+        let tint = Color(nsColor: NSColor(hex: lane.colour))
+        let x = min(size.width - 72, max(72, tip.x + 66))
+        let y = tip.y + 42 < size.height ? tip.y + 32 : tip.y - 19
+        ZStack(alignment: .topLeading) {
+            Image(systemName: "cursorarrow")
+                .font(.system(size: 21, weight: .bold)).foregroundStyle(tint)
+                .shadow(color: .white, radius: 1.2).shadow(color: .black.opacity(0.3), radius: 1)
+                .position(x: tip.x + 7, y: tip.y + 10)
+            HStack(spacing: 5) {
+                Text(lane.id).font(.system(size: 11, weight: .bold, design: .rounded))
+                    .frame(width: 16, height: 16).foregroundStyle(tint).background(.white, in: Circle())
+                Text(lane.label).font(.system(size: 11, weight: .semibold)).foregroundStyle(.white)
+                    .lineLimit(1).frame(maxWidth: 94, alignment: .leading)
+            }
+            .padding(.leading, 4).padding(.trailing, 9).padding(.vertical, 4)
+            .background(tint, in: Capsule()).overlay(Capsule().strokeBorder(.white.opacity(0.8)))
+            .shadow(color: .black.opacity(0.18), radius: 3, y: 1)
+            .position(x: x, y: y)
+        }
+        .frame(width: size.width, height: size.height)
     }
 }
 

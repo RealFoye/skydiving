@@ -333,6 +333,12 @@ public final class ClientSession {
         connection.close()
     }
 
+    /// Called only after validating the echo of a lane's identity. Lanes
+    /// bypass normal capture, state polling, speech and foreground dispatch.
+    func acceptLane(_ created: SessionCreated) {
+        sessionID = created.session
+    }
+
     func opened() {
         let displays = Displays.all().map(Displays.info)
         let create = SessionCreate(displays: displays, mode: config.mode, inputBackend: executor.inputBackend, targetApp: config.targetApp,
@@ -866,6 +872,8 @@ public final class ClientSession {
     // MARK: - Incoming
 
     func handle(_ env: Envelope) {
+        // A lane can never inherit this session's real keyboard or mouse.
+        guard !LaneIdentity.tagged(env.data) else { return }
         if stopped {
             switch env.type {
             case EventType.commands, EventType.confirmRequest, EventType.inkDraw, EventType.say, EventType.axQuery:

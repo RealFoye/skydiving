@@ -164,6 +164,7 @@ class Session:
     def __init__(self, cfg, ws=None):
         self.ws = ws
         self.local = ws is None
+        self.lane = self.coordinator = None
         self.cfg = cfg
         self.id = "s_" + uuid.uuid4().hex
         self.clock = SessionClock()
@@ -253,6 +254,10 @@ class Session:
             self.telemetry = Telemetry(cfg.runs_dir, self.clock, session_id=self.id)
 
     async def emit(self, kind, **data):
+        if self.lane is not None:
+            from ..brain.lanes import TAGGED
+            if kind in TAGGED:
+                data.update(self.lane.tags)
         if self.ws is not None:
             await self.ws.send(
                 json.dumps(
@@ -281,6 +286,9 @@ class Session:
             await self.emit("computer.label.updated", label=value)
 
     async def request(self, key, kind, timeout, **data):
+        if (kind in ("confirm.request", "computer.commands") and self.coordinator
+                and not self.coordinator.claim(self)):
+            return False if kind == "confirm.request" else {"ok": False, "error": "desktop_busy"}
         future = self.pending[key] = asyncio.get_running_loop().create_future()
         try:
             await self.emit(kind, **data)
@@ -310,6 +318,8 @@ class Session:
         return mode in ("dry-run", "guide") or (mode == "background" and bool(self.target_app) and not self.local)
 
     async def create(self, data):
+        if not self.lane and any(k.startswith("lane_") for k in data):
+            raise ValueError("lane needs a dedicated connection")
         modes = data.get("modes", [])
         displays = data.get("displays", [])
         if not isinstance(modes, list) or not isinstance(displays, list):
@@ -512,6 +522,8 @@ class Session:
         d = event["data"]
         if not isinstance(d, dict):
             raise ValueError("invalid event data")
+        if any(k.startswith("lane_") and (k != "lane_paused" or not self.lane) for k in d):
+            raise ValueError("invalid lane metadata")
         match event["type"]:
             case "media.frame.meta":
                 if type(d["seq"]) is not int or (
@@ -824,7 +836,7 @@ class Session:
         # Instant commands ("scroll down", "next tab", ...) run without a model.
         # A task re-activated from the list or sent to a named provider is
         # always planned by the model.
-        if key is None and provider is None and not compound(text):
+        if self.lane is None and key is None and provider is None and not compound(text):
             intent = instant.match(text, last_scroll=self.last_scroll, now=self.clock.now(), platform=self.platform)
             if intent is not None:
                 return self.start_instant(text, intent, mode, decider, user=user)

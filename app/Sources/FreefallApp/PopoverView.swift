@@ -226,6 +226,19 @@ struct PopoverView: View {
                     .accessibilityAddTraits(selected ? .isSelected : [])
                     .help(locked ? tr("先在“隐私与确认”中允许接管", "Enable Take over in Privacy & confirmation first") : mode.note)
                 }
+                if !isStatic {
+                    Button {
+                        let text = state.draft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let goals = LanePlan.split(text) ?? [text, ""]
+                        state.openLanes(goals: goals)
+                        if state.laneBoard != nil { state.draft = ""; dismiss() }
+                    } label: {
+                        Label(tr("并行", "Parallel"), systemImage: "square.grid.2x2")
+                            .font(T.label).padding(.bottom, 11).foregroundStyle(OB.accentText)
+                    }
+                    .buttonStyle(.plain).disabled(!state.canOpenLanes)
+                    .help(tr("后台模式下，为不同应用各分配一项独立任务。", "In Background, assign an independent task to each app."))
+                }
                 Spacer(minLength: 4)
                 Button(action: openSettings) {
                     Text(state.modelDisplay).font(OB.mono(11.5)).foregroundStyle(OB.ink2)

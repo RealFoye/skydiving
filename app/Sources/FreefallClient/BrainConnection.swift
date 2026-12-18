@@ -17,6 +17,14 @@ public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
 
     public init(url: URL) { self.url = url }
 
+    // One connection per lane. A URLSession retains its delegate until
+    // invalidated, even after its last WebSocket task has closed.
+    private var singleUse = false
+    func connectLane() {
+        singleUse = true
+        connect()
+    }
+
     public func connect() {
         let t = session.webSocketTask(with: url)
         t.maximumMessageSize = 16 << 20
@@ -27,6 +35,7 @@ public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
 
     public func close() {
         task?.cancel(with: .normalClosure, reason: nil)
+        if singleUse { session.finishTasksAndInvalidate() }
         isOpen = false
     }
 

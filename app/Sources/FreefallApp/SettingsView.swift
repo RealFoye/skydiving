@@ -166,6 +166,8 @@ struct SettingsView: View {
                     }
                     Text(tr("稳妥模式会在每步操作后等待画面稳定。", "Careful waits for the screen to settle after every step.")).font(T.callout).foregroundStyle(P.ink2)
                 }
+                Toggle(tr("并行任务中显示带编号的彩色光标", "Show numbered, colour-coded cursors for parallel tasks"), isOn: $state.showLaneCursors)
+                    .disabled(!state.showBuddy)
                 Toggle(tr("操作或指引时显示助手光标", "Show the assistant cursor for actions and guidance"), isOn: $state.showBuddy)
                 Text(tr("空闲、听写和思考时隐藏，任务结束后自动收起。", "Hidden while idle, listening or thinking. Disappears when the task ends."))
                     .font(T.callout).foregroundStyle(P.ink2)

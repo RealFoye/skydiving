@@ -20,6 +20,7 @@ from pathlib import Path
 from websockets.asyncio.server import serve as listen
 from websockets.exceptions import ConnectionClosed, InvalidMessage, InvalidUpgrade
 
+from ..brain.lanes import Lane, LaneCoordinator
 from .dispatch import DryRunOnly
 from .session import Session
 
@@ -46,6 +47,7 @@ class Hub:
         self.cfg = cfg
         self.session_factory = session_factory
         self.sessions = set()
+        self.lanes = LaneCoordinator()
 
     async def websocket(self, ws):
         if ws.request.path == "/v1/window":
@@ -55,7 +57,7 @@ class Hub:
         if ws.request.path != "/v1/session":
             await ws.close(1008, "expected /v1/session")
             return
-        s = self.session_factory(self.cfg, ws)
+        s = None
         try:
             raw = await asyncio.wait_for(ws.recv(), 10)
             if not isinstance(raw, str):
@@ -65,6 +67,21 @@ class Hub:
                 raise ValueError
             if first["type"] != "session.create":
                 raise ValueError
+            lane = Lane.parse(first["data"])
+            if lane and self.session_factory is Session:
+                from dataclasses import replace
+
+                from .window_session import WindowSession
+
+                cfg = replace(self.cfg, data_dir="", app_notes=False, experience_paths=False,
+                              pointer="", log_sessions=False)
+                s = WindowSession(cfg, ws, factory=None, pictures=False)
+            else:
+                s = self.session_factory(self.cfg, ws)
+            s.coordinator = self.lanes
+            if lane:
+                self.lanes.reserve(s, lane)
+                s.lane = lane
             await s.create(first["data"])
             self.sessions.add(s)
             async for msg in ws:
@@ -83,6 +100,10 @@ class Hub:
                     struct.error,
                     OSError,
                 ):
+                    if s.lane:
+                        await s.stop(False)
+                        await ws.close(1008, "invalid lane event")
+                        break
                     await s.emit(
                         "error",
                         code="bad_event",
@@ -93,8 +114,12 @@ class Hub:
         except ConnectionClosed:
             pass
         finally:
-            self.sessions.discard(s)
-            await s.close()
+            if s is not None:
+                self.sessions.discard(s)
+                try:
+                    await s.close()
+                finally:
+                    self.lanes.release(s)
 
     async def control(self, reader, writer, *, token=None):
         try:
@@ -105,6 +130,8 @@ class Hub:
                     raise ValueError("unauthorized")
             if not self.sessions:
                 result = {"offline": True}
+            elif any(getattr(s, "lane", None) for s in self.sessions):
+                raise ValueError("MCP is unavailable during parallel tasks")
             elif len(self.sessions) > 1:
                 raise ValueError("connect only one app for MCP control")
             else:

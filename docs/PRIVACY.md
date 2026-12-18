@@ -49,6 +49,16 @@ Enabled memory, verified semantic shortcuts (`~/.skydiving/verified-paths.json`,
 
 Press Esc twice to stop actions. Quit the app to end sharing. A separately started service has its own lifecycle. Reducing optional prompts applies only to ordinary named fields. Detected high-risk actions, transfers between steps and pointer clicks or drags still require approval. Secure inputs are blocked. Supervise execution. The WeChat and QQ shortcuts require a separate recipient and message review. Draft requests only fill a draft. General controls depend on the app and model. Check the destination before retrying.
 
+## Mac 并行任务 · Parallel tasks on Mac
+
+开始前核对分配页上的应用、窗口和服务地址。每条任务独立发送任务文字、应用名称和该窗口的可访问控件信息（包括名称、标识、帮助、位置和尺寸）。这些文字可能含私人信息。所选模型可能按每路分别计费。窗口标题仅在本机用于选窗与核对。连接还向服务传递临时编号、颜色、组标识和进程窗口标识。原始窗口与组标识不转给模型。每路禁用图像、录音、记忆、应用笔记、MCP 和实体输入。任何操作前关闭敏感窗口。
+
+任务互不共享审批或结果。用户须核对每次按下或填入。应用按钮可能触发外部操作。已递交的系统调用无法撤销。填写后只能核对字符数，遇到不确定结果请人工核对，切勿重复提交。
+
+Check the applications, windows and service address before starting. Each connection shares the task, app name and accessible control metadata such as labels, identifiers, help, location and size. Labels can be private. Each model request can incur charges. The selected window title stays local to selection and review. The service also receives an ephemeral slot, color, group and process/window identity. Group and window keys stay out of model prompts. Each lane disables images, audio, memory, app notes, MCP and physical input. Close sensitive windows first.
+
+Approvals and results stay separate. Review every press and fill. A button can have external effects. Stopping cannot undo a submitted OS call. Fills can only check the character count. Verify uncertain outcomes before trying again.
+
 ## 本机位置 · Local storage
 
 | 位置 / Location | 用途 / Contents |

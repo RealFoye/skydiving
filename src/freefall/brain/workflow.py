@@ -1,4 +1,4 @@
-"""One user request, many dependent steps, at most one desktop operator.
+"""Ordered dependencies and at most one operator per authorized window.
 
 A model can partition the user's words; it cannot introduce new executable
 instructions. Analysis never gets an executor. Intermediate data is ephemeral.
@@ -9,10 +9,11 @@ import asyncio
 import json
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from ..types import Message
 from ..safety.delivery import Delivery
+from .lanes import Lane
 from .loop import RunResult
 
 MAX_STEPS = 8
@@ -53,6 +54,7 @@ class Step:
     text: str
     kind: str
     needs: tuple[int, ...]
+    lane: Lane | None = None  # assigned locally, never from the plan
 
 
 def native_drawing(text):
@@ -131,16 +133,18 @@ async def schedule(steps, perform, progress=None):
     running = {}
     results = {}
     barriers = {}
-    last_action, reads = 0, []
+    # Only disjoint, explicitly bound windows may overlap mutations. An
+    # unbound step (including Drive and pen work) fences all windows. Keeping
+    # every pair is cheap for MAX_STEPS and handles interleaved reads.
     for i, step in enumerate(steps, 1):
         waits = set(step.needs)
-        if step.kind != "think" and last_action:
-            waits.add(last_action)
-        if step.kind == "act":
-            waits.update(reads)
-            last_action, reads = i, []
-        elif step.kind == "read":
-            reads.append(i)
+        if step.kind != "think":
+            for j, prior in enumerate(steps[:i - 1], 1):
+                if prior.kind == "think" or "act" not in (prior.kind, step.kind):
+                    continue
+                if (step.lane is None or prior.lane is None or step.lane.key == prior.lane.key
+                        or step.lane.group != prior.lane.group):
+                    waits.add(j)
         barriers[i] = waits
     # A short independent leaf should not occupy the last slot while a
     # whole chain waits. Prefer the longest remaining path, then a
@@ -212,6 +216,8 @@ async def run_workflow(session, brain, task, provider_for_step, action_brain, *,
     if not valid():
         return RunResult("stopped")
     steps = parse_steps(text, plan)
+    if lane := getattr(session, "lane", None):
+        steps = [replace(step, lane=lane) for step in steps]
     if not steps:
         # No actions have been submitted. Only the original request can run.
         return await timed("fallback", 0, brain.run(text))

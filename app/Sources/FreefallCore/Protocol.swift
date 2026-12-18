@@ -106,6 +106,15 @@ public enum InputMode: String, Codable, CaseIterable, Sendable {
 }
 
 public struct SessionCreate: Codable, Equatable, Sendable {
+    /// Parallel sessions negotiate a single AX window before sharing controls.
+    public var platform: String?
+    public var app_notes: Bool?
+    public var drive_consent: Bool?
+    public var lane_id: String?
+    public var lane_label: String?
+    public var lane_color: String?
+    public var lane_group: String?
+    public var lane_window: String?
     public var client: String
     public var displays: [DisplayInfo]
     public var modes: [String]
@@ -450,6 +459,7 @@ public struct ClientState: Codable, Equatable, Sendable {
         /// cmd_id of the last command the client had run when it read this focus.
         public var after_cmd: String?
     }
+    public var lane_paused: Bool?
     public var held: [String]
     public var frontmost_app: String?
     public var pointer: Point
@@ -493,6 +503,9 @@ public struct FrameMeta: Codable, Equatable, Sendable {
 // MARK: - Typed payloads (brain -> client)
 
 public struct SessionCreated: Codable, Equatable, Sendable {
+    public var lane_id: String?
+    public var lane_label: String?
+    public var lane_color: String?
     public var session: String
     public var brain: String?
     public var provider: String?
@@ -572,6 +585,9 @@ public struct WireCommand: Codable, Equatable, Sendable {
 }
 
 public struct CommandsEvent: Codable, Equatable, Sendable {
+    public var lane_id: String?
+    public var lane_label: String?
+    public var lane_color: String?
     public var cmds: [WireCommand]
     public var turn: String?
     public var frame_seq: UInt32?
@@ -590,6 +606,9 @@ public struct SafetyEvent: Codable, Equatable, Sendable {
 }
 
 public struct ConfirmRequest: Codable, Equatable, Sendable {
+    public var lane_id: String?
+    public var lane_label: String?
+    public var lane_color: String?
     public var confirm_id: String
     public var cmd_id: String?
     public var operation: String?
@@ -605,6 +624,9 @@ public struct ConfirmRequest: Codable, Equatable, Sendable {
 }
 
 public struct InkDraw: Codable, Equatable, Sendable {
+    public var lane_id: String?
+    public var lane_label: String?
+    public var lane_color: String?
     public var shape: String  // circle | rect | arrow | line | text | clear
     public var params: JSONValue
     public var color: String?
@@ -620,6 +642,9 @@ public struct InkDraw: Codable, Equatable, Sendable {
 public struct SayEvent: Codable, Equatable, Sendable { public var text: String }
 
 public struct TaskUpdated: Codable, Equatable, Sendable {
+    public var lane_id: String?
+    public var lane_label: String?
+    public var lane_color: String?
     public var task_id: String
     public var state: String
     public var title: String
@@ -645,6 +670,9 @@ public struct TaskUpdated: Codable, Equatable, Sendable {
         } else {
             task_id = String(try c.decode(Int.self, forKey: .task_id))
         }
+        lane_id = try c.decodeIfPresent(String.self, forKey: .lane_id)
+        lane_label = try c.decodeIfPresent(String.self, forKey: .lane_label)
+        lane_color = try c.decodeIfPresent(String.self, forKey: .lane_color)
         state = try c.decode(String.self, forKey: .state)
         title = (try? c.decode(String.self, forKey: .title)) ?? ""
         if let list = try? c.decode([String].self, forKey: .notes) {

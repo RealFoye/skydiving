@@ -8,6 +8,42 @@ import SwiftUI
 /// confirmation pill, ink). Positions are Quartz global points. Advanced at
 /// 60 Hz by `OverlayController`; views read `pose` and the published fields.
 public final class BuddyModel: ObservableObject {
+    public struct LaneCursor: Identifiable, Equatable {
+        public let id: String
+        public let label: String
+        public let colour: UInt32
+        let target: CGPoint
+        let flight: Flight?
+        var fading: Double?
+
+        func point(at time: Double) -> CGPoint {
+            guard let flight else { return target }
+            return flight.pose(at: time).point
+        }
+        func opacity(at time: Double) -> Double {
+            guard let fading else { return 1 }
+            return min(1, max(0, 1 - (time - fading) / 0.18))
+        }
+    }
+
+    @Published public private(set) var laneCursors: [String: LaneCursor] = [:]
+    @Published public var showLaneCursors = true
+
+    public func moveLane(_ lane: LaneIdentity, to point: CGPoint) {
+        let t = Self.now
+        let start = laneCursors[lane.id]?.point(at: t) ?? point
+        let flight = start == point || Theme.Motion.reduce ? nil : Flight.plan(from: start, to: point, at: t)
+        laneCursors[lane.id] = LaneCursor(id: lane.id, label: lane.window.app, colour: lane.colour,
+                                          target: point, flight: flight)
+    }
+
+    public func hideLane(_ id: String, fade: Bool = false) {
+        if fade && !Theme.Motion.reduce { laneCursors[id]?.fading = Self.now }
+        else { laneCursors[id] = nil }
+    }
+
+    public func clearLanes() { laneCursors.removeAll() }
+
     public struct Pose: Equatable {
         public var tip: CGPoint = .zero
         public var tilt: Double = 0
@@ -368,6 +404,7 @@ public final class BuddyModel: ObservableObject {
         } else {
             p.shake = 0
         }
+        for (id, cursor) in laneCursors where cursor.opacity(at: t) <= 0 { laneCursors[id] = nil }
         if let r = stateReset, t > r { stateReset = nil; set(state: .idle, text: "") }
         if let b = bubble, b.expired(at: t) { bubble = nil }
         if let c = confirm, c.remaining(at: t) <= 0 { answerConfirm(false) }  // time-out means no

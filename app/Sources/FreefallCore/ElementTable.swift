@@ -96,12 +96,16 @@ public struct ElementTableStore<Ref> {
     var tables: [String: [Int: ElementEntry<Ref>]] = [:]
     var counter = 0
 
-    public init(capacity: Int = 8) { self.capacity = capacity }
+    private let namespace: String
+    public init(capacity: Int = 8, namespace: String = "") {
+        self.capacity = capacity
+        self.namespace = namespace
+    }
 
     /// Store a numbered table; returns its id.
     public mutating func add(_ entries: [ElementEntry<Ref>]) -> String {
         counter += 1
-        let id = "e\(counter)"
+        let id = "\(namespace)e\(counter)"
         var byN: [Int: ElementEntry<Ref>] = [:]
         for e in entries { if let n = e.info.n { byN[n] = e } }
         tables[id] = byN

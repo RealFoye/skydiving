@@ -37,7 +37,7 @@ For screen tasks, Skydiving gives your chosen model the current screen and avail
 
 ![Opening a WeChat draft from the floating bar to review the group and message](docs/media/walkthrough.gif)
 
-*UI walkthrough with sample data. Click the left side of the bar to review details. Delivery asks for review by default. With confirmations turned off, an explicit request may send immediately.* [English still](docs/media/preview-en.png)
+*UI walkthrough with sample data. Click the left side of the bar to review details. Delivery requires a separate check of the recipient and message.* [English still](docs/media/preview-en.png)
 
 Here are a few examples. WeChat, QQ, Word and Notes have dedicated local previews for Chinese requests.
 
@@ -69,7 +69,7 @@ Keep the source folder in place. The installer creates `.venv` there and updates
 
 1. **Try Demo first.** No key required. This scripted rehearsal previews actions without opening apps. Read the sharing disclosure and grant Screen Recording, Accessibility and Microphone permissions to Skydiving as needed.
 2. **Pick a model.** For screen tasks, choose one that accepts images and tool calls. Settings include OpenRouter, OpenAI, Anthropic, Gemini, DeepSeek, local Ollama and ChatGPT. Choose **Sign in to ChatGPT** and authorize in your browser to use your Codex allowance. The app can download and verify the official helper on first use. Windows requires the optional bundled runtime. Features and costs vary by model and account.
-3. **Talk or type.** Click the mic to start and again to finish, or hold your talk shortcut and release to send. The keyboard icon opens the command box. Change shortcuts in Settings → Shortcuts.
+3. **Talk or type.** Click the mic to start and again to finish, or hold your talk shortcut. Local Mandarin shows live captions. Release to edit or confirm, or press Esc to discard. The keyboard icon opens the command box. Change shortcuts in Settings → Shortcuts.
 4. **Choose a mode.** Show me points to controls. Background tries to preserve focus. Take over uses your mouse and keyboard. Press Esc twice to stop actions.
 
 ## Privacy and limits

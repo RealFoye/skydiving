@@ -35,6 +35,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// The menu-bar icon and shortcut share the same centred window.
     var commandPanel: NSPanel?
     var floatingBar: NSPanel?
+    var captionPanel: CaptionPanel?
+    var captionEscape: [Any] = []
     private var indicatorObserver: AnyCancellable?
     /// Built-in updates (design: src/freefall/update.py): nothing is asked until the user clicks
     /// "Check for Updates…" or turns on the daily check.
@@ -97,7 +99,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         state.runOnboarding = { [weak self] in self?.rerunOnboarding() }
         state.shortcutsChanged = { [weak self] in self?.registerShortcuts() }
-        state.barChanged = { [weak self] in self?.refreshBar() }
+        state.barChanged = { [weak self] in self?.refreshBar(); self?.positionCaption() }
+        state.captionChanged = { [weak self] in self?.refreshCaption() }
         refreshBar()
         state.shortcutRecording = { [weak self] recording in
             guard let self else { return }

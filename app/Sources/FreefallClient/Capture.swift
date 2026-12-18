@@ -341,10 +341,21 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         onError?("capture stopped: \(error.localizedDescription)")
     }
 
+    private var lastCompleteOwnFrame: UInt64?
+
     public func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen, sb.isValid, let pb = sb.imageBuffer else { return }
         refreshRegionIfDue()
         let info = (CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]])?.first
+        if options.includeOwnWindows || bound?.pid == ProcessInfo.processInfo.processIdentifier {
+            let sample = (info?[.displayTime] as? NSNumber)?.uint64Value
+            guard OwnWindows.mayShareOwnFrame(at: sample) else { return }
+            // An idle surface can reuse pre-dismissal pixels. Require a clean
+            // complete frame before allowing heartbeats to resume.
+            if (info?[.status] as? Int) == SCFrameStatus.complete.rawValue {
+                lastCompleteOwnFrame = sample
+            } else if !OwnWindows.mayShareOwnFrame(at: lastCompleteOwnFrame) { return }
+        }
         // This frame's own geometry: masking and mapping never use another config's.
         guard let area = geometry(of: pb, displayTime: (info?[.displayTime] as? NSNumber)?.uint64Value) else { return }
         // Only complete frames carry new pixels; idle/blank/suspended do not.

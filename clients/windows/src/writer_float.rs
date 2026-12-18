@@ -4,6 +4,7 @@ const WIDTH: i32 = 276;
 const HEIGHT: i32 = 62;
 pub(super) const FLOAT_ACTION: usize = 140;
 pub(super) const FLOAT_OPEN: usize = 141;
+pub(super) const FLOAT_TALK: usize = 142;
 
 pub(super) struct Floating(HWND);
 impl Floating {
@@ -64,7 +65,7 @@ impl Floating {
             let right = (r.right - px(WIDTH)).max(r.left);
             let bottom = (r.bottom - px(HEIGHT)).max(r.top);
             let x = if initial { right - px(24) } else { old.left };
-            let y = if initial { bottom - px(24) } else { old.top };
+            let y = if initial { bottom - px(124) } else { old.top };
             let _ = SetWindowPos(
                 self.0,
                 Some(HWND_TOPMOST),
@@ -98,6 +99,9 @@ impl Floating {
             }
         }
     }
+    pub(super) fn handle(&self) -> HWND {
+        self.0
+    }
     pub(super) fn title(&self) -> String {
         text(self.0)
     }
@@ -124,8 +128,17 @@ extern "system" fn float_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 let x = lp.0 as i16 as i32 - r.left;
                 return LRESULT(if x < px(32) { HTCAPTION } else { HTCLIENT } as isize);
             }
+            WM_LBUTTONDOWN => {
+                let x = lp.0 as i16 as i32;
+                if (px(161)..px(WIDTH - 72)).contains(&x) && !main.0.is_null() {
+                    let _ = PostMessageW(Some(main), ACTION, WPARAM(FLOAT_TALK), LPARAM(0));
+                }
+            }
             WM_LBUTTONUP => {
                 let x = lp.0 as i16 as i32;
+                if (px(161)..px(WIDTH - 72)).contains(&x) {
+                    return LRESULT(0);
+                }
                 let target = if x >= px(WIDTH - 72) { FLOAT_ACTION } else { FLOAT_OPEN };
                 if !main.0.is_null() {
                     let _ = PostMessageW(Some(main), ACTION, WPARAM(target), LPARAM(0));
@@ -213,8 +226,22 @@ fn paint(h: HWND) {
                 let _ = SelectObject(dc, old);
                 let _ = DeleteObject(font.into());
             };
-        text_line(brand, 17, 700, PAPER, rect(34, 5, 200, 32), DT_LEFT);
-        text_line(detail, 12, 400, mint, rect(34, 31, 203, 54), DT_LEFT);
+        text_line(brand, 17, 700, PAPER, rect(34, 5, 160, 32), DT_LEFT);
+        text_line(detail, 12, 400, mint, rect(34, 31, 160, 54), DT_LEFT);
+        let mic = CreateSolidBrush(PAPER);
+        let capsule = CreateRoundRectRgn(px(179), px(10), px(187), px(24), px(8), px(8));
+        let _ = FillRgn(dc, capsule, mic);
+        let _ = DeleteObject(capsule.into());
+        let pen = CreatePen(PS_SOLID, px(2), PAPER);
+        let old_pen = SelectObject(dc, pen.into());
+        let _ =
+            windows::Win32::Graphics::Gdi::Arc(dc, px(176), px(15), px(191), px(28), px(175), px(20), px(192), px(20));
+        let _ = SelectObject(dc, old_pen);
+        let _ = DeleteObject(pen.into());
+        FillRect(dc, &rect(182, 27, 184, 31), mic);
+        FillRect(dc, &rect(178, 30, 188, 32), mic);
+        let _ = DeleteObject(mic.into());
+        text_line(tr("按住", "Hold"), 12, 600, PAPER, rect(161, 33, 204, 55), DT_CENTER);
         let pill = CreateRoundRectRgn(px(207), px(13), px(264), px(50), px(24), px(24));
         let paper = CreateSolidBrush(PAPER);
         let _ = FillRgn(dc, pill, paper);

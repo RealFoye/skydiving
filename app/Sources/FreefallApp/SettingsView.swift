@@ -440,6 +440,11 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: 20) {
             PaperGroup(tr("语音输入", "Dictation")) {
                 MandarinChoice(state: state)
+                Toggle(tr("发送前核对语音", "Review dictation before sending"), isOn: $state.reviewSpeech)
+                    .disabled(state.listening || state.transcribing)
+                Text(tr("关闭后，终稿显示 1.25 秒再提交。可按 Esc 取消。发现相似名称时仍需核对。",
+                        "When off, the final text is submitted 1.25 seconds after recognition. Esc cancels. Similar names still require review."))
+                    .font(T.callout).foregroundStyle(P.ink2)
                 Group {
                     VStack(alignment: .leading, spacing: 6) {
                         Text(tr("常用人名和群名", "Names and groups")).font(.headline)

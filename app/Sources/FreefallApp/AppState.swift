@@ -425,6 +425,20 @@ final class AppState: ObservableObject {
     var awaitingTaskStart = false
     @Published var listening = false
     @Published var transcribing = false
+    @Published var speechCaption: SpeechCaption? {
+        didSet { captionChanged?() }
+    }
+    var captionChanged: (() -> Void)?
+    var liveTranscript: String { speechCaption?.text ?? "" }
+    var transcriptIsFinal: Bool { speechCaption?.isFinal == true }
+    var streamedSpeech: Task<String, Error>?
+    var captionPointer: ClientState.Point?
+    @Published var reviewSpeech = true {
+        didSet {
+            defaults.set(reviewSpeech, forKey: "reviewSpeech")
+            if oldValue != reviewSpeech { cancelDictation() }
+        }
+    }
     @Published var voiceFeedback: String?
     @Published var macMandarin: Bool {
         didSet {
@@ -553,6 +567,7 @@ final class AppState: ObservableObject {
         voiceLanguage = d.string(forKey: "voiceLanguage") ?? ""
         // Preserve deliberately configured local engines. Otherwise prefer the
         // Mac's Mandarin recognizer for spoken Chinese, independently of later UI changes.
+        reviewSpeech = d.object(forKey: "reviewSpeech") as? Bool ?? true
         let savedVocabulary = d.string(forKey: "localSpeechVocabulary") ?? ""
         speechVocabulary = savedVocabulary
         savedNames = RecipientHint.parse(savedVocabulary)
@@ -1002,6 +1017,7 @@ final class AppState: ObservableObject {
     func ask(_ text: String, replay: Bool = false, preserveDraft: Bool = false, pointer: ClientState.Point? = nil) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty, !localBusy else { return }
+        if dictationID != nil { cancelDictation() }
         if !replay && forcedMode == nil && !live && !writeLocked &&
             (pendingCorrection != nil || activeDesktopTask || (!pendingText.isEmpty && Self.explicitCorrection(t))) {
             holdCorrection(t)
@@ -1025,8 +1041,10 @@ final class AppState: ObservableObject {
             reviewInput = preserveDraft ? t : nil
             if !preserveDraft { draft = "" }
             if documentDraft?.instruction != nil { startWriting() }
-            if let chatDraft, automaticallyDelivers(chatDraft, input: t) {
-                prepareChat(chatDraft, send: true)
+            // Even a literal delivery request only prepares the review.
+            // The separate confirmation button binds the recipient and body.
+            if let chatDraft, matchesDirectDelivery(chatDraft, input: t) {
+                localFeedback = tr("请核对对象和正文，再点「确认并发送」。", "Review the recipient and text, then choose Confirm and send.")
             }
             return
         }

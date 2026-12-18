@@ -46,6 +46,8 @@ import Testing
         s.mic.onChunk?(Data([1, 2]))
         s.stopListening()
         await s.recognition?.value
+        #expect(s.transcriptIsFinal && s.pendingCorrection == nil && s.pendingText.isEmpty)
+        if let clip = s.dictationID { s.confirmCaption(id: clip) }
         #expect(s.pendingCorrection == "新建Word文档，输入校正后的内容")
         #expect(!s.hasDraft && s.pendingText.isEmpty && s.canSubmitCorrection)
         s.submitTranscript("停止")

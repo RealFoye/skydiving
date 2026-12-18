@@ -1,6 +1,7 @@
 //! Mandarin push-to-talk. No audio or transcripts are persisted. Only the
-//! resulting editable request crosses the UI boundary, never a tool action.
+//! final may fill the editor. Interim text is paint-only and bound to one job.
 use crate::preferences::Shortcut;
+use std::io::BufRead;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -48,10 +49,13 @@ pub enum Stage {
     Opening,
     Listening,
     Decoding,
+    Review,
 }
 #[derive(Debug)]
 pub enum Notice {
     Stage(Stage),
+    Partial(String),
+    Review(String),
     Done(Result<String, Failure>),
 }
 
@@ -61,6 +65,7 @@ pub struct Job {
     rx: mpsc::Receiver<Notice>,
     cancel: Arc<AtomicBool>,
     since: Instant,
+    pending: Option<String>,
 }
 
 impl Job {
@@ -86,13 +91,27 @@ impl Job {
             rx,
             cancel,
             since: Instant::now(),
+            pending: None,
         })
     }
+    /// Only a successfully finished helper can enter the local review period.
+    /// A partial is never eligible for editing, including when the pipe closes.
+    pub fn accept(&mut self) -> Option<String> {
+        self.pending.take()
+    }
     pub fn poll(&mut self) -> Option<Notice> {
+        if self.stage == Stage::Review {
+            return if self.since.elapsed() >= Duration::from_millis(1250) {
+                self.accept().map(|text| Notice::Done(Ok(text)))
+            } else {
+                None
+            };
+        }
         let max = match self.stage {
             Stage::Opening => Duration::from_secs(6),
             Stage::Listening => Duration::from_secs(LIMIT as u64 + 3),
             Stage::Decoding => DEADLINE + Duration::from_secs(2),
+            Stage::Review => unreachable!(),
         };
         if self.since.elapsed() > max {
             return Some(Notice::Done(Err(Failure::Timeout)));
@@ -103,6 +122,13 @@ impl Job {
                 self.since = Instant::now();
                 Some(Notice::Stage(stage))
             }
+            Ok(Notice::Done(Ok(text))) => {
+                self.stage = Stage::Review;
+                self.since = Instant::now();
+                self.pending = Some(text.clone());
+                Some(Notice::Review(text))
+            }
+            Ok(Notice::Partial(_)) if self.stage != Stage::Listening => None,
             Ok(done) => Some(done),
             Err(mpsc::TryRecvError::Empty) => None,
             Err(_) => Some(Notice::Done(Err(Failure::Decode))),
@@ -113,6 +139,44 @@ impl Drop for Job {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Release);
     }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Frame {
+    Partial(String),
+    Final(String),
+}
+
+/// Parse complete, bounded, UTF-8 NDJSON records only. A missing, duplicated
+/// or non-terminal final is a protocol error, even after usable previews.
+pub fn read_stream(mut input: impl BufRead, mut preview: impl FnMut(String)) -> Result<String, Failure> {
+    use std::io::Read;
+    let mut line = Vec::new();
+    let mut result = None;
+    for _ in 0..=LIMIT * 2 + 2 {
+        line.clear();
+        let n = input
+            .by_ref()
+            .take(16_033)
+            .read_until(b'\n', &mut line)
+            .map_err(|_| Failure::Decode)?;
+        if n == 0 {
+            return result.ok_or(Failure::Decode);
+        }
+        if result.is_some() || n > 16_032 || line.last() != Some(&b'\n') {
+            return Err(Failure::Decode);
+        }
+        match serde_json::from_slice(&line).map_err(|_| Failure::Decode)? {
+            Frame::Partial(s) => match transcript(s.as_bytes()) {
+                Ok(text) => preview(text),
+                Err(Failure::Nothing) => {}
+                Err(e) => return Err(e),
+            },
+            Frame::Final(s) => result = Some(transcript(s.as_bytes())?),
+        }
+    }
+    Err(Failure::Decode)
 }
 
 /// No invisible control sequences, command interpretation or partial output.
@@ -182,6 +246,63 @@ mod tests {
             assert!(transcript(data).is_err());
         }
     }
+    #[test]
+    fn stream_replaces_partials_and_requires_one_complete_final() {
+        let mut shown = Vec::new();
+        let stream = "{\"partial\":\"明\"}\n{\"partial\":\"明天\"}\n{\"final\":\"明天 3pm\"}\n";
+        assert_eq!(read_stream(stream.as_bytes(), |s| shown.push(s)).unwrap(), "明天 3pm");
+        assert_eq!(shown, ["明", "明天"]);
+        for broken in [
+            "",
+            "{\"partial\":\"do not send\"}\n",
+            "{\"final\":\"missing newline\"}",
+            "{\"final\":\"a\"}\n{\"partial\":\"b\"}\n",
+            "{\"partial\":\"a\",\"final\":\"b\"}\n",
+            "{\"final\":\"a\"}\n{\"final\":\"b\"}\n",
+            "{\"final\":\"x\\u0000y\"}\n",
+            &"a".repeat(16_040),
+        ] {
+            assert!(read_stream(broken.as_bytes(), |_| {}).is_err());
+        }
+    }
+
+    #[test]
+    fn preview_cancel_and_final_review_are_scoped_to_one_clip() {
+        let (sent, ready) = mpsc::channel();
+        let mut job = Job::start("keep".into(), move |_, tx| {
+            tx.send(Notice::Stage(Stage::Listening)).unwrap();
+            tx.send(Notice::Partial("old".into())).unwrap();
+            tx.send(Notice::Partial("new".into())).unwrap();
+            tx.send(Notice::Stage(Stage::Decoding)).unwrap();
+            tx.send(Notice::Partial("late".into())).unwrap();
+            sent.send(()).unwrap();
+            Ok("final".into())
+        })
+        .unwrap();
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(job.poll(), Some(Notice::Stage(Stage::Listening))));
+        for expected in ["old", "new"] {
+            assert!(matches!(job.poll(), Some(Notice::Partial(s)) if s == expected));
+            assert!(job.accept().is_none());
+        }
+        assert!(matches!(job.poll(), Some(Notice::Stage(Stage::Decoding))));
+        assert!(job.poll().is_none()); // late pre-release hypothesis
+        let start = Instant::now();
+        loop {
+            if let Some(result) = job.poll() {
+                assert!(matches!(result, Notice::Review(s) if s == "final"));
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(2));
+            std::thread::yield_now();
+        }
+        assert!(job.poll().is_none());
+        assert_eq!(job.original, "keep");
+        job.since = Instant::now() - Duration::from_secs(2);
+        assert!(matches!(job.poll(), Some(Notice::Done(Ok(s))) if s == "final"));
+        assert!(job.accept().is_none() && job.poll().is_none());
+    }
+
     #[test]
     fn cancellation_signals_worker_and_a_stuck_stage_has_a_deadline() {
         let (tx, rx) = mpsc::channel();

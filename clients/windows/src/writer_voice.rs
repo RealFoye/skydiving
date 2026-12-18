@@ -16,17 +16,42 @@ fn cancelled(cancel: &AtomicBool) -> bool {
     cancel.load(Ordering::Acquire) || unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) < 0 }
 }
 
-fn capture(trigger: Trigger, cancel: &AtomicBool, tx: &mpsc::Sender<Notice>) -> Result<Vec<u8>, Failure> {
+// The device rotates through short buffers. Only read a buffer after
+// WHDR_DONE, or after an explicit reset and successful unprepare.
+const BLOCK: usize = speech::RATE * 2 / 10;
+const SLOTS: usize = 10;
+#[repr(C, align(8))]
+struct Slot {
+    header: WAVEHDR,
+    data: [u8; BLOCK],
+}
+
+fn capture(
+    trigger: Trigger,
+    cancel: &AtomicBool,
+    tx: &mpsc::Sender<Notice>,
+    stream: &Decoder,
+) -> Result<Vec<u8>, Failure> {
     if !held(trigger) || cancelled(cancel) {
         return Err(Failure::Cancelled);
     }
-    let mut bytes = vec![0u8; speech::RATE * 2 * speech::LIMIT];
-    let mut header = Box::new(WAVEHDR {
-        lpData: windows::core::PSTR(bytes.as_mut_ptr()),
-        dwBufferLength: bytes.len() as _,
-        ..Default::default()
-    });
-    let hdr = std::ptr::from_mut(&mut *header);
+    let mut slots: Box<[Slot]> = (0..SLOTS)
+        .map(|_| Slot {
+            header: WAVEHDR::default(),
+            data: [0; BLOCK],
+        })
+        .collect();
+    let mut pcm = Vec::with_capacity(speech::RATE * 2 * speech::LIMIT);
+    let mut push = |chunk: &[u8]| -> Result<(), Failure> {
+        if chunk.len() % 2 != 0 || pcm.len() + chunk.len() > speech::RATE * 2 * speech::LIMIT {
+            return Err(Failure::Timeout);
+        }
+        if !chunk.is_empty() {
+            pcm.extend_from_slice(chunk);
+            stream.send(chunk);
+        }
+        Ok(())
+    };
     let format = WAVEFORMATEX {
         wFormatTag: WAVE_FORMAT_PCM as _,
         nChannels: 1,
@@ -38,51 +63,191 @@ fn capture(trigger: Trigger, cancel: &AtomicBool, tx: &mpsc::Sender<Notice>) -> 
     };
     let mut device = HWAVEIN::default();
     let size = size_of::<WAVEHDR>() as u32;
-    // SAFETY: no callback. A stable heap header and buffer outlive reset and
-    // unprepare. Never access either while they belong to the driver.
+    let mut prepared = 0;
+    let mut next = 0;
+    // SAFETY: no callback. Slots never move, and we reclaim every prepared
+    // header before dropping storage. Unreleased memory stays with the driver.
     unsafe {
         if waveInOpen(Some(&mut device), WAVE_MAPPER, &format, None, None, CALLBACK_NULL) != 0 {
             return Err(Failure::Device);
         }
-        if waveInPrepareHeader(device, hdr, size) != 0 {
-            waveInClose(device);
-            return Err(Failure::Device);
-        }
-        let result = if cancelled(cancel) || !held(trigger) {
-            Err(Failure::Cancelled)
-        } else if waveInAddBuffer(device, hdr, size) != 0 || waveInStart(device) != 0 {
-            Err(Failure::Device)
-        } else {
+        let base = slots.as_mut_ptr();
+        let result = (|| {
+            for i in 0..SLOTS {
+                let slot = base.add(i);
+                let hdr = std::ptr::addr_of_mut!((*slot).header);
+                (*hdr).lpData = windows::core::PSTR(std::ptr::addr_of_mut!((*slot).data).cast());
+                (*hdr).dwBufferLength = BLOCK as _;
+                if waveInPrepareHeader(device, hdr, size) != 0 {
+                    return Err(Failure::Device);
+                }
+                prepared += 1;
+                if waveInAddBuffer(device, hdr, size) != 0 {
+                    return Err(Failure::Device);
+                }
+            }
+            if cancelled(cancel) || !held(trigger) {
+                return Err(Failure::Cancelled);
+            }
+            if waveInStart(device) != 0 {
+                return Err(Failure::Device);
+            }
             let start = Instant::now();
             let _ = tx.send(Notice::Stage(Stage::Listening));
-            while !cancelled(cancel) && held(trigger) && start.elapsed() < Duration::from_secs(speech::LIMIT as u64) {
-                std::thread::sleep(Duration::from_millis(12));
+            while held(trigger) && !cancelled(cancel) {
+                if start.elapsed() >= Duration::from_secs(speech::LIMIT as u64) {
+                    return Err(Failure::Timeout);
+                }
+                let slot = base.add(next);
+                let hdr = std::ptr::addr_of_mut!((*slot).header);
+                // Slot is 8-aligned. dwFlags sits at offset 24 on x64.
+                let flags = std::ptr::addr_of!((*hdr).dwFlags).read_volatile();
+                if flags & WHDR_DONE == 0 {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                if (*hdr).dwBytesRecorded as usize != BLOCK {
+                    return Err(Failure::Device);
+                }
+                push(&(*slot).data)?;
+                (*hdr).dwBytesRecorded = 0;
+                if waveInAddBuffer(device, hdr, size) != 0 {
+                    return Err(Failure::Device);
+                }
+                next = (next + 1) % SLOTS;
             }
             if cancelled(cancel) {
                 Err(Failure::Cancelled)
             } else {
                 Ok(())
             }
-        };
+        })();
         let reset = waveInReset(device);
-        let released = waveInUnprepareHeader(device, hdr, size);
+        let mut released = true;
+        for i in 0..prepared {
+            released &= waveInUnprepareHeader(device, std::ptr::addr_of_mut!((*base.add(i)).header), size) == 0;
+        }
         let closed = waveInClose(device);
-        if released != 0 {
-            // A broken driver can still have pointers to both allocations.
-            std::mem::forget(header);
-            std::mem::forget(bytes);
+        if !released {
+            std::mem::forget(slots);
             return Err(Failure::Device);
         }
         result?;
         if reset != 0 || closed != 0 {
             return Err(Failure::Device);
         }
-        bytes.truncate(header.dwBytesRecorded as usize);
     }
-    if !speech::audible(&bytes) {
+    for i in 0..SLOTS {
+        let slot = &slots[(next + i) % SLOTS];
+        push(
+            slot.data
+                .get(..slot.header.dwBytesRecorded as usize)
+                .ok_or(Failure::Device)?,
+        )?;
+    }
+    if !speech::audible(&pcm) {
         return Err(Failure::Nothing);
     }
-    Ok(bytes)
+    Ok(pcm)
+}
+
+// Pipe IO must not stall the device thread. At most LIMIT seconds of PCM
+// can be queued. Dropping a recording closes both pipes and reaps the helper.
+struct Decoder {
+    child: std::process::Child,
+    input: Option<mpsc::Sender<Vec<u8>>>,
+    written: mpsc::Receiver<bool>,
+    output: mpsc::Receiver<Result<String, Failure>>,
+}
+
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        self.input.take();
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+impl Decoder {
+    fn new(notices: &mpsc::Sender<Notice>) -> Result<Self, Failure> {
+        let program = std::env::current_exe()
+            .map_err(|_| Failure::Missing)?
+            .with_file_name("Speech.exe");
+        let mut child = Command::new(program)
+            .arg("--stream")
+            .creation_flags(0x08000000)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| Failure::Missing)?;
+        let mut stdin = child.stdin.take().ok_or(Failure::Decode)?;
+        let stdout = child.stdout.take().ok_or(Failure::Decode)?;
+        let (input, audio) = mpsc::channel::<Vec<u8>>();
+        let (write_result, written) = mpsc::channel();
+        let (decoded, output) = mpsc::channel();
+        let this = Self {
+            child,
+            input: Some(input),
+            written,
+            output,
+        };
+        std::thread::Builder::new()
+            .name("speech-input".into())
+            .spawn(move || {
+                let ok = audio.iter().all(|part| stdin.write_all(&part).is_ok());
+                drop(stdin);
+                let _ = write_result.send(ok);
+            })
+            .map_err(|_| Failure::Device)?;
+        let tx = notices.clone();
+        std::thread::Builder::new()
+            .name("speech-preview".into())
+            .spawn(move || {
+                let result = speech::read_stream(std::io::BufReader::new(stdout), |s| {
+                    let _ = tx.send(Notice::Partial(s));
+                });
+                let _ = decoded.send(result);
+            })
+            .map_err(|_| Failure::Device)?;
+        Ok(this)
+    }
+
+    fn send(&self, bytes: &[u8]) {
+        if let Some(tx) = &self.input {
+            let _ = tx.send(bytes.to_vec());
+        }
+    }
+
+    fn finish(mut self, bytes: Vec<u8>, cancel: &AtomicBool) -> Result<String, Failure> {
+        self.input.take();
+        let start = Instant::now();
+        loop {
+            if cancelled(cancel) {
+                return Err(Failure::Cancelled);
+            }
+            if start.elapsed() > speech::DEADLINE {
+                return Err(Failure::Timeout);
+            }
+            if let Some(exit) = self.child.try_wait().map_err(|_| Failure::Decode)? {
+                return match exit.code() {
+                    Some(0) if self.written.recv_timeout(Duration::from_secs(1)) == Ok(true) => self
+                        .output
+                        .recv_timeout(Duration::from_secs(1))
+                        .map_err(|_| Failure::Decode)?,
+                    // The original helper explicitly rejects extra arguments.
+                    // Only that version may retry locally in one-shot mode.
+                    Some(2) => decode(bytes, cancel),
+                    Some(3) => Err(Failure::Missing),
+                    Some(4) => Err(Failure::Nothing),
+                    _ => Err(Failure::Decode),
+                };
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
 }
 
 // Two anonymous pipes. No model service, console, temporary WAV or command-line content.
@@ -146,6 +311,7 @@ pub(super) fn line(stage: Stage) -> &'static str {
         Stage::Opening => tr("正在打开麦克风…", "Opening mic…"),
         Stage::Listening => tr("正在听 · 松开结束", "Listening · release"),
         Stage::Decoding => tr("正在本机识别…", "Transcribing…"),
+        Stage::Review => tr("请校对 · Esc 取消", "Review · Esc cancels"),
     }
 }
 impl Window {
@@ -173,27 +339,74 @@ impl Window {
         }
         self.clear_mark();
         self.voice = Job::start(text(self.child(REQUEST)), move |cancel, tx| {
-            let pcm = capture(trigger, cancel, tx)?;
+            let stream = Decoder::new(tx)?;
+            let pcm = capture(trigger, cancel, tx, &stream)?;
             if cancelled(cancel) {
                 return Err(Failure::Cancelled);
             }
             let _ = tx.send(Notice::Stage(Stage::Decoding));
-            decode(pcm, cancel)
+            stream.finish(pcm, cancel)
         })
         .ok();
         if self.voice.is_none() {
             self.finish_voice(Err(Failure::Device));
             return;
         }
+        self.caption.begin();
+        unsafe {
+            let _ = SetTimer(Some(self.h), 2, 16, None);
+        }
+        self.attach_caption();
         self.status(line(Stage::Opening));
         self.refresh();
     }
 
+    fn attach_caption(&self) {
+        self.caption.attach(if self.folded {
+            self.float.handle()
+        } else {
+            self.child(REQUEST)
+        });
+    }
+
+    pub(super) fn caption_action(&mut self, id: usize, ticket: isize) {
+        if !self.caption.current(ticket) || self.voice.is_none() {
+            return;
+        }
+        if id == caption::CANCEL {
+            self.cancel_current();
+        } else if id == caption::EDIT {
+            if let Some(words) = self.voice.as_mut().and_then(Job::accept) {
+                self.finish_voice(Ok(words));
+                self.fold(false);
+            }
+        }
+    }
+
     pub(super) fn collect_voice(&mut self) {
+        if self.voice.is_none() {
+            return;
+        }
+        // The explicit self-test uses hidden windows and never polls real input.
+        if unsafe {
+            (IsWindowVisible(self.h).as_bool() || IsWindowVisible(self.float.handle()).as_bool())
+                && GetAsyncKeyState(VK_ESCAPE.0 as i32) < 0
+        } {
+            self.cancel_current();
+            return;
+        }
+        self.attach_caption();
         if let Some(note) = self.voice.as_mut().and_then(Job::poll) {
             match note {
                 Notice::Stage(stage) => {
                     self.status(line(stage));
+                    self.caption.update(stage, None);
+                    self.update_float();
+                }
+                Notice::Partial(words) => self.caption.update(Stage::Listening, Some(words)),
+                Notice::Review(words) => {
+                    self.status(line(Stage::Review));
+                    self.caption.update(Stage::Review, Some(words));
                     self.update_float();
                 }
                 Notice::Done(r) => self.finish_voice(r),
@@ -202,6 +415,10 @@ impl Window {
     }
 
     pub(super) fn finish_voice(&mut self, mut result: Result<String, Failure>) {
+        unsafe {
+            let _ = KillTimer(Some(self.h), 2);
+        }
+        self.caption.clear();
         let field = self.child(REQUEST);
         if let Some(job) = self.voice.take() {
             if result.is_ok() && job.original != text(field) {

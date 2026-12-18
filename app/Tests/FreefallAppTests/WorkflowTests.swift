@@ -56,40 +56,40 @@ import FreefallCore
         #expect(s.phaseLabel("steps:0/4/body") == nil)
     }
 
-    @MainActor @Test func onlyExplicitOptInAndExactRequestCanSkipReview() throws {
+    @MainActor @Test func directDeliveryReminderRequiresOptInAndAnExactRequest() throws {
         let s = onboardingState()
         s.mode = .background
         let direct = "用微信给小林发消息说明天见"
         #expect(s.routeDraft(direct))
         let chat = try #require(s.chatDraft)
-        #expect(s.deliveryRequested && !s.automaticallyDelivers(chat, input: direct))
+        #expect(s.deliveryRequested && !s.matchesDirectDelivery(chat, input: direct))
         #expect(!s.setAutomaticActions(true))
         #expect(s.setAutomaticActions(true, acknowledged: true))
-        // Only test the decision. Never call ask() in automatic mode.
-        #expect(s.automaticallyDelivers(chat, input: direct))
-        #expect(!s.automaticallyDelivers(chat, input: "用微信给小林发消息说后天见"))
+        // Only test the classifier. Delivery still requires a separate confirmation.
+        #expect(s.matchesDirectDelivery(chat, input: direct))
+        #expect(!s.matchesDirectDelivery(chat, input: "用微信给小林发消息说后天见"))
         s.captureMode = .app
         s.privateApp = "备忘录"
-        #expect(!s.automaticallyDelivers(chat, input: direct))
+        #expect(!s.matchesDirectDelivery(chat, input: direct))
         s.privateApp = "QQ"
         let qq = "用 QQ 给小林发消息说明天见"
         #expect(s.routeDraft(qq))
         let target = try #require(s.chatDraft)
-        #expect(s.automaticallyDelivers(target, input: qq))
+        #expect(s.matchesDirectDelivery(target, input: qq))
         let indirect = "用 QQ 给小林发消息告诉他我刚查到的结果"
         #expect(s.routeDraft(indirect))
         let proposal = try #require(s.chatDraft)
-        #expect(!s.automaticallyDelivers(proposal, input: indirect))
+        #expect(!s.matchesDirectDelivery(proposal, input: indirect))
         #expect(s.routeDraft(qq))
         s.speechVocabulary = "联系人：小琳"
         s.refreshSuggestions()
-        #expect(!s.automaticallyDelivers(target, input: qq))
+        #expect(!s.matchesDirectDelivery(target, input: qq))
         for text in ["不要发送", "起草一条消息", "微信给小林发消息说开会，先别发", "给小林发消息吗？"] {
             #expect(!RequestRouting.wantsDelivery(text))
         }
         #expect(!RequestRouting.explicitChannel("给研发群发消息说开会", channel: .wechat))
         s.mode = .dryRun
-        #expect(!s.automaticallyDelivers(target, input: qq))
+        #expect(!s.matchesDirectDelivery(target, input: qq))
     }
 
     @MainActor @Test func explicitPenNeedsForegroundAndExplicitImageStillWorks() {
@@ -144,15 +144,15 @@ import FreefallCore
             #expect(draft.body == (phrase.contains("明天见") ? "明天见" : "你好"))
             #expect(s.deliveryRequested)
             #expect(s.setAutomaticActions(false))
-            #expect(!s.automaticallyDelivers(draft, input: phrase))
+            #expect(!s.matchesDirectDelivery(draft, input: phrase))
             #expect(s.setAutomaticActions(true, acknowledged: true))
-            #expect(!s.automaticallyDelivers(draft, input: phrase), "\(phrase)")
+            #expect(!s.matchesDirectDelivery(draft, input: phrase), "\(phrase)")
             s.discardDraft()
         }
         for phrase in ["打开微信给林小山发一个红包", "打开微信给林小山发一个表情包", "打开微信给林小山发一个你好，先别发",
                        "打开微信给林小山发一个刚刚汇总的结果", "打开微信给林小山发个截图", "打开微信给林小山发一个定位"] {
             if s.routeDraft(phrase), let draft = s.chatDraft {
-                #expect(!s.automaticallyDelivers(draft, input: phrase), "\(phrase)")
+                #expect(!s.matchesDirectDelivery(draft, input: phrase), "\(phrase)")
             }
             s.discardDraft()
         }

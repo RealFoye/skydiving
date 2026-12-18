@@ -71,7 +71,9 @@ enum ChatChannel: Equatable {
 }
 
 extension AppState {
-    func automaticallyDelivers(_ chat: ChatDraft, input: String) -> Bool {
+    /// Detect a direct request even when routine auto-actions are on. This
+    /// selects an extra reminder only and never authorizes an outgoing send.
+    func matchesDirectDelivery(_ chat: ChatDraft, input: String) -> Bool {
         !confirmRisky && deliveryRequested && chat == chatDraft && chat.valid &&
             RequestRouting.explicitChannel(input, channel: chat.channel) &&
             RequestRouting.localChat(input) == chat && RequestRouting.wantsDelivery(input) &&

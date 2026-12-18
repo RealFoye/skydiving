@@ -9,6 +9,7 @@ import Testing
 private func dictationState() -> AppState {
     let state = onboardingState()
     state.macMandarin = true
+    state.reviewSpeech = false // exercise the opt-in release-to-submit mode
     state.status = .connecting // queue text; don't start a session
     state.micPermission = { .authorized }
     state.startMicrophone = {}
@@ -208,6 +209,10 @@ func mandarinAudioReachesLocalDraftReview() async throws {
         state.mic.handle(audio)
         state.stopListening()
         await state.recognition?.value
+        if let preview = state.speechCaption {
+            #expect(preview.requiresReview && state.pendingText.isEmpty && !state.hasDraft)
+            state.confirmCaption(id: preview.id)
+        }
         #expect(!state.listening && !state.transcribing && !state.localBusy && state.session == nil)
         #expect(state.pendingText.isEmpty && state.reviewInput != nil && state.recognitionElapsedMS != nil)
         let heard = state.reviewInput ?? state.pendingText.first?.text ?? "-"
@@ -227,13 +232,15 @@ func mandarinAudioReachesLocalDraftReview() async throws {
 }
 
 @MainActor
-@Test func onlyTheCurrentFinalServerClipCanPrepareOneDraft() throws {
+@Test func onlyTheCurrentFinalServerClipCanPrepareOneDraft() async throws {
     let state = onboardingState()
     state.mode = .background
     state.status = .connecting
     state.macMandarin = false
     let clip = UUID()
     state.dictationID = clip
+    state.speechCaption = SpeechCaption(id: clip)
+    state.speechCaption?.release()
     state.dictationPointer = .init(x: 10, y: 20)
     state.transcribing = true
     func payload(_ id: UUID, final: Bool = true, role: String = "user") throws -> LiveTranscript {
@@ -247,6 +254,9 @@ func mandarinAudioReachesLocalDraftReview() async throws {
     state.receiveDictation(try payload(clip, role: "agent"))
     #expect(state.transcribing && !state.hasDraft)
     state.receiveDictation(try payload(clip))
+    await state.recognition?.value
+    #expect(state.transcriptIsFinal && !state.hasDraft && state.pendingText.isEmpty)
+    state.confirmCaption(id: clip)
     #expect(state.chatDraft == ChatDraft(kind: .group, recipient: "周末骑行群", body: "明天见"))
     #expect(!state.transcribing && state.dictationID == nil && state.dictationPointer == nil)
     state.discardDraft()
@@ -259,4 +269,74 @@ func mandarinAudioReachesLocalDraftReview() async throws {
     state.expireDictation(late)
     state.receiveDictation(try payload(late))
     #expect(!state.hasDraft && !state.transcribing && state.speechRetry && state.pendingText.isEmpty)
+}
+
+@MainActor
+@Test func captionsAreLocalAndAnEditedResultMustBeConfirmedOnce() async throws {
+    let state = dictationState()
+    state.reviewSpeech = true
+    state.recognizeMandarin = { _ in "星期一开会" }
+    state.startListening()
+    let clip = try #require(state.dictationID)
+    state.receivePreview(id: clip, stable: "", tentative: "星期")
+    state.receivePreview(id: clip, stable: "星期", tentative: "一")
+    #expect(state.liveTranscript == "星期一" && !state.transcriptIsFinal)
+    #expect(state.pendingText.isEmpty && state.audioSeq == 0 && state.draft.isEmpty)
+    state.confirmCaption(id: clip)
+    #expect(state.listening)
+    state.mic.onChunk?(Data([1, 2]))
+    state.stopListening()
+    await state.recognition?.value
+    #expect(state.liveTranscript == "星期一开会" && state.transcriptIsFinal)
+    state.receivePreview(id: clip, stable: "", tentative: "过期")
+    state.editCaption(id: clip)
+    state.speechCaption?.replace("星期二开会 Meeting")
+    state.confirmCaption(id: clip, explicit: false)
+    #expect(state.pendingText.isEmpty && state.liveTranscript == "星期二开会 Meeting")
+    state.confirmCaption(id: clip)
+    state.confirmCaption(id: clip)
+    #expect(state.pendingText.map(\.text) == ["星期二开会 Meeting"])
+    #expect(!state.transcribing && state.liveTranscript.isEmpty && state.dictationID == nil)
+}
+
+@MainActor
+@Test func cancelledCaptionCannotReviveOrReplaceAnotherRecording() async throws {
+    let state = dictationState()
+    state.recognizeMandarin = { _ in "旧稿" }
+    state.startListening()
+    let old = try #require(state.dictationID)
+    state.mic.onChunk?(Data([1, 2]))
+    state.stopListening()
+    let first = state.recognition
+    for _ in 0..<1_000 {
+        if state.transcriptIsFinal || state.dictationID == nil { break }
+        await Task.yield()
+    }
+    #expect(state.transcriptIsFinal && state.pendingText.isEmpty)
+    state.cancelDictation()
+    state.startListening()
+    let current = try #require(state.dictationID)
+    state.receivePreview(id: current, stable: "", tentative: "本次")
+    state.receivePreview(id: old, stable: "旧稿", tentative: "过期")
+    state.confirmCaption(id: old)
+    await first?.value
+    #expect(state.liveTranscript == "本次" && state.pendingText.isEmpty)
+    state.expireDictation(current)
+    #expect(state.speechCaption == nil && state.dictationID == nil)
+}
+
+@MainActor
+@Test func similarNamesAndConsentChangesCannotBypassCaptionReview() async throws {
+    let state = dictationState()
+    state.speechVocabulary = "群聊：周末骑行群"
+    state.recognizeMandarin = { _ in "给周末奇行群发消息说明天见" }
+    state.startListening()
+    let id = try #require(state.dictationID)
+    state.mic.onChunk?(Data([1, 2]))
+    state.stopListening()
+    await state.recognition?.value
+    #expect(state.speechCaption?.requiresReview == true && !state.hasDraft)
+    state.consent = Disclosure.Consent()
+    state.confirmCaption(id: id)
+    #expect(state.speechCaption == nil && !state.hasDraft && state.pendingText.isEmpty)
 }

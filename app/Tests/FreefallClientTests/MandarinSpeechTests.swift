@@ -3,18 +3,6 @@ import Foundation
 import Testing
 @testable import FreefallClient
 
-@Test func voiceClipRejectsLateChunksAndOversizeRequests() {
-    let clip = VoiceClip()
-    clip.append(Data([1, 2]))
-    clip.append(Data([3, 4]))
-    #expect(clip.finish() == Data([1, 2, 3, 4]))
-    clip.append(Data([5, 6]))
-    #expect(clip.finish() == nil)
-    let large = VoiceClip()
-    large.append(Data(count: VoiceClip.maximumSeconds * 48_000 + 2))
-    #expect(large.finish() == nil)
-}
-
 @Test func mandarinRejectsEmptyAndMisalignedAudio() async {
     await #expect(throws: MandarinSpeech.Failure.empty) { try await MandarinSpeech.transcribe(Data()) }
     await #expect(throws: MandarinSpeech.Failure.conversion) { try await MandarinSpeech.transcribe(Data([0])) }

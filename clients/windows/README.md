@@ -112,6 +112,15 @@ cmake -S clients/windows/speech -B .tools/speech-build -A x64 "-DWHISPER_DIR=$PW
 cmake --build .tools/speech-build --config Release --target Speech
 ```
 
-把 `.tools\speech-build\Release\Speech.exe` 和 `ggml-small-q5_1.bin` 放到 `skydiving.exe` 同一目录。按住 Ctrl + Alt + R，看到正在听再说话，松开后校对文字。识别在本机运行，主动提交给模型的转写文字可能发往云端。
+把 `.tools\speech-build\Release\Speech.exe` 和 `ggml-small-q5_1.bin` 放到 `skydiving.exe` 同一目录。按住 Ctrl + Alt + R 或悬浮窗麦克风，看到正在听再说话。新版语音助手支持实时字幕。松开后终稿在本机停留约 1.25 秒，可点“编辑”或按 Esc 取消。之后只填入输入框，不自动执行。旧版语音助手仍可在松手后整段识别。识别在本机运行，主动提交给模型的转写文字可能发往云端。
 
-Place the helper and model beside `skydiving.exe`. Hold Ctrl + Alt + R, wait for Listening, speak Mandarin, release and review. Audio stays local. Submitted transcripts may go to a cloud provider.
+Place the helper and model beside `skydiving.exe`. Hold Ctrl + Alt + R or the floating mic. Wait for Listening, then speak Mandarin. The new helper shows tentative captions. Release to preview the final text for about 1.25 seconds. Choose Edit or press Esc to cancel. Dictation only fills the request field. Older helpers still transcribe after release. Audio stays local. Submitted transcripts may go to a cloud provider.
+
+### 本地语音回归 / Offline speech regression
+
+使用本机合成的 8–25 秒普通话 WAV（16 kHz 单声道 PCM16），与模型同目录的 Speech.exe。仅检查时间、增量、终稿一致性和异常输入，不读麦克风，不打印正文。
+Use a synthetic 8–25 second Mandarin WAV (16 kHz, mono PCM16) and Speech.exe next to its model. The test checks preview timing, final parity and invalid input without microphone access or transcript logging.
+
+```powershell
+python clients/windows/tests/check_speech_stream.py path/to/Speech.exe path/to/synthetic.wav
+```

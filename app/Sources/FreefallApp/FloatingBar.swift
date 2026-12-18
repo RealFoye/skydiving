@@ -58,7 +58,8 @@ struct FloatingBar: View {
     }
 
     var status: String {
-        if state.listening { return state.talkTrigger == .button ? tr("再点麦克风发送", "Tap mic to send") : tr("松开发送", "Release to send") }
+        if state.listening { return state.talkTrigger == .button ? tr("再点麦克风结束", "Tap mic to finish") : tr("松开后核对", "Release to review") }
+        if state.transcriptIsFinal { return tr("请核对语音", "Review dictation") }
         if state.transcribing { return tr("正在识别", "Transcribing") }
         if state.localBusy && state.writingReview != nil { return tr("正在起草正文", "Drafting text") }
         if state.localBusy { return tr("正在处理", "Working") }
@@ -138,7 +139,7 @@ struct FloatingBar: View {
                     .background(state.listening ? Color(red: 0.72, green: 0.16, blue: 0.12) : Color(red: 0.14, green: 0.36, blue: 0.94), in: Circle())
             }
             .disabled(state.live || state.transcribing || state.localBusy || state.writeLocked || state.recordingShortcut)
-            .accessibilityLabel(state.listening ? tr("结束听写并发送", "Finish and send") : tr("点击说话", "Click to talk"))
+            .accessibilityLabel(state.listening ? tr("结束听写并核对", "Finish and review") : tr("点击说话", "Click to talk"))
         }
         .buttonStyle(.plain).foregroundStyle(.white).font(.system(size: 16))
         .frame(width: Self.size.width, height: Self.size.height)
@@ -261,10 +262,17 @@ extension AppDelegate {
         p.sharingType = .none
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         if let screen = NSScreen.main {
-            p.setFrameOrigin(CommandBox.barOrigin(size: size, visibleFrame: screen.visibleFrame))
+            let work = screen.visibleFrame
+            var point = CommandBox.barOrigin(size: size, visibleFrame: work)
+            point.y = max(point.y, min(work.minY + 122, work.maxY - size.height))
+            p.setFrameOrigin(point)
         }
         p.setFrameAutosaveName("SkydivingFloatingBar")
         p.orderFrontRegardless()
         floatingBar = p
+        NotificationCenter.default.addObserver(self, selector: #selector(barMoved(_:)),
+                                               name: NSWindow.didMoveNotification, object: p)
+        NotificationCenter.default.addObserver(self, selector: #selector(barMoved(_:)),
+                                               name: NSWindow.didChangeScreenNotification, object: p)
     }
 }

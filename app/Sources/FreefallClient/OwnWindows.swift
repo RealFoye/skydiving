@@ -1,4 +1,5 @@
 import CoreGraphics
+import Darwin
 import Foundation
 
 /// Freefall's own windows as the drive-mode click check sees them. AppKit
@@ -9,6 +10,25 @@ public enum OwnWindows {
     private static let lock = NSLock()
     private static var clickThrough: Set<Int> = []
     private static var takingClicks: [String: [CGRect]] = [:]
+
+    // A user may have opted into sharing the rest of this app. Suppress
+    // those frames for the entire caption lifetime, including queued frames
+    // sampled before the private panel was ordered out.
+    private static var captionVisible = false
+    private static var captionHiddenAt: UInt64 = 0
+
+    public static func setCaptionVisible(_ visible: Bool) {
+        lock.withLock {
+            if captionVisible && !visible { captionHiddenAt = mach_absolute_time() }
+            captionVisible = visible
+        }
+    }
+
+    static func mayShareOwnFrame(at time: UInt64?) -> Bool {
+        lock.withLock {
+            !captionVisible && (captionHiddenAt == 0 || (time ?? 0) > captionHiddenAt)
+        }
+    }
 
     /// Record whether window `number` ignores mouse events right now.
     public static func set(_ number: Int, ignoresMouseEvents: Bool) {

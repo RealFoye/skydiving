@@ -5,34 +5,6 @@ import FreefallCore
 import Speech
 #endif
 
-/// A single push-to-talk clip. The audio callback and the UI release event
-/// may arrive on different threads. Closing consumes the samples exactly once.
-public final class VoiceClip: Sendable {
-    private let storage = NSLock()
-    private nonisolated(unsafe) var bytes: Data? = Data()
-    public static let maximumSeconds = 120
-
-    public init() {}
-
-    public func append(_ chunk: Data) {
-        storage.withLock {
-            guard let count = bytes?.count else { return }
-            if count + chunk.count > Self.maximumSeconds * 48_000 {
-                bytes = nil // Never execute a truncated utterance.
-            } else {
-                bytes?.append(chunk)
-            }
-        }
-    }
-
-    public func finish() -> Data? {
-        storage.withLock {
-            defer { bytes = nil }
-            return bytes
-        }
-    }
-}
-
 /// Uses only installed assets. No audio file, permission change, model
 /// download or fallback to a cloud recognizer.
 public enum MandarinSpeech {
@@ -58,38 +30,74 @@ public enum MandarinSpeech {
     public static func transcribe(_ pcm: Data, vocabulary: [String] = []) async throws -> String {
         guard !pcm.isEmpty else { throw Failure.empty }
         guard pcm.count.isMultiple(of: 2), pcm.count <= VoiceClip.maximumSeconds * 48_000 else { throw Failure.conversion }
+        let audio = AsyncStream<Data> { $0.yield(pcm); $0.finish() }
+        return try await transcribe(audio, vocabulary: vocabulary) { _, _ in }
+    }
+
+    public static func transcribe(_ chunks: AsyncStream<Data>, vocabulary: [String],
+                                  preview: @escaping @Sendable (String, String) -> Void) async throws -> String {
         #if compiler(>=6.2) && canImport(Speech)
-        if #available(macOS 26.0, *), supported { return try await recognize(pcm, vocabulary: vocabulary) }
+        if #available(macOS 26.0, *), supported {
+            return try await recognize(chunks, vocabulary: vocabulary, preview: preview)
+        }
         #endif
         throw Failure.unavailable
     }
 
     #if compiler(>=6.2) && canImport(Speech)
     @available(macOS 26.0, *)
-    private static func recognize(_ pcm: Data, vocabulary: [String]) async throws -> String {
+    private static func recognize(_ chunks: AsyncStream<Data>, vocabulary: [String],
+                                  preview: @escaping @Sendable (String, String) -> Void) async throws -> String {
         guard let locale = await SpeechTranscriber.installedLocales.first(where: {
             $0.language.languageCode?.identifier == "zh" && $0.region?.identifier == "CN"
         }) else { throw Failure.unavailable }
-        let module = SpeechTranscriber(locale: locale, preset: .transcription)
+        let module = SpeechTranscriber(locale: locale, transcriptionOptions: [],
+                                       reportingOptions: [.volatileResults], attributeOptions: [])
         guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [module]) else {
             throw Failure.unavailable
         }
-        let buffer = try convert(pcm, to: format)
         try Task.checkCancellation()
         let analyzer = SpeechAnalyzer(modules: [module])
         let context = AnalysisContext()
         context.contextualStrings[.general] = ["备忘录", "微信", "微信群", "Word 文档", "公众号", "联系人"] + Array(vocabulary.prefix(80))
         // Context is optional on older recognizers. Never fall back to cloud audio.
         try? await analyzer.setContext(context)
-        let input = AsyncStream<AnalyzerInput> { continuation in
-            continuation.yield(AnalyzerInput(buffer: buffer))
-            continuation.finish()
+        // Keep conversion off the microphone callback. Coalesce its short
+        // packets, but never drop PCM. finish() flushes the last partial batch.
+        let (input, sink) = AsyncThrowingStream<AnalyzerInput, Error>.makeStream()
+        let feeder = Task {
+            var pending = Data()
+            var total = 0
+            do {
+                for await chunk in chunks {
+                    try Task.checkCancellation()
+                    guard chunk.count <= VoiceClip.maximumSeconds * 48_000 - total else { throw Failure.conversion }
+                    total += chunk.count
+                    pending.append(chunk)
+                    if pending.count >= 9_600 && pending.count.isMultiple(of: 2) {
+                        sink.yield(AnalyzerInput(buffer: try convert(pending, to: format)))
+                        pending.removeAll(keepingCapacity: true)
+                    }
+                }
+                try Task.checkCancellation()
+                guard total > 0, pending.count.isMultiple(of: 2) else { throw Failure.empty }
+                if !pending.isEmpty { sink.yield(AnalyzerInput(buffer: try convert(pending, to: format))) }
+                sink.finish()
+            } catch { sink.finish(throwing: error) }
         }
+        defer { feeder.cancel(); sink.finish() }
         return try await withTaskCancellationHandler {
             let reader = Task { () throws -> String in
                 var words = ""
-                for try await result in module.results where result.isFinal {
-                    words += String(result.text.characters)
+                for try await result in module.results {
+                    try Task.checkCancellation()
+                    let next = String(result.text.characters)
+                    if result.isFinal {
+                        words += next
+                        preview(words, "")
+                    } else {
+                        preview(words, next)
+                    }
                 }
                 return words.trimmingCharacters(in: .whitespacesAndNewlines)
             }
@@ -109,6 +117,8 @@ public enum MandarinSpeech {
                 throw error
             }
         } onCancel: {
+            feeder.cancel()
+            sink.finish(throwing: CancellationError())
             Task { await analyzer.cancelAndFinishNow() }
         }
     }

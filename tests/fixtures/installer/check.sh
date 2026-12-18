@@ -6,6 +6,11 @@ set -eu
   exit 2
 }
 # {{REPO_SLUG}} is intentionally never filled in this fixture.
+# Git Bash normalizes HOME and TMPDIR but leaves custom variables in Win32
+# format. Compare both paths in the same namespace before allowing writes.
+if command -v cygpath >/dev/null 2>&1; then
+  FREEFALL_INSTALL_DIR=$(cygpath -u "$FREEFALL_INSTALL_DIR")
+fi
 case "$FREEFALL_INSTALL_DIR" in
   "$HOME/../"*) exit 2 ;;
   "${HOME%/*}"/*) ;;

@@ -12,6 +12,8 @@ mod practice;
 pub fn practice() -> windows::core::Result<()> {
     practice::run(false)
 }
+#[path = "writer_caption.rs"]
+mod caption;
 #[path = "writer_float.rs"]
 mod floating;
 #[path = "writer_vault.rs"]
@@ -389,6 +391,7 @@ extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
 struct Window {
     h: HWND,
     float: Floating,
+    caption: caption::Caption,
     folded: bool,
     editor: Editor,
     worker: Option<Service>,
@@ -506,6 +509,7 @@ impl Window {
             let mut win = Self {
                 h,
                 float: Floating::new(h)?,
+                caption: caption::Caption::new(h)?,
                 folded: false,
                 editor: Editor::default(),
                 worker: None,
@@ -1799,7 +1803,11 @@ pub fn run() -> windows::core::Result<()> {
                         continue;
                     }
                     ACTION => {
-                        win.action(msg.wParam.0);
+                        match msg.wParam.0 {
+                            caption::CANCEL | caption::EDIT => win.caption_action(msg.wParam.0, msg.lParam.0),
+                            floating::FLOAT_TALK => win.begin_voice(Trigger::Button),
+                            id => win.action(id),
+                        }
                         continue;
                     }
                     EXIT => {
@@ -1817,6 +1825,10 @@ pub fn run() -> windows::core::Result<()> {
                         if win.folded {
                             win.float.show(true);
                         }
+                        continue;
+                    }
+                    WM_TIMER if msg.wParam.0 == 2 => {
+                        win.collect_voice();
                         continue;
                     }
                     WM_TIMER => {
@@ -1867,10 +1879,41 @@ pub fn run() -> windows::core::Result<()> {
 pub fn check_controls(dir: &Path) -> Result<(), ()> {
     let mut win = Window::new(None).map_err(|_| ())?;
     practice::run(true).map_err(|_| ())?;
+    win.caption.offline_check()?;
     if !win.float.title().contains("Skydiving") {
         return Err(());
     }
     // Simulated recognition, never open a real audio device in a check.
+    win.caption.begin();
+    win.voice = Some(
+        Job::start(String::new(), |_, tx| {
+            let _ = tx.send(freefall_windows::speech::Notice::Stage(
+                freefall_windows::speech::Stage::Listening,
+            ));
+            let _ = tx.send(freefall_windows::speech::Notice::Partial("未确认的语音".into()));
+            Ok("这个终稿被取消".into())
+        })
+        .map_err(|_| ())?,
+    );
+    let start = Instant::now();
+    while !win
+        .voice
+        .as_ref()
+        .is_some_and(|j| j.stage == freefall_windows::speech::Stage::Review)
+    {
+        if start.elapsed() > Duration::from_secs(2) {
+            return Err(());
+        }
+        win.collect_voice();
+        if !text(win.child(REQUEST)).is_empty() {
+            return Err(());
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    win.cancel_current();
+    if win.voice.is_some() || !text(win.child(REQUEST)).is_empty() {
+        return Err(());
+    }
     let fake = || Job::start(String::new(), |_, _| Ok("点击搜索按钮".into())).map_err(|_| ());
     win.voice = Some(fake()?);
     win.refresh();

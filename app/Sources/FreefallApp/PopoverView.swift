@@ -74,6 +74,7 @@ struct PopoverView: View {
 
     var statusText: (String, Color) {
         if state.localBusy { return (tr("正在处理", "Working"), OB.accentText) }
+        if state.transcriptIsFinal { return (tr("请核对语音", "Review dictation"), OB.accentText) }
         if state.transcribing { return (tr("正在识别", "Transcribing"), OB.accentText) }
         if state.listening { return (BuddyState.listening.word, OB.accentText) }
         switch state.status {
@@ -165,8 +166,8 @@ struct PopoverView: View {
             }
             .buttonStyle(.plain)
             .disabled(state.transcribing || state.live)
-            .accessibilityLabel(state.listening ? tr("停止听写并发送", "Stop listening and send") : tr("说话", "Talk"))
-            .help(state.listening ? tr("点击结束录音并发送", "Click to finish and send") : tr("按住 \(state.companion.talk.display) 说话", "Hold \(state.companion.talk.display) to talk"))
+            .accessibilityLabel(state.listening ? tr("结束听写并核对", "Finish and review") : tr("说话", "Talk"))
+            .help(state.listening ? tr("点击结束录音并核对", "Click to finish and review") : tr("按住 \(state.companion.talk.display) 说话", "Hold \(state.companion.talk.display) to talk"))
             Button(action: submit) {
                 Image(systemName: "arrow.up").font(.system(size: 15, weight: .bold))
                     .foregroundStyle(OB.actionText).frame(width: 32, height: 32).background(OB.action, in: Circle())
@@ -319,7 +320,7 @@ struct PopoverView: View {
             Circle().fill(statusText.1).frame(width: 6, height: 6)
             Text(statusText.0).font(T.caption)
             if state.listening {
-                Text(state.talkTrigger == .button ? tr("再点麦克风发送", "Click mic again to send") : tr("松开发送", "Release to send"))
+                Text(state.talkTrigger == .button ? tr("再点麦克风结束", "Click mic again to finish") : tr("松开核对", "Release to review"))
                     .font(T.caption)
             } else if !state.transcribing {
                 Text(tr("按住 \(state.companion.talk.display) 说话", "Hold \(state.companion.talk.display) to talk")).font(T.caption)

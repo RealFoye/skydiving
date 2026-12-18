@@ -10,9 +10,17 @@ import Testing
 @Suite(.serialized) struct FlightDispatchTests {
     static let display = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1512, heightPt: 982, scale: 1)
 
-    func waitUntil(_ timeout: Double = 2, _ cond: () -> Bool) async {
-        let end = Date().addingTimeInterval(timeout)
-        while !cond() && Date() < end { try? await Task.sleep(nanoseconds: 5_000_000) }
+    /// pump must enqueue the action immediately. Follow it through both serial
+    /// queues, sampling at the marker itself (before the test task resumes).
+    /// No animation tick or timer should be needed, even with Reduce Motion.
+    @MainActor func checkImmediateDispatch(_ s: ClientSession, count: @escaping @MainActor () -> Int) async {
+        let completed: Int = await withCheckedContinuation { marker in
+            s.pump()
+            s.work.async {
+                DispatchQueue.main.async { marker.resume(returning: count()) }
+            }
+        }
+        #expect(completed == 1)
     }
 
     func session() -> (ClientSession, OverlayController) {
@@ -30,25 +38,18 @@ import Testing
     @MainActor @Test func clickRunsWhileTheCompanionIsStillFlying() async throws {
         let (s, overlay) = session()
         overlay.model.advance(pointer: .zero)
-        var done: [(line: String, out: ExecOutcome, flying: Bool, at: Double)] = []
-        s.events.commandDone = { c, out in done.append((c.line, out, overlay.model.flight != nil, BuddyModel.now)) }
-
-        let ready = BuddyModel.now
+        var done: [(out: ExecOutcome, flying: Bool)] = []
+        s.events.commandDone = { _, out in done.append((out, overlay.model.flight != nil)) }
         s.queue = [WireCommand(cmdID: "c1", line: "click 900 500", frameSeq: 1, mode: "dry-run")]
-        s.pump()
-        // With Reduce Motion on, the companion jumps there and a click used to wait 150 ms.
-        let lands = overlay.model.flight.map { $0.startTime + $0.duration } ?? ready + 0.15
-        // No frame step runs here, so a click held for the landing would never come.
-        await waitUntil { !done.isEmpty }
+        await checkImmediateDispatch(s) { done.count }
         let first = try #require(done.first)
         #expect(first.out.ok && first.out.via == "dry-run")
         #expect(first.flying || Theme.Motion.reduce)
-        #expect(first.at < lands, "acted \(Int((first.at - ready) * 1000)) ms after ready; the flight lands at \(Int((lands - ready) * 1000)) ms")
         #expect(first.out.planned.filter { $0.kind == .mouseDown }.count == 1)
         #expect(s.executor.postedCount == 0)
-        print("flight dispatch: ready 0 ms, done \(Int((first.at - ready) * 1000)) ms, lands \(Int((lands - ready) * 1000)) ms")
 
         // The landing (and its ripple) runs nothing a second time.
+        let lands = overlay.model.flight.map { $0.startTime + $0.duration } ?? BuddyModel.now
         overlay.model.advance(pointer: .zero, now: lands + 0.2)
         try await Task.sleep(nanoseconds: 50_000_000)
         #expect(overlay.model.flight == nil)
@@ -66,8 +67,7 @@ import Testing
         s.events.commandDone = { _, out in done.append((out, overlay.model.flight != nil)) }
         s.queue = [WireCommand(cmdID: "c1", line: "press #1", frameSeq: 1, mode: "dry-run",
                                element: .init(table: table, n: 1))]
-        s.pump()
-        await waitUntil { !done.isEmpty }
+        await checkImmediateDispatch(s) { done.count }
         let first = try #require(done.first)
         // The executor's answer comes back while the Drop is still on its way.
         #expect(first.out.error == "no_target_app")

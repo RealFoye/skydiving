@@ -3,6 +3,7 @@
 use super::*;
 use freefall_windows::agent::{self, Mode, Next, Planner, Task};
 use freefall_windows::desktop::Gate;
+use freefall_windows::desktop::readiness::{self, After};
 use freefall_windows::desktop::{self, Action, Issue, Kind, Target};
 use freefall_windows::win::{ax::WinAx, probe};
 use std::sync::mpsc;
@@ -87,6 +88,10 @@ fn issue(i: Issue) -> &'static str {
             "模型未回复。检查服务、额度或视觉支持，请核对之前的操作。",
             "Model unavailable. Check service, quota and vision support.",
         ),
+        Issue::NoBrain => tr(
+            "无法启动内置大脑，请核对解压目录。",
+            "Bundled planner unavailable. Check the extracted folder.",
+        ),
         Issue::VisionUnavailable => tr(
             "本机服务的模型不支持图片。请取消附图或切换模型。",
             "The local brain has no vision support. Turn off images or switch models.",
@@ -122,6 +127,10 @@ fn issue(i: Issue) -> &'static str {
         Issue::Unavailable => tr(
             "控件不可用。请核对控件类型、是否只读、输入框是否为空。",
             "Unavailable. Check type, read-only state and field contents.",
+        ),
+        Issue::NoTransition => tr(
+            "按钮已调用，未看到稳定的新控件，已停在这一步。请核对结果，勿重复点击。",
+            "Button invoked. No stable new control observed. Check the result before continuing.",
         ),
         Issue::Unconfirmed => tr(
             "操作可能已执行，请核对目标窗口。不会自动重试。",
@@ -161,7 +170,6 @@ impl Request {
         self.events
             .send(Event::Receipt(format!("{step}. {note}")))
             .map_err(|_| Issue::Stale)?;
-        std::thread::sleep(Duration::from_millis(240));
         Ok(())
     }
 
@@ -202,11 +210,7 @@ impl Request {
                         return Err(Issue::Unavailable);
                     }
                     let mut ax = WinAx::single()?;
-                    let list = match ax.controls(&self.t) {
-                        Ok(list) => list,
-                        Err(Issue::Unavailable) if pictures => Vec::new(),
-                        Err(e) => return Err(e),
-                    };
+                    let list = self.observe(&mut ax, None, pictures)?;
                     self.valid()?;
                     let jpeg = if pictures {
                         Some(freefall_windows::win::capture::one_window(&self.t).map_err(|_| Issue::NoFrame)?)
@@ -263,6 +267,7 @@ impl Request {
     }
 }
 struct Request {
+    after: Option<After>,
     mode: Mode,
     owner: isize,
     t: Target,
@@ -273,14 +278,19 @@ struct Request {
 }
 impl Request {
     fn valid(&self) -> Result<(), Issue> {
+        if !self.gate.waiting() {
+            return Err(Issue::Stale);
+        }
+        self.check_target()
+    }
+    fn check_target(&self) -> Result<(), Issue> {
         let now = identify(probe::raw_window(probe::hwnd(self.t.window)));
         if self.since.elapsed() > LIMIT {
             return Err(Issue::Timeout);
         }
-        if !self.gate.waiting()
-            || !self
-                .t
-                .allowed(now.as_ref(), unsafe { GetForegroundWindow().0 as isize }, self.owner)
+        if !self
+            .t
+            .allowed(now.as_ref(), unsafe { GetForegroundWindow().0 as isize }, self.owner)
         {
             return Err(Issue::Stale);
         }
@@ -308,7 +318,47 @@ impl Request {
         self.valid()?;
         self.gate.claim()
     }
+    fn observe(
+        &mut self,
+        ax: &mut WinAx,
+        next: Option<&Action>,
+        pictures: bool,
+    ) -> Result<Vec<desktop::Control>, Issue> {
+        let Some(after) = &self.after else {
+            return match ax.controls(&self.t) {
+                Err(Issue::Unavailable) if pictures => Ok(Vec::new()),
+                result => result,
+            };
+        };
+        let started = Instant::now();
+        let mut announced = false;
+        after.observe(next, || {
+            self.valid()?;
+            if !announced && started.elapsed() >= Duration::from_millis(400) {
+                announced = true;
+                self.events
+                    .send(Event::Progress(
+                        tr(
+                            "正在等窗口更新，只核对控件，不重复操作…",
+                            "Waiting for controls. No action is being repeated…",
+                        )
+                        .into(),
+                    ))
+                    .map_err(|_| Issue::Stale)?;
+            }
+            if unsafe { IsIconic(probe::hwnd(self.t.window)).as_bool() } {
+                return Err(Issue::Unavailable);
+            }
+            let list = ax.controls(&self.t)?;
+            self.valid()?;
+            Ok(list)
+        })
+    }
     fn resize(&mut self, cmd: u32, title: &str) -> Outcome {
+        if matches!(self.after, Some(After::Invoked(_))) {
+            self.observe(&mut WinAx::single()?, None, false)?;
+        }
+        self.after = Some(After::Verified);
         self.confirm(title.to_owned())?;
         let h = probe::hwnd(self.t.window);
         self.commit()?;
@@ -317,7 +367,7 @@ impl Request {
             .map_err(|_| Issue::Unconfirmed)?;
         for _ in 0..30 {
             std::thread::sleep(Duration::from_millis(50));
-            if identify(probe::raw_window(h)).as_ref() != Some(&self.t) {
+            if !self.gate.submitted() || identify(probe::raw_window(h)).as_ref() != Some(&self.t) {
                 break;
             }
             let (min, max) = unsafe { (IsIconic(h).as_bool(), IsZoomed(h).as_bool()) };
@@ -343,7 +393,7 @@ impl Request {
             return Err(Issue::Unavailable);
         }
         let mut ax = WinAx::single()?;
-        let list = ax.controls(&self.t)?;
+        let list = self.observe(&mut ax, action.as_ref(), false)?;
         self.valid()?;
         let Some(action) = action else {
             let names: Vec<_> = list
@@ -406,7 +456,9 @@ impl Request {
             ),
             _ => return Err(Issue::Unavailable),
         };
-        if self.mode.confirm(action) {
+        // A changed control list is not proof of a button's effect. Even
+        // auto-fill needs fresh confirmation immediately after an invocation.
+        if self.mode.review_step(action, self.after.as_ref()) {
             self.confirm(desc)?;
         } else {
             self.valid()?;
@@ -417,6 +469,15 @@ impl Request {
             return Err(Issue::Stale);
         }
         let live = ax.live(j, &self.t, original, Some(&node))?;
+        self.after = Some(if matches!(action, Action::Click(_)) {
+            After::Invoked(next)
+        } else {
+            After::Verified
+        });
+        let still_here = || {
+            self.check_target()?;
+            ax.live(j, &self.t, original, Some(&live)).map(|_| ())
+        };
         // SAFETY: same COM apartment. Recheck identity and cancellation at
         // the last possible point before a single, non-repeatable mutation.
         unsafe {
@@ -434,9 +495,14 @@ impl Request {
                     if before != desired {
                         pattern.Toggle().map_err(|_| Issue::Unconfirmed)?;
                     }
-                    if pattern.CurrentToggleState().ok() != Some(desired) {
-                        return Err(Issue::Unconfirmed);
-                    }
+                    readiness::verify(&self.gate, || {
+                        still_here()?;
+                        let state = pattern.CurrentToggleState().map_err(|_| Issue::Unconfirmed)?;
+                        if state != desired && state != before {
+                            return Err(Issue::Unconfirmed);
+                        }
+                        Ok(state == desired)
+                    })?;
                     Ok(tr("已核对复选框状态。", "Checkbox state verified.").into())
                 }
                 Action::SelectTab(_) => {
@@ -448,9 +514,14 @@ impl Request {
                     if !selected {
                         item.Select().map_err(|_| Issue::Unconfirmed)?;
                     }
-                    if !item.CurrentIsSelected().is_ok_and(|s| s.as_bool()) {
-                        return Err(Issue::Unconfirmed);
-                    }
+                    readiness::verify(&self.gate, || {
+                        still_here()?;
+                        let state = item.CurrentIsSelected().map_err(|_| Issue::Unconfirmed)?.as_bool();
+                        if selected && !state {
+                            return Err(Issue::Unconfirmed);
+                        }
+                        Ok(state)
+                    })?;
                     Ok(tr("已核对选中的标签页。", "Tab selection verified.").into())
                 }
                 Action::Click(_) => {
@@ -479,13 +550,15 @@ impl Request {
                     field
                         .SetValue(&BSTR::from(value.as_str()))
                         .map_err(|_| Issue::Unconfirmed)?;
-                    if live.CurrentIsPassword().is_ok_and(|b| !b.as_bool())
-                        && field.CurrentValue().is_ok_and(|s| s == *value)
-                    {
-                        Ok(tr("已回读核对填入的文字。", "Text verified by readback.").into())
-                    } else {
-                        Err(Issue::Unconfirmed)
-                    }
+                    readiness::verify(&self.gate, || {
+                        still_here()?;
+                        if !live.CurrentIsPassword().is_ok_and(|b| !b.as_bool()) {
+                            return Err(Issue::Unconfirmed);
+                        }
+                        let actual = field.CurrentValue().map_err(|_| Issue::Unconfirmed)?;
+                        readiness::field_matches(&String::from_utf16(&actual).map_err(|_| Issue::Unconfirmed)?, value)
+                    })?;
+                    Ok(tr("已回读核对填入的文字。", "Text verified by readback.").into())
                 }
                 _ => Err(Issue::Unavailable),
             }
@@ -622,7 +695,7 @@ impl Window {
             Work::Local(steps)
         } else {
             let mode = match choice {
-                1 => Mode::Review,
+                1 | 4 => Mode::Review,
                 2 => Mode::Guide,
                 3 => Mode::AutoFill,
                 _ => return,
@@ -650,6 +723,13 @@ impl Window {
                 return;
             }
             let provider = self.prefs.provider;
+            if choice == 4 && provider == Provider::Existing {
+                self.status(tr(
+                    "8765 已使用共享大脑，请选 AI 逐步核对。",
+                    "Port 8765 uses its own planner. Choose AI review.",
+                ));
+                return;
+            }
             let destination = if provider.cloud() {
                 tr("将发往云模型，可能计费。", "Cloud model. Charges may apply.")
             } else if provider == Provider::Existing {
@@ -669,11 +749,15 @@ impl Window {
                 tr("不发送画面。", "No images.")
             };
             let policy = match mode {
+                Mode::Review if choice == 4 => tr(
+                    "内置大脑可并行分析，可能额外调用模型并计费。每次操作都需确认。",
+                    "The bundled planner can run parallel analysis with extra model calls and fees. Review each action.",
+                ),
                 Mode::Review => tr("每一步都需要你确认。", "Review each action."),
                 Mode::Guide => tr("只指引，不操作。", "Guide only. No actions."),
                 Mode::AutoFill => tr(
-                    "本次允许自动填空，应用可能自动保存或提交。其他操作仍需确认。",
-                    "Auto-fill for this task only. Apps may save or submit text automatically. Other actions require review.",
+                    "本次允许自动填空，应用可能自动提交。其他动作和点击后的第一步需确认。",
+                    "Auto-fill may submit text. Review other actions and the step after each button.",
                 ),
             };
             let ask_text = format!(
@@ -708,7 +792,12 @@ impl Window {
                 model: self.prefs.model.clone(),
                 key: self.active_key.clone(),
             };
-            let Ok(planner) = Planner::new(setup, pictures) else {
+            let planned = if choice == 4 {
+                Planner::bundled(setup, pictures)
+            } else {
+                Planner::new(setup, pictures)
+            };
+            let Ok(planner) = planned else {
                 self.status(issue(Issue::Model));
                 return;
             };
@@ -726,6 +815,7 @@ impl Window {
         let gate = Arc::new(Gate::default());
         let since = Instant::now();
         let mut request = Request {
+            after: None,
             mode: Mode::Review,
             owner: self.h.0 as isize,
             t,

@@ -1,5 +1,7 @@
 //! Local one-window command vocabulary. No model, coordinates, fuzzy
 //! matching, implicit send, or search for a substitute target.
+pub mod readiness;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
     pub window: isize,
@@ -147,9 +149,11 @@ pub enum Issue {
     Ambiguous,
     Unavailable,
     Unconfirmed,
+    NoTransition,
     Timeout,
     NoFrame,
     VisionUnavailable,
+    NoBrain,
     Model,
     InvalidPlan,
     Repeated,
@@ -166,6 +170,9 @@ pub fn eligible(password: Option<bool>, enabled: bool, offscreen: bool, same_pro
 #[derive(Default)]
 pub struct Gate(std::sync::atomic::AtomicU8);
 impl Gate {
+    pub fn submitted(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire) == 1
+    }
     pub fn waiting(&self) -> bool {
         self.0.load(std::sync::atomic::Ordering::Acquire) == 0
     }

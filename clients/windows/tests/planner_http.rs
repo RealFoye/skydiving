@@ -69,3 +69,44 @@ fn planner_over_local_winhttp() {
         Err(Issue::Stale)
     );
 }
+
+#[test]
+#[ignore = "Use check_portable.py with a local stub and a packaged planner beside the test EXE"]
+fn portable_planner_uses_shared_scheduler() {
+    let provider = match std::env::var("SKYDIVING_FIXTURE_PORT").as_deref() {
+        Ok("11434") => Provider::Ollama,
+        Ok("1234") => Provider::LmStudio,
+        _ => panic!("start the fixture"),
+    };
+    let setup = Setup {
+        provider,
+        model: "fixture-model".into(),
+        key: String::new(),
+    };
+    assert!(freefall_windows::portable::available());
+    let mut planner = Planner::bundled(setup, false).unwrap();
+    let gate = Gate::default();
+    planner.prepare(&gate).unwrap();
+    let mut task = Task::new("先写主题，同时写提醒，再把两者合并，然后填入标题", Mode::Review).unwrap();
+    let controls = [Control {
+        kind: Kind::Field,
+        name: "标题".into(),
+        id: "not-shared".into(),
+        bounds: [2, 3, 4, 5],
+    }];
+    let expected = Action::Fill {
+        field: "标题".into(),
+        value: "春游请带水".into(),
+    };
+    assert_eq!(
+        planner.decide(&task, &controls, None, &gate),
+        Ok(Next::Act(expected.clone()))
+    );
+    task.receipt(expected);
+    assert_eq!(
+        planner.decide(&task, &controls, None, &gate),
+        Ok(Next::Reply("已核对".into()))
+    );
+    gate.cancel();
+    assert_eq!(planner.decide(&task, &controls, None, &gate), Err(Issue::Stale));
+}

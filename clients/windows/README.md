@@ -27,11 +27,36 @@ cargo build --release --locked --manifest-path clients/Cargo.toml -p freefall-wi
 
 Open the widget or press Ctrl + Alt + S. Choose **One window → Practice**. Return to the main window, refresh and select **Skydiving Practice**. In Local mode enter `type Meeting tomorrow then check Mark important then click Search`. Keep Skydiving in front. Confirm each step, verify the result and reset before repeating. On the writing page, edit text and save a new TXT or DOCX.
 
+**等待窗口更新。** 重置后输入 `输入「春游」，然后点击搜索按钮，再点击查看结果按钮`。非空搜索会在约 700 毫秒后启用“查看结果”。后续操作等待控件列表稳定。按钮后若没有新的可用控件，程序会保守停止。按钮后的第一步需要确认，即使选择了自动填空。调用成功不能证明已保存或送达。
+
+**Delayed updates.** Reset and try `type Spring then click Search then click View results`. A nonempty search enables View results after about 700 ms. The client waits for stable controls. Without a new control after a button it may stop. Review the step following a button even in auto-fill mode. Always verify the actual outcome.
+
 ## 模型和边界 · Models and limits
 
 本地指令无需密钥。AI 模式可直连 DeepSeek、OpenRouter 或已启动的本机 Ollama、LM Studio。选择 Skydiving · 8765 时，须另启可信本机服务，写作需支持 `writing.draft`，窗口规划需支持 `/v1/window`。只指引模式不点击。自动填空仅对本次空白输入框生效，应用可能自动提交。其他操作逐步核对。默认不附图，启用后按轮发送选定窗口图像。暂不提供 Mac 的全局接管、连续视频或画布绘制。结果不明时检查目标，避免重复操作。
 
 Use DeepSeek, OpenRouter, or locally running Ollama or LM Studio. Skydiving on port 8765 requires a separate trusted service with `writing.draft` for writing and `/v1/window` for window planning. Guide only never clicks. Auto-fill applies to empty fields for one task. Apps may submit automatically. Other actions require review. Optional images share the selected window per turn. No desktop takeover, continuous video or canvas drawing in this preview. Verify uncertain results before retrying.
+
+## 可选内置规划 · Optional bundled planner
+
+如需在单窗口任务内并行分析、按依赖合并结果，在干净的编译目录旁准备运行时。下列命令从仓库根目录运行，构建时需要 Python 3.12 与 pip。脚本核对固定 CPython 归档和 12 个 wheel 的 SHA-256。已有同名目录时请使用全新构建目录。启动时保留整个 `brain` 文件夹。
+
+Run these PowerShell commands from the repository root with Python 3.12 and pip. Use a fresh build directory. The script checks the pinned runtime and wheels and refuses to overwrite an existing brain. Keep the folder alongside the EXE.
+
+```powershell
+$ErrorActionPreference = "Stop"
+$builder = "clients/windows/packaging/portable_brain.py"
+$cache = ".tools/win16"
+New-Item -ItemType Directory -Path $cache
+Invoke-WebRequest "https://github.com/astral-sh/python-build-standalone/releases/download/20261124/cpython-3.12.16%2B20261124-x86_64-pc-windows-msvc-install_only_stripped.tar.gz" -OutFile "$cache/python.tar.gz"
+py -3.12 $builder --pins "$cache/pins.txt"
+py -3.12 -m pip download --no-deps --only-binary=:all: --require-hashes --platform win_amd64 --python-version 3.12 --implementation cp --abi cp312 -r "$cache/pins.txt" -d "$cache/wheels"
+py -3.12 $builder --stage clients/target/release
+```
+
+选择自己的模型并启动写作服务，在练习窗口选择“AI · 内置大脑，逐步核对”。此模式使用私有管道，按任务启停，无需另启 8765。分析可同时进行，实际操作逐步核对。任务、控件名和可选图像会交给所选模型，复合任务可能多次计费。
+
+Configure your model and start the writing service. In Practice choose **AI · bundled planner, review**. Planning runs per task over private pipes without port 8765. Review each action. The model receives the goal, control names and any opted-in images. Parallel analysis can incur multiple charges.
 
 ## 可选中文语音 · Optional Mandarin dictation
 

@@ -124,9 +124,12 @@ async def prepare(factory, goal, images):
 
 
 async def dialogue(ws, cfg):
-    factory = lambda: get_provider(cfg.provider, cfg)
     # The original client compares the entire greeting byte for byte.
-    negotiated = ws.request.headers.get("X-Skydiving-Window") == "2"
+    await plan_window(ws, lambda: get_provider(cfg.provider, cfg),
+                      negotiated=ws.request.headers.get("X-Skydiving-Window") == "2")
+
+
+async def plan_window(ws, factory, *, negotiated):
     first_model = factory() if negotiated else None
     if negotiated:
         await ws.send(json.dumps({"window": 2, "images": bool(getattr(first_model, "supports_images", False))}))

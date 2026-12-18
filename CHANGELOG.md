@@ -2,6 +2,9 @@
 
 ## Unreleased · 未发布
 
+- Windows 可在本机启动随程序构建的单窗口规划器。独立的分析步骤可并行，依赖结果先合并，实际修改逐步核对。新增慢窗口回读与延迟按钮练习，状态不明时不重发操作。
+- Windows can run the shared window planner over private pipes. Independent analysis can overlap. The client checks delayed updates without repeating the action. See the [Windows build instructions](clients/windows/README.md) for the optional runtime and practice task.
+
 - [Windows 11 x64 源码预览](clients/windows/README.md)加入悬浮窗、可选普通话语音、写作和新建 TXT、DOCX。先在练习窗口试填字、勾选和点击。AI 任务默认不附图，逐轮按选定窗口声明候选操作。完整语音需另配本地模型。
 - The Windows source preview adds a floating window, optional local Mandarin dictation, document writing and single-window tasks. The local planning service supports both window protocol versions. Windows checks build the client and test hidden controls independently of the Mac job.
 

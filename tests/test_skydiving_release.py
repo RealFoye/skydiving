@@ -110,3 +110,21 @@ def test_windows_source_preview_keeps_both_platforms_buildable():
     assert "cargo build --locked" in text and "--bin skydiving" in text
     assert "cargo test --locked" in text and "--test writer_preview" in text
     assert "FREEFALL_WINDOWS_E2E" not in text
+
+
+def test_windows_source_includes_bundled_planner_and_readiness(tmp_path):
+    import runpy
+
+    for path in ("src/freefall/server/portable.py", "clients/windows/src/portable.rs",
+                 "clients/windows/src/desktop/readiness.rs", "clients/windows/tests/check_portable.py"):
+        assert (ROOT / path).is_file()
+    builder = runpy.run_path(str(ROOT / "clients/windows/packaging/portable_brain.py"))
+    assert set(builder["pins"]()) == builder["PACKAGES"]
+    stage = builder["stage"]
+    stage.__globals__["collect"] = lambda: {"brain/Lib/example": b"sample"}
+    (tmp_path / "skydiving.exe").touch()
+    stage(tmp_path)
+    import pytest
+    with pytest.raises(FileExistsError):
+        stage(tmp_path)
+    assert (tmp_path / "brain/Lib/example").read_bytes() == b"sample"

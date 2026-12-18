@@ -3,6 +3,7 @@ import asyncio
 import base64
 import io
 import json
+from types import SimpleNamespace
 
 import pytest
 from PIL import Image
@@ -12,7 +13,39 @@ from websockets.exceptions import ConnectionClosed
 
 from freefall.config import Config
 from freefall.providers.fake import FakeProvider
-from freefall.server import Hub, window
+from freefall.server import Hub, portable, window
+
+
+@pytest.mark.parametrize("provider, key, url", [
+    ("DeepSeek", "fixture", "https://api.deepseek.com"),
+    ("OpenRouter", "fixture", "https://openrouter.ai/api/v1"),
+    ("Ollama", "", "http://127.0.0.1:11434/v1"),
+    ("LmStudio", "", "http://127.0.0.1:1234/v1"),
+])
+def test_bundled_provider_endpoints(provider, key, url):
+    factory = portable.factory_for({"provider": provider, "key": key, "model": "abc/model:1.2"})
+    instance = factory()
+    assert instance.base_url == url and instance.model == "abc/model:1.2"
+    assert instance.headers().get("authorization") == ("Bearer fixture" if key else None)
+    assert factory() is not instance
+
+
+@pytest.mark.parametrize("change", [
+    {"provider": "Other"}, {"provider": "Ollama"}, {"provider": "LmStudio"},
+    {"key": ""}, {"key": "fixture\nheader"}, {"key": "x" * 1025},
+    {"model": "fixture"}, {"model": "sk-synthetic"}, {"model": "https://example.com"},
+    {"model": "abc\nid"}, {"model": "x" * 129}, {"base_url": "https://example.com"},
+])
+def test_bundled_provider_rejects_invalid_setup(change):
+    with pytest.raises(ValueError):
+        portable.factory_for({"provider": "DeepSeek", "key": "fixture", "model": "abc", **change})
+
+
+@pytest.mark.parametrize("data", [b"", b"abc", b"abcde\n", b"\xff\n"])
+def test_private_pipe_requires_bounded_utf8_lines(monkeypatch, data):
+    monkeypatch.setattr(portable.sys, "stdin", SimpleNamespace(buffer=io.BytesIO(data)))
+    with pytest.raises(ValueError):
+        portable.read_frame(5)
 
 
 def wire(turn=1, goal="在空框内输入周五", jpeg=None, history=None):
@@ -20,6 +53,24 @@ def wire(turn=1, goal="在空框内输入周五", jpeg=None, history=None):
         "goal": goal, "mode": "act", "history": history or [],
         "controls": [{"id": 1, "kind": "field", "name": "主题"}],
     }, "jpeg": jpeg})
+
+
+def test_bundled_main_negotiates_and_plans_over_private_pipes(monkeypatch):
+    config = {"provider": "DeepSeek", "key": "private-fixture", "model": "fixture-model"}
+    request = json.loads(wire())
+    request["state"]["capabilities"] = {"fill": [1], "guide": [1]}
+    decision = {"op": "finish", "text": "核对完成"}
+    fake = FakeProvider(script=[json.dumps(decision, ensure_ascii=False)])
+    payload = "".join(json.dumps(x, ensure_ascii=False) + "\n" for x in [config, request])
+    output = io.BytesIO()
+    monkeypatch.setattr(portable, "DeepSeekProvider", lambda *_: fake)
+    monkeypatch.setattr(portable.sys, "stdin", SimpleNamespace(buffer=io.BytesIO(payload.encode())))
+    monkeypatch.setattr(portable.sys, "stdout", SimpleNamespace(buffer=output))
+    asyncio.run(portable.main())
+    assert [json.loads(line) for line in output.getvalue().splitlines()] == [
+        {"window": 2, "images": True}, {"turn": 1, "decision": decision},
+    ]
+    assert "private-fixture" not in repr(fake.calls)
 
 
 def test_one_window_text_and_image_session(monkeypatch):

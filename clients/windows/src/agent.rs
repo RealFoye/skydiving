@@ -25,6 +25,10 @@ impl Mode {
     pub fn confirm(self, action: &Action) -> bool {
         !(self == Self::AutoFill && matches!(action, Action::Fill { .. }))
     }
+
+    pub fn review_step(self, action: &Action, after: Option<&crate::desktop::readiness::After>) -> bool {
+        self.confirm(action) || matches!(after, Some(crate::desktop::readiness::After::Invoked(_)))
+    }
 }
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
@@ -232,11 +236,12 @@ fn direct(setup: &Setup, state: &Value, jpeg: Option<&str>) -> Vec<u8> {
 
 pub struct Planner {
     setup: Setup,
-    socket: Option<WsTransport>,
+    socket: Option<Box<dyn Transport + Send>>,
+    bundled: bool,
     negotiated: Option<bool>,
     pictures: bool,
 }
-fn receive(socket: &mut impl Transport, gate: &Gate, timeout: u64) -> Result<String, Issue> {
+fn receive(socket: &mut (impl Transport + ?Sized), gate: &Gate, timeout: u64) -> Result<String, Issue> {
     let start = Instant::now();
     loop {
         if !gate.waiting() {
@@ -277,9 +282,18 @@ impl Planner {
         Ok(Self {
             setup,
             socket: None,
+            bundled: false,
             negotiated: None,
             pictures,
         })
+    }
+    pub fn bundled(setup: Setup, pictures: bool) -> Result<Self, Issue> {
+        if setup.provider.endpoint().is_none() {
+            return Err(Issue::Model);
+        }
+        let mut planner = Self::new(setup, pictures)?;
+        planner.bundled = true;
+        Ok(planner)
     }
     pub fn shared(socket: WsTransport, pictures: bool) -> Self {
         Self {
@@ -288,7 +302,8 @@ impl Planner {
                 model: String::new(),
                 key: String::new(),
             },
-            socket: Some(socket),
+            socket: Some(Box::new(socket)),
+            bundled: false,
             negotiated: None,
             pictures,
         }
@@ -298,14 +313,23 @@ impl Planner {
         if !gate.waiting() {
             return Err(Issue::Stale);
         }
-        if self.setup.provider != Provider::Existing || self.negotiated.is_some() {
+        if (!self.bundled && self.setup.provider != Provider::Existing) || self.negotiated.is_some() {
             return Ok(());
         }
         if self.socket.is_none() {
-            self.socket =
-                Some(WsTransport::window(DEFAULT_BRAIN_URL, Duration::from_secs(4)).map_err(|_| Issue::Model)?);
+            self.socket = Some(if self.bundled {
+                let worker = crate::portable::Worker::start(&self.setup)?;
+                self.setup.key.clear();
+                Box::new(worker)
+            } else {
+                Box::new(WsTransport::window(DEFAULT_BRAIN_URL, Duration::from_secs(4)).map_err(|_| Issue::Model)?)
+            });
         }
-        let hello = receive(self.socket.as_mut().ok_or(Issue::Model)?, gate, 5)?;
+        let hello = receive(
+            self.socket.as_deref_mut().ok_or(Issue::Model)?,
+            gate,
+            if self.bundled { 15 } else { 5 },
+        )?;
         self.negotiated = Some(negotiate(&hello, self.pictures)?);
         Ok(())
     }
@@ -320,8 +344,8 @@ impl Planner {
         self.prepare(gate)?;
         let mut state = task.observation(list);
         let jpeg = jpeg.map(base64);
-        let raw = if self.setup.provider == Provider::Existing {
-            let socket = self.socket.as_mut().ok_or(Issue::Model)?;
+        let raw = if self.bundled || self.setup.provider == Provider::Existing {
+            let socket = self.socket.as_deref_mut().ok_or(Issue::Model)?;
             if self.negotiated == Some(false) {
                 state.as_object_mut().ok_or(Issue::Model)?.remove("capabilities");
             }
@@ -412,6 +436,19 @@ pub fn local_steps(line: &str) -> Option<Vec<Action>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn new_control_after_a_button_does_not_authorize_silent_fill() {
+        use crate::desktop::readiness::After;
+        let fill = Action::Fill {
+            field: "关键词".into(),
+            value: "周五".into(),
+        };
+        assert!(!Mode::AutoFill.review_step(&fill, None));
+        assert!(!Mode::AutoFill.review_step(&fill, Some(&After::Verified)));
+        assert!(Mode::AutoFill.review_step(&fill, Some(&After::Invoked(sample()))));
+        assert!(Mode::Review.review_step(&fill, None));
+    }
+
     fn sample() -> Vec<Control> {
         [("关键词", Kind::Field), ("搜索", Kind::Button)]
             .into_iter()

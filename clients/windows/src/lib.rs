@@ -28,6 +28,7 @@ mod docx;
 pub mod frame;
 pub mod hooks;
 pub mod keys;
+pub mod portable;
 pub mod preferences;
 pub mod service;
 #[cfg(windows)]

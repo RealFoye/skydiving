@@ -591,7 +591,12 @@ impl Window {
                 tr("AI · 逐步核对", "AI · review each step"),
                 tr("AI · 只指引", "AI · guide only"),
                 tr("AI · 自动填空，其余核对", "AI · auto-fill, review others"),
-            ] {
+            ]
+            .into_iter()
+            .chain(
+                freefall_windows::portable::available()
+                    .then(|| tr("AI · 内置大脑，逐步核对", "AI · bundled planner, review")),
+            ) {
                 let value = wide(option);
                 SendMessageW(
                     win.child(POLICY),
@@ -1731,7 +1736,9 @@ pub fn check_controls(dir: &Path) -> Result<(), ()> {
     win.page(false);
     unsafe {
         let combo = win.child(POLICY);
-        if SendMessageW(combo, CB_GETCOUNT, None, None).0 != 4 || IsWindowEnabled(win.child(PICTURE)).as_bool() {
+        if SendMessageW(combo, CB_GETCOUNT, None, None).0 != 4 + isize::from(freefall_windows::portable::available())
+            || IsWindowEnabled(win.child(PICTURE)).as_bool()
+        {
             return Err(());
         }
         SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(2)), None);

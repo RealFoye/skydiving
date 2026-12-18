@@ -24,6 +24,23 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
+/// Only a process image already selected by the user. This does not
+/// consult installed-app discovery, registry or any launch source.
+pub(super) fn pinned_browser(target: &crate::desktop::Target) -> Option<impl Sized> {
+    if !matches!(
+        target.image.to_ascii_lowercase().as_str(),
+        "chrome.exe" | "msedge.exe" | "firefox.exe"
+    ) {
+        return None;
+    }
+    let path = probe::image_path(target.pid)?;
+    if !path.rsplit('\\').next()?.eq_ignore_ascii_case(&target.image) {
+        return None;
+    }
+    let (_, file) = pin::open(&path, false)?;
+    Some(file)
+}
+
 #[derive(PartialEq, Eq)]
 struct Identity {
     query: Query,

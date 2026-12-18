@@ -58,6 +58,7 @@ extension AppState {
     /// Only the instruction is sent. A reply may populate an editor, never
     /// an action, filename, target, confirmation, history entry or planner.
     func startWriting(send: ((WritingRequest) -> Bool)? = nil) {
+        guard searchBoard == nil else { return }
         guard let doc = documentDraft, let instruction = doc.instruction, !localBusy, !writeLocked else { return }
         guard provider != "Demo", disclosureAccepted, !live, !listening, !transcribing, pendingText.isEmpty,
               TaskBook.activeIndex(session: brainSession, in: tasks) == nil, overlay.model.confirm == nil else {

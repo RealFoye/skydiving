@@ -16,7 +16,7 @@ extension AppState {
     /// here; a preference change cannot send locally buffered PCM to a server.
     func startListening(from trigger: TalkTrigger = .shortcut) {
         session?.stopSpeaking()
-        guard laneBoard == nil, !writeLocked, !localBusy, !recordingShortcut, !listening, !transcribing, !live, overlay.model.confirm == nil else { return }
+        guard searchBoard == nil, laneBoard == nil, !writeLocked, !localBusy, !recordingShortcut, !listening, !transcribing, !live, overlay.model.confirm == nil else { return }
         guard disclosureAccepted else { needsDisclosure = true; showDisclosure(); return }
         guard micPermission() == .authorized else {
             if micPermission() == .notDetermined {

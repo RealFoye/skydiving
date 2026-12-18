@@ -1,0 +1,32 @@
+site	read	某关键词	在学校官网搜某关键词
+site	read	招生计划	请在这个学校的网站搜索招生计划
+site	read	入學申請	在這個學校官網搜尋「入學申請」
+site	read	报名时间	在学校官网里面搜索关键词“报名时间”
+site	read	HTTPS	在本站检索 HTTPS
+site	read	scholarships	search the official website for scholarships
+site	read	Mars	search for Mars on this school's website
+site	read	百度推广	在学校官网搜“百度推广”
+site	read	录取分数	在 https://school.edu.cn/ 站内搜索录取分数
+site	read	招生简章|录取分数	在学校网站依次搜招生简章和录取分数
+baidu	word	甲|乙	用百度搜甲写到一个新的 Word 再搜乙也写进去
+baidu	word	甲|乙	用浏览器百度搜甲写到一个新的Word，再搜乙也写进去
+baidu	word	甲|乙	請用百度搜尋甲，寫進一份新的 Word，再搜尋乙也寫進去
+baidu	word	火星|金星	用百度搜索「火星」和「金星」，整理到一份新的 Word 文档
+baidu	word	火星|月球	在浏览器用百度搜火星写道一个新的Word里面去，然后再搜月球写到里面去
+baidu	word	甲|乙	在百度搜索甲，先把结果写进一个新的Word文档，然后再去百度搜索乙，把结果也写进去
+baidu	word	Mars|Venus	search Baidu for "Mars" and "Venus", put both in a new Word document
+baidu	text	甲|乙	百度搜甲保存成 TXT，再搜乙也保存进去
+bing	text	Mars|Venus	search Bing for Mars, then search for Venus and put both in a new text file
+bing	word	气候变化|碳排放	先在必应查气候变化，然后再查碳排放，写入一个新的 Word
+google	text	C++ & Swift	用谷歌搜索「C++ & Swift」，保存为 TXT
+unclear	-	-	在本站搜甲，找不到就百度搜乙
+unclear	-	-	在官网搜甲，保存到文档并发给乙
+unclear	-	-	在 https://school.edu.cn/?k=secret 站内搜索关键词
+unclear	-	-	用百度查医保写进已有 Word
+unclear	-	-	百度搜甲写入 Word 或 TXT
+unclear	-	-	不要在学校官网搜甲
+unclear	-	-	百度搜甲再用谷歌搜乙，写到 Word
+none	-	-	新建 Word 输入“百度搜甲”
+none	-	-	打开百度
+none	-	-	搜索甲
+none	-	-	给微信张三发消息，内容是百度搜甲

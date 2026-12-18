@@ -29,6 +29,7 @@ use windows::Win32::UI::Accessibility::{
 use windows::core::BSTR;
 
 use super::probe;
+mod browser;
 use crate::uia::{self, Patterns, UiaAct, UiaElement, property};
 use crate::winlist;
 

@@ -9,6 +9,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 mod desk;
 #[path = "writer_practice.rs"]
 mod practice;
+#[path = "writer_research.rs"]
+mod scope;
 pub fn practice() -> windows::core::Result<()> {
     practice::run(false)
 }
@@ -361,7 +363,11 @@ extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             WM_COMMAND => {
                 let code = (wp.0 >> 16) as u32;
                 let id = wp.0 & 0xffff;
-                if desk::lanes::actions(id) {
+                if scope::action(id) {
+                    if scope::notice(h, id, code, lp) {
+                        let _ = PostMessageW(Some(h), ACTION, WPARAM(id), LPARAM(0));
+                    }
+                } else if desk::lanes::actions(id) {
                     if let Some(ticket) = desk::lanes::notification(h, id, code, lp) {
                         let _ = PostMessageW(Some(h), ACTION, WPARAM(id), LPARAM(ticket));
                     }
@@ -373,6 +379,7 @@ extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 }
             }
             WM_ACTIVATE if (wp.0 & 0xffff) == WA_INACTIVE as usize => {
+                scope::emergency(h);
                 desk::lanes::emergency(h);
                 return DefWindowProcW(h, msg, wp, lp);
             }
@@ -380,6 +387,7 @@ extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 let _ = PostMessageW(Some(h), ACTION, WPARAM(FOLD), LPARAM(0));
             }
             WM_CLOSE => {
+                scope::emergency(h);
                 let _ = PostMessageW(Some(h), EXIT, WPARAM(0), LPARAM(0));
             }
             WM_DESTROY => PostQuitMessage(0),
@@ -428,6 +436,7 @@ struct Window {
     voice_binding: Binding,
     voice: Option<Job>,
     desktop: desk::Panel,
+    scope: scope::Panel,
     save_warning: Option<&'static str>,
     last_body: String,
     fonts: [HFONT; 4],
@@ -438,6 +447,7 @@ impl Drop for Window {
         self.editor.stop();
         self.worker = None;
         self.voice = None;
+        self.scope.cancel();
         self.desktop.cancel();
         self.register(None, false);
         self.register(None, true);
@@ -547,6 +557,7 @@ impl Window {
                 voice_binding: Binding::default(),
                 voice: None,
                 desktop: desk::Panel::default(),
+                scope: scope::Panel::default(),
                 save_warning: None,
                 last_body: String::new(),
                 fonts: [font(13, 400), font(15, 600), font(25, 700), font(16, 400)],
@@ -668,6 +679,7 @@ impl Window {
             button(INSPECT, tr("查看控件", "Controls"))?;
             button(READ_TEXT, tr("读内容", "Read text"))?;
             desk::lanes::build(&control)?;
+            scope::build(&control)?;
             control(
                 RESULTS,
                 w!("COMBOBOX"),
@@ -804,6 +816,9 @@ impl Window {
     }
     fn fold(&mut self, folded: bool) {
         self.recording = false;
+        if folded && self.scope.open {
+            self.close_scope();
+        }
         if folded && self.desktop.busy() {
             self.end_desktop();
         }
@@ -985,7 +1000,7 @@ impl Window {
             place(TALK, p, px(137), px(122), px(32));
             place(STOP, p, px(137), px(122), px(32));
             place(DESK, p + px(132), px(137), px(122), px(32));
-            place(4, p + px(265), px(143), w - 2 * p - px(265), px(24));
+            place(4, p + px(395), px(136), w - 2 * p - px(395), px(39));
             place(REVIEW, w - p - px(134), px(95), px(134), px(36));
             place(10, p, px(179), w - 2 * p, px(24));
             place(TARGET, p, px(206), w - 2 * p - px(218), px(230));
@@ -1015,6 +1030,7 @@ impl Window {
             place(SAVE, w - p - px(329), bottom - px(59), px(94), px(37));
             place(OPEN, w - p - px(228), bottom - px(59), px(228), px(37));
             self.layout_lanes(w, bottom, p);
+            self.layout_scope(w, bottom, p);
         }
     }
 
@@ -1081,6 +1097,7 @@ impl Window {
         }
         self.setup_controls();
         self.refresh_lanes();
+        self.refresh_scope();
     }
     fn selected(&self) -> Provider {
         let idx = unsafe { SendMessageW(self.child(PROVIDER), CB_GETCURSEL, None, None).0 };
@@ -1643,7 +1660,9 @@ impl Window {
     }
 
     fn cancel_current(&mut self) {
-        if self.voice.is_some() {
+        if self.scope.open {
+            self.cancel_scope();
+        } else if self.voice.is_some() {
             self.finish_voice(Err(Failure::Cancelled));
         } else if self.desktop.busy() {
             self.end_desktop();
@@ -1652,6 +1671,9 @@ impl Window {
         }
     }
     fn action(&mut self, id: usize) {
+        if self.scope.open && !matches!(id, FOLD | FLOAT_ACTION | FLOAT_OPEN | STOP) {
+            return;
+        }
         if self.desktop.parallel() && !matches!(id, STOP | FLOAT_ACTION | FLOAT_OPEN | FOLD | SETTINGS) {
             return;
         }
@@ -1723,7 +1745,11 @@ impl Window {
             }
             FORGET => self.forget(),
             SERVICE => self.launch(),
-            GENERATE if !self.desktop.open => self.generate(),
+            GENERATE if !self.desktop.open => {
+                if self.editor.busy() || !self.offer_scope(&text(self.child(REQUEST))) {
+                    self.generate();
+                }
+            }
             SAVE | OPEN | WORD => self.save(id == OPEN, id == WORD),
             CLEAR if !self.editor.busy() && self.can_discard() => {
                 self.editor = Editor::default();
@@ -1835,6 +1861,7 @@ pub fn run() -> windows::core::Result<()> {
                         match msg.wParam.0 {
                             caption::CANCEL | caption::EDIT => win.caption_action(msg.wParam.0, msg.lParam.0),
                             floating::FLOAT_TALK => win.begin_voice(Trigger::Button),
+                            id if scope::action(id) => win.scope_action(id),
                             id if desk::lanes::actions(id) => win.lane_action(id, msg.lParam.0),
                             id => win.action(id),
                         }
@@ -1868,6 +1895,7 @@ pub fn run() -> windows::core::Result<()> {
                     WM_TIMER => {
                         win.poll_login();
                         win.collect_voice();
+                        win.collect_scope();
                         win.collect_desktop();
                         win.collect();
                         continue;
@@ -2000,6 +2028,7 @@ pub fn check_controls(dir: &Path) -> Result<(), ()> {
         }
     }
     win.check_lanes()?;
+    win.check_scope()?;
     // Offline result picker: never enumerate or open external windows.
     {
         use freefall_windows::desktop::{Target, content::Row};

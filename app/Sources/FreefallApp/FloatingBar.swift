@@ -25,15 +25,22 @@ struct FloatingBar: View {
     var settings: () -> Void = {}
     var hide: () -> Void = {}
     static let size = CGSize(width: 304, height: 58)
-    var busy: Bool { state.laneBoard?.busy == true || state.localBusy || state.menuBarActivity.isActive || TaskBook.activeIndex(session: state.brainSession, in: state.tasks) != nil || state.transcribing || state.listening }
+    var busy: Bool { state.searchBoard?.busy == true || state.laneBoard?.busy == true || state.localBusy || state.menuBarActivity.isActive || TaskBook.activeIndex(session: state.brainSession, in: state.tasks) != nil || state.transcribing || state.listening }
 
-    var hasDetails: Bool { state.laneBoard == nil && !busy && (state.pendingCorrection != nil || state.hasDraft || state.floatingNotice != nil) }
+    var hasDetails: Bool { state.searchBoard == nil && state.laneBoard == nil && !busy && (state.pendingCorrection != nil || state.hasDraft || state.floatingNotice != nil) }
 
     func openStatus(review: () -> Void) {
         if hasDetails { review() } else { expand() }
     }
 
+    private var expandTitle: String {
+        if state.searchBoard != nil { return tr("展开公开检索", "Show public search") }
+        if state.laneBoard != nil { return tr("展开并行任务", "Show parallel tasks") }
+        return tr("键盘输入", "Type a request")
+    }
+
     var title: String {
+        if state.searchBoard != nil { return tr("公开检索", "Public search") }
         if state.laneBoard != nil { return tr("并行任务", "Parallel tasks") }
         guard hasDetails else { return "Skydiving" }
         if state.pendingCorrection != nil { return tr("新指令待核对", "Review request") }
@@ -59,6 +66,7 @@ struct FloatingBar: View {
     }
 
     var status: String {
+        if let search = state.searchBoard { return search.notice + " ›" }
         if let board = state.laneBoard { return board.notice + " ›" }
         if state.listening { return state.talkTrigger == .button ? tr("再点麦克风结束", "Tap mic to finish") : tr("松开后核对", "Release to review") }
         if state.transcriptIsFinal { return tr("请核对语音", "Review dictation") }
@@ -112,14 +120,14 @@ struct FloatingBar: View {
                 }.frame(width: 118, alignment: .leading).contentShape(Rectangle())
             }
             .accessibilityLabel(title + " " + status)
-            .help(state.laneBoard != nil ? tr("展开并行任务", "Show parallel tasks") : (hasDetails ? status : tr("展开输入框", "Open command box")))
+            .help(hasDetails ? status : expandTitle)
             .popover(isPresented: $reviewing, arrowEdge: .bottom) {
                 FloatingDetail(state: state) { reviewing = false }
             }
             .onChange(of: hasDetails) { _, available in if !available { reviewing = false } }
             Button(action: expand) {
-                Image(systemName: state.laneBoard != nil ? "square.grid.2x2" : "keyboard").frame(width: 26, height: 32)
-            }.accessibilityLabel(state.laneBoard != nil ? tr("展开并行任务", "Show parallel tasks") : tr("键盘输入", "Type a request"))
+                Image(systemName: state.searchBoard != nil ? "magnifyingglass" : (state.laneBoard != nil ? "square.grid.2x2" : "keyboard")).frame(width: 26, height: 32)
+            }.accessibilityLabel(expandTitle)
             if busy {
                 Button { state.stop() } label: {
                     Image(systemName: "stop.fill").font(.system(size: 11)).foregroundStyle(.white)
@@ -142,7 +150,7 @@ struct FloatingBar: View {
                     .frame(width: 40, height: 40)
                     .background(state.listening ? Color(red: 0.72, green: 0.16, blue: 0.12) : Color(red: 0.14, green: 0.36, blue: 0.94), in: Circle())
             }
-            .disabled(state.laneBoard != nil || state.live || state.transcribing || state.localBusy || state.writeLocked || state.recordingShortcut)
+            .disabled(state.searchBoard != nil || state.laneBoard != nil || state.live || state.transcribing || state.localBusy || state.writeLocked || state.recordingShortcut)
             .accessibilityLabel(state.listening ? tr("结束听写并核对", "Finish and review") : tr("点击说话", "Click to talk"))
         }
         .buttonStyle(.plain).foregroundStyle(.white).font(.system(size: 16))
@@ -150,6 +158,8 @@ struct FloatingBar: View {
         .background(Color(nsColor: NSColor(hex: 0x17191F)), in: Capsule())
         .overlay(Capsule().strokeBorder(.white.opacity(0.2)))
         .contextMenu {
+            Button(tr("公开检索…", "Public search…")) { state.openSearch() }
+                .disabled(!state.canOpenSearch && state.searchBoard == nil)
             Button(tr("并行任务…", "Parallel tasks…")) { state.openLanes() }
                 .disabled(!state.canOpenLanes && state.laneBoard == nil)
             Button(tr("设置", "Settings"), action: settings)

@@ -73,7 +73,7 @@ struct DocumentDraft: Equatable {
     var instruction: String? = nil
 
     static func parse(_ text: String) -> Self? {
-        guard text.count <= 2000 else { return nil }
+        guard text.count <= 2000, SearchIntent.parse(text) == nil else { return nil }
         if let match = writing(text) { return match }
         guard !RequestRouting.compound(text) else { return nil }
         let insert = text.range(of: #"(?:输入|写入|写下|写上|内容是|内容为|打上|键入)"#, options: .regularExpression)
@@ -109,7 +109,7 @@ extension AppState {
     }
 
     func routeDraft(_ text: String) -> Bool {
-        guard effectiveMode != .guide, demo != .running else { return false }
+        guard searchBoard == nil, effectiveMode != .guide, demo != .running else { return false }
         guard !writeLocked || !hasDraft else { return true }
         if let doc = DocumentDraft.parse(text) {
             // In Take over, native drawing is a real desktop task. An
@@ -137,7 +137,8 @@ extension AppState {
 
     /// Only an explicit user request can enter a local helper. They
     /// don't gain authority from a model, and cannot promote a simulated run.
-    func localDenial(for app: String, continuing: Bool = false, afterWrite: Bool = false) -> String? {
+    func localDenial(for app: String, continuing: Bool = false, afterWrite: Bool = false, search: SearchBoard? = nil) -> String? {
+        guard searchBoard === search else { return tr("请先关闭检索面板。", "Close the search panel first.") }
         guard laneBoard == nil else { return tr("请先关闭并行任务面板。", "Close the parallel tasks panel first.") }
         if writeLocked && !(continuing && afterWrite) { return tr("请先核对上次写入的结果。", "Check the previous write first.") }
         guard disclosureAccepted else { return tr("请先确认数据共享说明。", "Review data sharing first.") }

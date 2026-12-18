@@ -316,7 +316,13 @@ pub(super) fn line(stage: Stage) -> &'static str {
 }
 impl Window {
     pub(super) fn begin_voice(&mut self, trigger: Trigger) {
-        if self.desktop.parallel() || self.recording || self.settings || self.voice.is_some() || !held(trigger) {
+        if self.scope.open
+            || self.desktop.parallel()
+            || self.recording
+            || self.settings
+            || self.voice.is_some()
+            || !held(trigger)
+        {
             return;
         }
         if self.editor.busy() {

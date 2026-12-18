@@ -85,7 +85,7 @@ impl Panel {
         self.lanes.cancel() | self.pending.take().is_some_and(|p| p.gate.cancel()) | started
     }
 }
-fn identify(raw: freefall_windows::winlist::RawWindow) -> Option<Target> {
+pub(super) fn identify(raw: freefall_windows::winlist::RawWindow) -> Option<Target> {
     let h = probe::hwnd(raw.hwnd);
     if raw.pid == 0
         || raw.pid == std::process::id()
@@ -1451,7 +1451,26 @@ impl Window {
             tr("请从列表中选择窗口。", "Select a window first.")
         });
     }
+    pub(super) fn selected_browser(&self) -> Option<Target> {
+        if !self.desktop.open || self.desktop.parallel() {
+            return None;
+        }
+        let i = unsafe { SendMessageW(self.child(TARGET), CB_GETCURSEL, None, None).0 };
+        self.desktop
+            .targets
+            .get(usize::try_from(i).ok()?)
+            .filter(|t| {
+                matches!(
+                    t.image.to_ascii_lowercase().as_str(),
+                    "chrome.exe" | "msedge.exe" | "firefox.exe"
+                )
+            })
+            .cloned()
+    }
     pub(super) fn start_desktop(&mut self, command: usize) {
+        if command == REVIEW && self.offer_scope(&text(self.child(REQUEST))) {
+            return;
+        }
         self.begin_request(command, None);
     }
 

@@ -30,6 +30,8 @@ pub mod hooks;
 pub mod keys;
 pub mod portable;
 pub mod preferences;
+#[cfg(any(windows, test))]
+pub mod research;
 pub mod service;
 #[cfg(windows)]
 mod service_http;

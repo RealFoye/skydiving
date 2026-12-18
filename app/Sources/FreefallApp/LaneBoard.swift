@@ -5,7 +5,7 @@ import FreefallCore
 
 extension AppState {
     var canOpenLanes: Bool {
-        laneBoard == nil && !quietSessions && effectiveMode == .background && forcedMode == nil &&
+        searchBoard == nil && laneBoard == nil && !quietSessions && effectiveMode == .background && forcedMode == nil &&
         !listening && !transcribing && !live && !wantsLive && !localBusy && !writeLocked && !hasDraft &&
         !activeDesktopTask && pendingText.isEmpty && pendingCorrection == nil && !insertPending &&
         !recordingShortcut && session?.busy != true && overlay.model.confirm == nil && demo != .running

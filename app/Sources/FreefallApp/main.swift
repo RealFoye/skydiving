@@ -36,6 +36,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var commandPanel: NSPanel?
     var floatingBar: NSPanel?
     var lanePanel: NSPanel?
+    var searchPanel: NSPanel?
     var captionPanel: CaptionPanel?
     var captionEscape: [Any] = []
     private var indicatorObserver: AnyCancellable?
@@ -96,6 +97,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         state.showDisclosure = { [weak self] in
             guard let self, self.windows["onboarding"]?.isVisible != true else { return }
             self.lanePanel?.orderOut(nil)
+            self.searchPanel?.orderOut(nil)
             self.show("disclosure")
         }
 
@@ -103,6 +105,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         state.shortcutsChanged = { [weak self] in self?.registerShortcuts() }
         state.barChanged = { [weak self] in self?.refreshBar(); self?.positionCaption() }
         state.captionChanged = { [weak self] in self?.refreshCaption() }
+        state.presentSearch = { [weak self] in self?.showSearchPanel() }
         state.presentLanes = { [weak self] in self?.showLanePanel() }
         state.laneActivityChanged = { [weak self] in
             guard let self else { return }
@@ -157,6 +160,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func openCommandBox() {
+        if state.searchBoard != nil { showSearchPanel(); return }
         if state.laneBoard != nil { showLanePanel(); return }
         guard state.onboarded else { show("onboarding"); return }
         let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
@@ -244,7 +248,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ n: Notification) {
-        state.laneBoard?.stopAll()
+        state.stopSpecialTasks()
         state.cancelPlanLogin()
         state.cancelLocalAction()
         state.cancelDictation()
@@ -264,7 +268,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         b.title = ""
         b.imagePosition = .imageOnly
         let help = tr("按住 \(state.companion.talk.display) 说话", "Hold \(state.companion.talk.display) to talk")
-        if let board = state.laneBoard {
+        if let search = state.searchBoard {
+            b.toolTip = tr("公开检索", "Public search") + " · " + search.notice
+        } else if let board = state.laneBoard {
             b.toolTip = tr("并行任务", "Parallel tasks") + " · " + board.notice
         } else {
             b.toolTip = state.status == .connected ? help + " · " + state.sendingText : help

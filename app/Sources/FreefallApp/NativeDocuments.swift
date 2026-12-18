@@ -84,6 +84,19 @@ enum NativeDocument {
         guard try Data(contentsOf: url) == data else { throw Problem.uncertain }
     }
 
+    /// New files only. The path comes from a local one-use review, never
+    /// from page text or a model. Both TXT and DOCX are read back on disk.
+    static func saveNew(body: String, plain: Bool, review: UUID, claim: () throws -> Void) throws -> URL {
+        let dir = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                              appropriateFor: nil, create: true).appendingPathComponent("Skydiving/Drafts")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let url = dir.appendingPathComponent("Skydiving-\(review.uuidString)").appendingPathExtension(plain ? "txt" : "docx")
+        try claim()
+        if plain { try writeVerified(Data(body.utf8), to: url) }
+        else { try writeDocx(body, to: url) }
+        return url
+    }
+
     @MainActor static func picture() throws -> Data {
         let r = ImageRenderer(content: PigDrawing().frame(width: 640, height: 520))
         r.scale = 2
@@ -265,13 +278,7 @@ extension AppState {
                 switch doc.kind {
                 case .newWord, .newText:
                     let plain = doc.kind == .newText
-                    let dir = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil,
-                                                          create: true).appendingPathComponent("Skydiving/Drafts")
-                    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                    let url = dir.appendingPathComponent("Skydiving-\(review.uuidString)").appendingPathExtension(plain ? "txt" : "docx")
-                    try claim()
-                    if plain { try NativeDocument.writeVerified(Data(doc.body.utf8), to: url) }
-                    else { try NativeDocument.writeDocx(doc.body, to: url) }
+                    let url = try NativeDocument.saveNew(body: doc.body, plain: plain, review: review, claim: claim)
                     self.lastDocument = url
                     var launched = false
                     if let appURL {

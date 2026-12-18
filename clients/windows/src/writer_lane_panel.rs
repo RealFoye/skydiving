@@ -164,7 +164,7 @@ impl Window {
         let enable = |id, on| unsafe {
             let _ = EnableWindow(self.child(id), on);
         };
-        show(TOGGLE, self.desktop.open && !self.settings);
+        show(TOGGLE, self.desktop.open && !self.settings && !self.scope.open);
         enable(
             TOGGLE,
             !self.desktop.busy() && self.voice.is_none() && !self.editor.busy(),
@@ -565,10 +565,13 @@ impl Window {
     }
 
     pub(in super::super::super) fn lane_action(&mut self, id: usize, ticket: isize) {
-        if !self.desktop.open || self.settings || self.voice.is_some() || self.editor.busy() {
+        if self.scope.open || !self.desktop.open || self.settings || self.voice.is_some() || self.editor.busy() {
             return;
         }
         if id == TOGGLE && !self.desktop.busy() {
+            if !self.desktop.parallel() && self.offer_scope(&text(self.child(REQUEST))) {
+                return;
+            }
             self.toggle_lanes();
             return;
         }
@@ -579,7 +582,18 @@ impl Window {
             if id == START {
                 self.start_lanes();
             } else if id == SPLIT {
-                self.split_sentence();
+                let line = text(self.child(SENTENCE));
+                if freefall_windows::research::suggest(&line).is_some() {
+                    if (0..MAX).any(|i| !text(self.child(GOAL + i)).is_empty()) {
+                        self.status(tr("检索后写同一份文档需要顺序处理。请保留本页任务，再从单窗口页使用公开检索。",
+                            "One document needs an ordered search. Preserve your tasks and use Public search from One window."));
+                    } else {
+                        self.toggle_lanes();
+                        self.offer_scope(&line);
+                    }
+                } else {
+                    self.split_sentence();
+                }
             } else if id == RELOAD {
                 self.refresh_targets();
                 self.fill_lane_choices();

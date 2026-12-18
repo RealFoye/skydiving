@@ -2,6 +2,16 @@
 
 [中文](../README.zh-CN.md) · [English](../README.md)
 
+## 公开检索与单份草稿 · Public search and one draft
+
+检索面板会先在本机列出关键词和来源。确认后，所选公开网站或搜索引擎会收到关键词、网络地址和常规连接信息，可能留存或转交。站内检索先请求公开页，再检查是否有唯一、同源的只读搜索表单。域名解析依赖本机网络设置，网页请求直接连接核对后的公网 IPv4 地址，不使用浏览器代理、登录、Cookie 或模型。Mac 使用系统 `/usr/bin/curl`，请求网址只经进程私有管道传递，Windows 使用 WinHTTP。依赖代理才能访问的网络请勿使用。请勿填写私人、保密或敏感内容。
+
+用户可以选择从浏览器窗口读取公开地址。切换到内置检索须先核对来源，指定原浏览器或登录状态时需明确同意更换方式。不跟随重定向、结果链接或页面脚本。网络请求停止后，已发出的查询无法撤回。静态标题和摘要可能不完整或有误。核对草稿并单独批准才生成新文件，导出的文本可能包含关键词、网页摘录和来源网址。
+
+The panel proposes a local plan first. Once approved, each selected site or engine receives the terms, IP address and connection metadata and may retain or forward them. Site search first checks a public page for one same-origin GET search form. The system resolves the host. Requests connect directly to a checked public IPv4 address without browser proxy settings, credentials, cookies or model calls. On Mac the system curl receives the URL over a private pipe. Windows uses WinHTTP. Avoid this mode on proxy-only networks and never enter sensitive data.
+
+Importing a public address from a selected browser window is optional. Review the source and explicitly accept switching away from a named browser or signed-in view. Search does not follow redirects or result links or run page scripts. Stopping cannot retract a sent request. Static excerpts can be incomplete or misleading. Check the draft before separately approving a new file. It may contain terms, excerpts and source URLs.
+
 ## Windows 11 x64 · 源码预览
 
 [Windows 客户端](../clients/windows/README.md)的本地指令和可选普通话转写在本机运行。说话中的临时字幕只在本机绘制，字幕窗会请求系统排除采集，设置失败时不显示。松手后终稿仅填入输入框，不会执行。AI 写作请求发送写作要求。确认 AI 窗口任务后，所选模型会收到指令、目标应用名、可见控件名称和位置、候选操作和本次步骤记录。内置窗口会话默认只使用控件，不发送输入框的值。显式选择附图还会发送目标窗口图像。发现密码控件或无法判断时阻止发送图像。应用有时无法正确标记敏感区域，使用前请先关闭私密内容。名称、记录和图片可能暴露私人信息。云端模型可能收费。偏好保存在 `%LOCALAPPDATA%\Skydiving\writer.json`，选择记住的密钥保存在 Windows 凭据管理器。停止无法撤销已提交的操作。

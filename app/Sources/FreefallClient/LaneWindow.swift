@@ -40,12 +40,13 @@ public struct LaneWindow: Identifiable {
         return result
     }
 
-    public static func discover() -> [LaneWindow] {
+    public static func discover(only target: ProcessIdentity? = nil) -> [LaneWindow] {
         guard AXPermission.trusted else { return [] }
         let visible = surfaces()
         var result: [LaneWindow] = []
         for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
             let pid = app.processIdentifier
+            if let target, pid != target.pid || ProcessIdentity.of(pid) != target { continue }
             guard let matches = visible[pid], matches.count == 1, let surface = matches.first,
                   let name = app.localizedName, let process = ProcessIdentity.of(pid) else { continue }
             let root = AXNode.application(pid: pid)

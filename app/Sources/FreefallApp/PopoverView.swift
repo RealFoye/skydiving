@@ -347,6 +347,18 @@ struct PopoverView: View {
                 Toggle(tr("实时", "Live"), isOn: Binding(get: { state.live }, set: { state.setLive($0) }))
                     .toggleStyle(.switch).controlSize(.mini)
             }
+            if !isStatic {
+                Button {
+                    let request = state.draft.trimmingCharacters(in: .whitespacesAndNewlines)
+                    state.openSearch(SearchIntent.parse(request) ?? SearchIntent(plan: .init(queries: [request])))
+                    if state.searchBoard != nil { dismiss() }
+                } label: {
+                    Image(systemName: "magnifyingglass")
+                }
+                .disabled(!state.canOpenSearch && state.searchBoard == nil)
+                .help(tr("公开检索与新建文档", "Public search and new document"))
+                .accessibilityLabel(tr("公开检索与新建文档", "Public search and new document"))
+            }
             Button(tr("历史", "History"), action: openHistory)
             Button(tr("设置", "Settings"), action: openSettings)
             Button(tr("退出", "Quit")) { NSApp.terminate(nil) }

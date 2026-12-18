@@ -1,5 +1,15 @@
 # Skydiving for Windows · Windows 11 x64 源码预览
 
+## 登录 ChatGPT · Sign in to ChatGPT
+
+完整构建需包含下文的 brain 目录。打开「模型与快捷键」，选择「ChatGPT 订阅」再点「登录 ChatGPT」。首次会询问是否下载约 128 MB 的官方 Codex 组件。校验后通过系统浏览器授权，回到应用即可起草、整理内容或运行窗口任务。无需密钥或终端。实际额度和模型能力依账号而定。请先用虚构内容测试。
+
+Build with the optional brain directory below. Choose **Settings → ChatGPT plan → Sign in to ChatGPT**. On first use the app asks before fetching and verifying the official Codex component (about 128 MB). Complete authorization in your browser. Writing and window tasks use your plan's Codex allowance. No API key or terminal is needed to sign in.
+
+**跨窗口练习**　打开两个练习窗口。选第一个，在本地模式试“输入「春游」，然后点击搜索按钮，再读取结果”。选择结果后切换到第二个窗口，点击「填到窗口」。写入时会重新核对来源和空白目标。也可以「转写作」或确认后让 AI 整理。
+
+**Transfer exercise**　Open two practice windows. In the first, use Local mode and enter “type Spring then click Search then read results”. Choose a result, select the second window and use the fill button. Review the source, destination and content. Source data expires after five minutes or when you close the panel.
+
 [中文首页](../../README.zh-CN.md) · [English home](../../README.md) · [Privacy / 隐私](../../docs/PRIVACY.md)
 
 Windows 和 Mac 在同一个仓库。Windows 使用 Rust 原生界面。当前提供源码，需自行编译。文字、单窗口练习和保存 Word 无需 Python 或语音模型。部分功能仍需在真实设备上验证。请先使用虚构数据。

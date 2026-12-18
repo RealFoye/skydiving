@@ -41,6 +41,7 @@ def _ignore_real_codex_install(monkeypatch):
     """Tests pass a fake home. Keep the real system install folders (such as
     /opt/homebrew/bin) out of the search, or a machine that has Codex
     installed finds it and tests that expect "not found" fail."""
+    monkeypatch.setattr("freefall.providers.plan_login.checked", lambda path: False)
     real = chatgpt._candidate_dirs
     monkeypatch.setattr(chatgpt, "_candidate_dirs", lambda home: [d for d in real(home) if d.startswith(str(home))])
 
@@ -734,3 +735,31 @@ def test_open_a_new_safari_tab_reaches_a_dry_run_action_on_fixture_app(codex):
         f"\nDONE CHECK: {len(cmds)} dry-run command(s) {[c['line'] for c in cmds]}, "
         f"{len(safety)} safety check(s) allow, final state {final['state']}"
     )
+
+
+def test_window_json_over_subscription_has_no_desktop_command_tool():
+    async def turn(t):
+        await t.from_codex.put(note("item/agentMessage/delta", delta='{"op":"answer","text":"ok"}'))
+        await t.from_codex.put(note("turn/completed", turn={"id": "U", "status": "completed"}))
+
+    async def consume(p):
+        p.text_only = True
+        return [c async for c in p.stream(MSGS, images=[FRAME])]
+
+    pieces, t = run_memory(turn, consume)
+    assert json.loads("".join(pieces)) == {"op": "answer", "text": "ok"}
+    start = next(m for m in t.sent if m.get("method") == "thread/start")["params"]
+    assert not start["dynamicTools"] and chatgpt.TOOL_PREAMBLE not in start["baseInstructions"]
+
+
+def test_subscription_rejects_a_key_when_cli_changed_account(codex):
+    codex.mode("api-key")
+    async def go():
+        try:
+            with pytest.raises(ProviderError, match="not signed in"):
+                async for _ in provider_for(codex).stream(MSGS):
+                    pass
+        finally:
+            await chatgpt.close_all()
+    asyncio.run(go())
+    assert not any(e.get("method") == "turn/start" for e in codex.entries())

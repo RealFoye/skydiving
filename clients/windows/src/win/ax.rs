@@ -60,6 +60,7 @@ pub struct WinAx {
     last: Vec<UiaElement>,
 }
 
+mod content;
 mod single;
 impl WinAx {
     pub fn new() -> Result<WinAx, String> {

@@ -55,7 +55,28 @@ const STOP: usize = 151;
 const POLICY: usize = 152;
 const PICTURE: usize = 153;
 const WORD: usize = 154;
-const DESK_IDS: &[usize] = &[TARGET, REFRESH, INSPECT, REVIEW, HELP, 10, POLICY, PICTURE];
+const READ_TEXT: usize = 155;
+const RESULTS: usize = 156;
+const TO_BODY: usize = 157;
+const TRANSFER: usize = 158;
+const FORGET_TEXT: usize = 159;
+const SUMMARIZE: usize = 160;
+const DESK_IDS: &[usize] = &[
+    READ_TEXT,
+    RESULTS,
+    TO_BODY,
+    TRANSFER,
+    FORGET_TEXT,
+    SUMMARIZE,
+    TARGET,
+    REFRESH,
+    INSPECT,
+    REVIEW,
+    HELP,
+    10,
+    POLICY,
+    PICTURE,
+];
 const WRITING_IDS: &[usize] = &[
     3, 4, 5, QUICK, COUNT, REQUEST, GENERATE, BODY, CLEAR, SAVE, OPEN, STATUS, WORD,
 ];
@@ -105,7 +126,9 @@ fn problem(err: Problem) -> &'static str {
     }
 }
 fn name(p: Provider) -> &'static str {
-    if p == Provider::Sample {
+    if p == Provider::ChatGPT {
+        tr("ChatGPT 订阅", "ChatGPT plan")
+    } else if p == Provider::Sample {
         tr("离线示例（无模型）", "Offline demo (no AI)")
     } else {
         p.label()
@@ -113,6 +136,10 @@ fn name(p: Provider) -> &'static str {
 }
 fn guide(p: Provider) -> &'static str {
     match p {
+        Provider::ChatGPT => tr(
+            "通过官方网页授权。无需 API 密钥，写作和窗口任务使用 Codex 额度。",
+            "Sign in through OpenAI. Writing and window tasks use Codex plan limits. No API key.",
+        ),
         Provider::DeepSeek => tr(
             "DeepSeek API · 按账号可用的模型填写 ID。起草或窗口 AI 任务授权后请求云端。",
             "DeepSeek API · Enter your model ID. Cloud usage starts only after approval.",
@@ -307,7 +334,7 @@ extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 let code = (wp.0 >> 16) as u32;
                 if code == BN_CLICKED
                     || code == EN_CHANGE
-                    || (matches!(wp.0 & 0xffff, PROVIDER | TARGET | POLICY) && code == CBN_SELCHANGE)
+                    || (matches!(wp.0 & 0xffff, PROVIDER | TARGET | POLICY | RESULTS) && code == CBN_SELCHANGE)
                 {
                     let _ = PostMessageW(Some(h), ACTION, WPARAM(wp.0 & 0xffff), LPARAM(0));
                 }
@@ -346,6 +373,7 @@ struct Window {
     folded: bool,
     editor: Editor,
     worker: Option<Service>,
+    login: Option<freefall_windows::portable::Login>,
     active_key: String,
     pending: Option<Arc<AtomicBool>>,
     prefs: Preferences,
@@ -462,6 +490,7 @@ impl Window {
                 folded: false,
                 editor: Editor::default(),
                 worker: None,
+                login: None,
                 active_key: String::new(),
                 pending: None,
                 prefs,
@@ -578,6 +607,18 @@ impl Window {
             )?;
             button(REFRESH, tr("刷新窗口", "Refresh"))?;
             button(INSPECT, tr("查看控件", "Controls"))?;
+            button(READ_TEXT, tr("读内容", "Read text"))?;
+            control(
+                RESULTS,
+                w!("COMBOBOX"),
+                "",
+                WS_TABSTOP.0 | WS_VSCROLL.0 | CBS_DROPDOWNLIST as u32,
+                0,
+            )?;
+            button(TO_BODY, tr("转写作", "To draft"))?;
+            button(SUMMARIZE, tr("AI 整理", "AI edit"))?;
+            button(TRANSFER, tr("填到窗口", "Fill here"))?;
+            button(FORGET_TEXT, tr("清除", "Clear"))?;
             button(REVIEW, tr("预览操作", "Preview"))?;
             control(
                 POLICY,
@@ -707,6 +748,10 @@ impl Window {
             self.end_desktop();
         }
         self.clear_mark();
+        if folded && self.desktop.has_results() {
+            self.clear_results();
+            self.refresh();
+        }
         self.folded = folded;
         if !folded {
             self.float_note = None;
@@ -885,7 +930,13 @@ impl Window {
             place(INSPECT, w - p - px(101), px(205), px(101), px(32));
             place(POLICY, p, px(246), w - 2 * p - px(216), px(202));
             place(PICTURE, w - p - px(203), px(245), px(202), px(32));
-            place(HELP, p, px(286), w - 2 * p, bottom - px(363));
+            place(READ_TEXT, p, px(285), px(87), px(32));
+            place(RESULTS, p + px(92), px(286), w - 2 * p - px(419), px(205));
+            place(TO_BODY, w - p - px(322), px(285), px(81), px(32));
+            place(SUMMARIZE, w - p - px(236), px(285), px(73), px(32));
+            place(TRANSFER, w - p - px(158), px(285), px(86), px(32));
+            place(FORGET_TEXT, w - p - px(67), px(285), px(67), px(32));
+            place(HELP, p, px(325), w - 2 * p, bottom - px(402));
             place(5, p, px(179), px(158), px(24));
             place(COUNT, w - p - px(135), px(181), px(135), px(20));
             place(BODY, p, px(205), w - 2 * p, bottom - px(327));
@@ -936,6 +987,12 @@ impl Window {
                 (POLICY, !blocked),
                 (REVIEW, !blocked),
                 (INSPECT, !blocked),
+                (READ_TEXT, !blocked),
+                (RESULTS, !blocked && self.desktop.has_results()),
+                (TRANSFER, !blocked && self.desktop.has_results()),
+                (TO_BODY, !blocked && !locked && self.desktop.has_results()),
+                (SUMMARIZE, !blocked && !locked && self.desktop.has_results()),
+                (FORGET_TEXT, !blocked && self.desktop.has_results()),
                 (REFRESH, !blocked),
                 (REQUEST, !busy && !self.desktop.busy()),
                 (CLEAR, !busy && !blocked),
@@ -1013,6 +1070,13 @@ impl Window {
                 None,
             );
         }
+        if p == Provider::ChatGPT {
+            self.tell(tr(
+                "首次登录会从 OpenAI 下载并校验约 128 MB 的组件。",
+                "First sign-in downloads a verified 128 MB component from OpenAI.",
+            ));
+            return;
+        }
         self.tell(tr("启动只运行本机写作服务，不产生模型费用。密钥留空并勾选可使用已保存的密钥。","Start runs the local writer without calling a model. Leave the key blank and check the box to reuse a saved key."));
     }
     fn persist(&self) -> bool {
@@ -1059,7 +1123,11 @@ impl Window {
         );
         set(
             self.child(SERVICE),
-            if running {
+            if self.login.is_some() {
+                tr("取消登录", "Cancel sign-in")
+            } else if !running && current == Provider::ChatGPT {
+                tr("登录 ChatGPT", "Sign in to ChatGPT")
+            } else if running {
                 tr("停止服务", "Stop service")
             } else {
                 tr("启动服务", "Start service")
@@ -1067,8 +1135,8 @@ impl Window {
         );
         unsafe {
             for (id, on) in [
-                (QUICK, !running && self.voice.is_none()),
-                (PROVIDER, !running),
+                (QUICK, !running && self.voice.is_none() && self.login.is_none()),
+                (PROVIDER, !running && self.login.is_none()),
                 (MODEL, !running && current.endpoint().is_some()),
                 (KEY, !running && current.cloud()),
                 (REMEMBER, !running && current.cloud()),
@@ -1120,6 +1188,62 @@ impl Window {
             self.stop_service();
             return;
         }
+        if self.login.take().is_some() {
+            self.tell(tr("已取消登录。", "Sign-in cancelled."));
+            self.refresh();
+            return;
+        }
+        if self.selected() == Provider::ChatGPT {
+            if !ask(
+                self.h,
+                tr(
+                    "如有需要，将从 OpenAI 下载并校验约 128 MB 的 Codex 组件，并打开浏览器登录。继续？",
+                    "If needed, download the verified 128 MB Codex component from OpenAI and open the sign-in page?",
+                ),
+            ) {
+                return;
+            }
+            match freefall_windows::portable::Login::begin() {
+                Ok(job) => {
+                    self.login = Some(job);
+                    self.tell(tr(
+                        "正在准备组件。若浏览器打开，请在里面完成登录。",
+                        "Preparing Codex. Complete sign-in in your browser if prompted.",
+                    ));
+                }
+                Err(_) => self.tell(tr(
+                    "缺少内置服务，请完整解压含 brain 的软件包。",
+                    "Missing runtime. Extract the full package including brain.",
+                )),
+            }
+            self.refresh();
+            return;
+        }
+        self.start_writer();
+    }
+    fn poll_login(&mut self) {
+        let Some(code) = self.login.as_mut().and_then(|job| job.result()) else {
+            return;
+        };
+        self.login = None;
+        if code == 0 && self.selected() == Provider::ChatGPT && self.worker.is_none() {
+            self.start_writer();
+        } else {
+            self.tell(if code == 6 {
+                tr(
+                    "组件下载或校验失败，请检查网络和磁盘后重试。",
+                    "Download or verification failed. Check network and disk, then retry.",
+                )
+            } else {
+                tr(
+                    "登录未完成或已超时，请重新登录 ChatGPT。",
+                    "Sign-in did not complete. Try again.",
+                )
+            });
+        }
+        self.refresh();
+    }
+    fn start_writer(&mut self) {
         let provider = self.selected();
         let model = text(self.child(MODEL)).trim().to_string();
         let typed = text(self.child(KEY));
@@ -1481,7 +1605,14 @@ impl Window {
             FLOAT_OPEN | FLOAT_ACTION => self.fold(false),
             DESK if !self.settings && !self.editor.busy() => self.change_panel(),
             REFRESH if self.desktop.open => self.refresh_targets(),
-            REVIEW | INSPECT if self.desktop.open => self.start_desktop(id == INSPECT),
+            REVIEW | INSPECT | READ_TEXT | TRANSFER if self.desktop.open => self.start_desktop(id),
+            RESULTS if self.desktop.open => self.preview_result(),
+            FORGET_TEXT if self.desktop.open => {
+                self.clear_results();
+                self.status(tr("已清除本次读取。", "Results cleared."));
+                self.refresh();
+            }
+            TO_BODY | SUMMARIZE if self.desktop.open => self.use_in_writer(id == SUMMARIZE),
             BIND | VBIND => {
                 self.recording = !self.recording || self.binding_voice != (id == VBIND);
                 self.binding_voice = id == VBIND;
@@ -1516,7 +1647,7 @@ impl Window {
             TARGET if self.desktop.open => self.target_changed(),
             POLICY if self.desktop.open => self.policy_changed(),
             SETTINGS => self.page(!self.settings),
-            PROVIDER if self.worker.is_none() => {
+            PROVIDER if self.worker.is_none() && self.login.is_none() => {
                 self.reset_provider();
                 self.refresh();
             }
@@ -1652,6 +1783,7 @@ pub fn run() -> windows::core::Result<()> {
                         continue;
                     }
                     WM_TIMER => {
+                        win.poll_login();
                         win.collect_voice();
                         win.collect_desktop();
                         win.collect();
@@ -1750,6 +1882,44 @@ pub fn check_controls(dir: &Path) -> Result<(), ()> {
         SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(0)), None);
         win.action(POLICY);
         if SendMessageW(win.child(PICTURE), BM_GETCHECK, None, None).0 != 0 {
+            return Err(());
+        }
+    }
+    // Offline result picker: never enumerate or open external windows.
+    {
+        use freefall_windows::desktop::{Target, content::Row};
+        let source = Target {
+            window: 17,
+            pid: 23,
+            created: 5,
+            title: "Source".into(),
+            image: "example.exe".into(),
+        };
+        let values = vec![
+            Row::new("text", "one".into(), "第一段".into()).ok_or(())?,
+            Row::new("text", "two".into(), "第二段，点击发送".into()).ok_or(())?,
+        ];
+        let original_request = text(win.child(REQUEST));
+        win.show_results(source, values);
+        if !text(win.child(HELP)).contains("第一段") || !unsafe { IsWindowEnabled(win.child(TRANSFER)).as_bool() } {
+            return Err(());
+        }
+        unsafe {
+            SendMessageW(win.child(RESULTS), CB_SETCURSEL, Some(WPARAM(1)), None);
+        }
+        win.action(RESULTS);
+        if !text(win.child(HELP)).contains("第二段，点击发送") || text(win.child(REQUEST)) != original_request {
+            return Err(());
+        }
+        win.action(FORGET_TEXT);
+        if !text(win.child(HELP)).is_empty()
+            || win.desktop.has_results()
+            || unsafe { IsWindowEnabled(win.child(TRANSFER)).as_bool() }
+        {
+            return Err(());
+        }
+        win.action(READ_TEXT);
+        if win.desktop.busy() {
             return Err(());
         }
     }

@@ -60,43 +60,72 @@ extension AppState {
         brainSettingsChanged()
     }
 
-    /// Look for the Codex CLI and ask it whether it is signed in. Runs only
-    /// `codex login status`; its output becomes a category and is dropped.
-    /// Codex's own credential files are never opened.
     func checkChatGPTPlan() {
-        let env = ProcessInfo.processInfo.environment
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            let nvm = (try? FileManager.default.contentsOfDirectory(atPath: home + "/.nvm/versions/node"))?
-                .map { "\(home)/.nvm/versions/node/\($0)/bin" } ?? []
-            let result: ChatGPTPlan.SignIn
-            if let codex = ChatGPTPlan.find(path: env["PATH"], home: home, explicit: env["FREEFALL_CODEX_BIN"],
-                                            nvmBins: nvm, isTrusted: { ChatGPTPlan.trustedExecutable($0) }) {
-                result = Self.loginStatus(codex, env: ChatGPTPlan.childEnvironment(env, codex: codex, home: home,
-                                                                                   nvmBins: nvm), home: home)
-            } else {
-                result = .missing
+        if planProcess == nil { runPlanHelper(login: false) }
+    }
+
+    func loginChatGPT() {
+        if planLoginRunning { cancelPlanLogin(); return }
+        cancelPlanLogin()
+        let prompt = NSAlert()
+        prompt.messageText = tr("登录 ChatGPT", "Sign in to ChatGPT")
+        prompt.informativeText = tr("需要时会从 OpenAI 下载并校验约 120 MB 的 Codex 组件，再打开浏览器授权。登录后使用订阅的 Codex 额度。",
+                                    "If needed, download and verify the official Codex component (about 120 MB), then sign in through your browser. Uses your Codex allowance.")
+        prompt.addButton(withTitle: tr("继续", "Continue"))
+        prompt.addButton(withTitle: tr("取消", "Cancel"))
+        guard prompt.runModal() == .alertFirstButtonReturn else { return }
+        runPlanHelper(login: true)
+    }
+
+    func cancelPlanLogin() {
+        if let p = planProcess, p.isRunning { p.terminate() }
+        planProcess = nil
+        planLoginRunning = false
+        if !chatgptSignIn.usable { chatgptSignIn = .signedOut }
+    }
+
+    private func runPlanHelper(login: Bool) {
+        let process = Process()
+        let before = provider
+        do {
+            let cmd = try BrainLaunch.pythonCommand(
+                ["-I", "-B", "-m", "freefall.providers.plan_login", login ? "login" : "status"],
+                install: BrainProcess.readInstall(), bundlePath: Bundle.main.bundlePath,
+                uvCandidates: BrainProcess.uvCandidates, exists: { FileManager.default.fileExists(atPath: $0) })
+            process.executableURL = URL(fileURLWithPath: cmd.executable)
+            process.arguments = cmd.arguments
+            process.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
+            process.environment = ProcessInfo.processInfo.environment.filter { !$0.key.hasSuffix("_API_KEY") }
+            process.standardInput = FileHandle.nullDevice
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            process.terminationHandler = { [weak self] task in
+                DispatchQueue.main.async {
+                    guard let self, self.planProcess === task else { return }
+                    self.planProcess = nil
+                    self.planLoginRunning = false
+                    self.chatgptSignIn = .fromHelper(task.terminationStatus)
+                    if login && self.chatgptSignIn.usable && self.provider == before {
+                        self.setUseChatGPTPlan(true)
+                    }
+                }
             }
-            DispatchQueue.main.async { self?.chatgptSignIn = result }
+            planProcess = process
+            planLoginRunning = login
+            try process.run()
+        } catch {
+            planProcess = nil
+            planLoginRunning = false
+            chatgptSignIn = .failed
         }
     }
 
-    private static func loginStatus(_ codex: String, env: [String: String], home: String) -> ChatGPTPlan.SignIn {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: codex)
-        p.arguments = ["login", "status"]
-        p.environment = env  // trimmed: no keys, trusted PATH folders only
-        p.currentDirectoryURL = URL(fileURLWithPath: home)
-        let out = Pipe()
-        p.standardOutput = out
-        p.standardError = out
-        p.standardInput = FileHandle.nullDevice
-        do { try p.run() } catch { return .unknown }
-        let deadline = Date().addingTimeInterval(10)
-        while p.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.05) }
-        if p.isRunning { p.terminate(); return .unknown }
-        let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        return ChatGPTPlan.classify(exitCode: p.terminationStatus, output: text)
+    var loginLabel: String {
+        planLoginRunning ? tr("取消登录", "Cancel sign-in") : tr("登录 ChatGPT", "Sign in to ChatGPT")
+    }
+
+    var planSummary: String {
+        planLoginRunning ? tr("正在准备，请在浏览器中授权…", "Preparing sign-in. Continue in your browser…") : chatgptSignIn.summary
     }
 }
 
@@ -116,7 +145,10 @@ struct ChatGPTPlanRow: View {
             HStack(spacing: 6) {
                 Image(systemName: state.chatgptSignIn.usable ? "checkmark.circle.fill" : "info.circle")
                     .foregroundStyle(state.chatgptSignIn.usable ? P.landed : P.ink3).font(.system(size: 11))
-                Text(state.chatgptSignIn.summary).font(T.caption).foregroundStyle(P.ink3)
+                Text(state.planSummary).font(T.caption).foregroundStyle(P.ink3)
+                if !state.chatgptSignIn.usable {
+                    Button(state.loginLabel) { state.loginChatGPT() }.buttonStyle(LinkButton())
+                }
                 Button(tr("重新检查", "Check again")) { state.checkChatGPTPlan() }.buttonStyle(LinkButton())
             }
         }

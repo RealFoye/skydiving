@@ -4,7 +4,7 @@ import Foundation
 /// installed and signed in with (`codex login`). Pure logic here, so it is
 /// testable: where to look for `codex`, and how to read `codex login status`.
 ///
-/// Freefall never installs or downloads Codex, and never opens the Codex
+/// The GUI can fetch a verified helper on request. Skydiving never opens Codex
 /// credential files: it only runs the CLI. The status output is reduced to a
 /// category and thrown away (with an API key sign-in it contains a masked key).
 public enum ChatGPTPlan {
@@ -13,25 +13,35 @@ public enum ChatGPTPlan {
 
     /// The one line shown next to the option.
     public static var explainer: String {
-        tr("通过你已登录的 Codex CLI，用你的 ChatGPT 订阅来规划。不用 API 密钥；Skydiving 只运行这个 CLI，从不读取你的 Codex 登录信息。",
-           "Plans with your ChatGPT plan through the Codex CLI you signed in with. No API key; Skydiving only runs the CLI and never reads your Codex sign-in.")
+        tr("用 ChatGPT 订阅规划任务。通过官方网页登录，无需 API 密钥。Skydiving 不读取登录凭据。",
+           "Use your plan through Codex. Sign in using your browser without an API key. Skydiving never reads your Codex sign-in.")
     }
 
     public enum SignIn: Equatable, Sendable {
-        case unchecked, missing, chatgpt, apiKey, signedOut, unknown
+        case unchecked, missing, chatgpt, apiKey, signedOut, unknown, downloadFailed, failed
 
         /// One plain sentence for Settings and onboarding.
         public var summary: String {
             switch self {
-            case .unchecked: return tr("正在找 Codex CLI", "Checking for the Codex CLI")
-            case .missing: return tr("没找到 Codex CLI。先安装，再在终端里运行 codex login。",
-                                     "Codex CLI not found. Install it, then run codex login in Terminal.")
-            case .chatgpt: return tr("找到了 Codex CLI，已用 ChatGPT 登录。", "Codex CLI found, signed in with ChatGPT.")
-            case .apiKey: return tr("Codex 登录用的是 API 密钥，不是 ChatGPT 订阅。运行 codex login，选 ChatGPT。",
-                                    "Codex is signed in with an API key, not a ChatGPT plan. Run codex login and pick ChatGPT.")
-            case .signedOut: return tr("找到了 Codex CLI，但还没登录。在终端里运行 codex login。",
-                                       "Codex CLI found but not signed in. Run codex login in Terminal.")
-            case .unknown: return tr("找到了 Codex CLI，但看不出有没有登录。", "Codex CLI found; could not tell if it is signed in.")
+            case .unchecked: return tr("正在检查登录状态", "Checking sign-in")
+            case .missing: return tr("点击登录，首次下载官方组件（约 120 MB）。", "Sign in to download the official component (about 120 MB).")
+            case .chatgpt: return tr("已登录 ChatGPT，使用 Codex 额度。", "Signed in to ChatGPT. Uses your Codex allowance.")
+            case .apiKey: return tr("当前使用 API 密钥，可另行登录订阅。", "An API key is active. Sign in separately for your plan.")
+            case .signedOut: return tr("登录后可使用订阅额度。", "Sign in to use your plan.")
+            case .unknown: return tr("暂时无法检查账号。", "Cannot check sign-in right now.")
+            case .downloadFailed: return tr("下载或校验失败，请检查网络和磁盘后重试。", "Download or verification failed. Check your network and disk.")
+            case .failed: return tr("未完成登录，请重试。", "Sign-in did not finish. Try again.")
+            }
+        }
+
+        public static func fromHelper(_ code: Int32) -> SignIn {
+            switch code {
+            case 0: return .chatgpt
+            case 2: return .missing
+            case 3: return .apiKey
+            case 4: return .signedOut
+            case 6: return .downloadFailed
+            default: return .failed
             }
         }
 

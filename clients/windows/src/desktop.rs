@@ -1,5 +1,6 @@
 //! Local one-window command vocabulary. No model, coordinates, fuzzy
 //! matching, implicit send, or search for a substitute target.
+pub mod content;
 pub mod readiness;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -150,6 +151,9 @@ pub enum Issue {
     Unavailable,
     Unconfirmed,
     NoTransition,
+    SourceChanged,
+    CannotTransfer,
+    NoContent,
     Timeout,
     NoFrame,
     VisionUnavailable,

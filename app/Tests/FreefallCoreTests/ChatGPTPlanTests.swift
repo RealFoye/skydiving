@@ -86,6 +86,10 @@ import Testing
     }
 
     @Test func loginStatusBecomesACategory() {
+        #expect(ChatGPTPlan.SignIn.fromHelper(0).usable)
+        for code: Int32 in [-1, 1, 2, 3, 4, 5, 6, 15, 127] {
+            #expect(!ChatGPTPlan.SignIn.fromHelper(code).usable)
+        }
         #expect(ChatGPTPlan.classify(exitCode: 0, output: "Logged in using ChatGPT\n") == .chatgpt)
         #expect(ChatGPTPlan.classify(exitCode: 0, output: "Logged in using an API key - sk-***1") == .apiKey)
         #expect(ChatGPTPlan.classify(exitCode: 1, output: "Not logged in") == .signedOut)

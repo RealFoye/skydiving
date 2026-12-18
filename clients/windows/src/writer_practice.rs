@@ -100,7 +100,11 @@ pub(super) fn run(check: bool) -> windows::core::Result<()> {
         if RegisterClassW(&class) == 0 {
             return Err(windows::core::Error::from_thread());
         }
-        let title = wide(tr("Skydiving 练习窗口", "Skydiving Practice"));
+        let title = wide(&format!(
+            "{} · {}",
+            tr("Skydiving 练习窗口", "Skydiving Practice"),
+            std::process::id()
+        ));
         let h = CreateWindowExW(
             WS_EX_APPWINDOW,
             CLASS,

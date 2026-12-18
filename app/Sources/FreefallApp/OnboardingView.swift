@@ -341,6 +341,7 @@ struct OnboardingView: View {
     }
 
     func pick(_ name: String) {
+        if state.planLoginRunning { state.cancelPlanLogin() }
         let before = state.provider
         state.chooseModel(name)  // restarts a running brain (Run onboarding again)
         if state.provider != before { keyDraft = KeychainDraft() }
@@ -356,12 +357,14 @@ struct OnboardingView: View {
         let cols = [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)]
         LazyVGrid(columns: cols, alignment: .leading, spacing: 9) {
             OBChoiceCard(icon: "bubble.left.and.text.bubble.right.fill", title: tr("ChatGPT 订阅", "ChatGPT plan"),
-                         line: state.chatgptSignIn.usable || kind == .chatgpt
-                            ? tr("使用已登录的 Codex CLI，无需 API 密钥。", "Your ChatGPT subscription, through the Codex CLI. No API key.")
-                            : state.chatgptSignIn.summary,
+                         line: state.chatgptSignIn.usable
+                            ? tr("通过 Codex 使用订阅，无需 API 密钥。", "Your ChatGPT subscription, through the Codex CLI. No API key.")
+                            : state.loginLabel + " · " + state.planSummary,
                          footnote: dataLine(ChatGPTPlan.providerName), selected: kind == .chatgpt,
-                         enabled: kind == .chatgpt || state.chatgptSignIn.usable) { pick(ChatGPTPlan.providerName) }
-                .disabled(kind != .chatgpt && !state.chatgptSignIn.usable)
+                         enabled: true) {
+                if state.chatgptSignIn.usable { pick(ChatGPTPlan.providerName) }
+                else { state.loginChatGPT() }
+            }
             OBChoiceCard(icon: "key.fill", title: tr("OpenAI 密钥", "OpenAI key"), line: tr("使用自己的 API 密钥，保存在钥匙串中。", "Your own API key, kept in the Keychain."),
                          footnote: dataLine("OpenAI"), selected: kind == .openai) { pick("OpenAI") }
             OBChoiceCard(icon: "square.grid.2x2.fill", title: tr("其他服务商", "Other providers"), line: tr("使用 OpenRouter、Anthropic 或 Gemini 的密钥。", "OpenRouter, Anthropic or Gemini, with your key."),

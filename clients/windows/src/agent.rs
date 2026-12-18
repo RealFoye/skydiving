@@ -279,16 +279,17 @@ impl Planner {
         if setup.provider == Provider::Sample || pictures && setup.provider == Provider::DeepSeek {
             return Err(Issue::Model);
         }
+        let bundled = setup.provider == Provider::ChatGPT;
         Ok(Self {
             setup,
             socket: None,
-            bundled: false,
+            bundled,
             negotiated: None,
             pictures,
         })
     }
     pub fn bundled(setup: Setup, pictures: bool) -> Result<Self, Issue> {
-        if setup.provider.endpoint().is_none() {
+        if setup.provider.endpoint().is_none() && setup.provider != Provider::ChatGPT {
             return Err(Issue::Model);
         }
         let mut planner = Self::new(setup, pictures)?;
@@ -436,6 +437,20 @@ pub fn local_steps(line: &str) -> Option<Vec<Action>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn chatgpt_always_uses_the_private_planner_and_refuses_keys() {
+        let setup = || Setup {
+            provider: Provider::ChatGPT,
+            model: String::new(),
+            key: String::new(),
+        };
+        assert!(Planner::new(setup(), true).unwrap().bundled);
+        assert!(Planner::bundled(setup(), false).unwrap().bundled);
+        let mut bad = setup();
+        bad.key = "do-not-use".into();
+        assert!(Planner::new(bad, false).is_err());
+    }
+
     #[test]
     fn new_control_after_a_button_does_not_authorize_silent_fill() {
         use crate::desktop::readiness::After;

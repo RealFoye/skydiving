@@ -52,3 +52,12 @@ Press Esc twice to stop actions. Quit the app to end sharing. A separately start
 旧版数据不会自动迁入。日志、历史和草稿可能含私人内容。反馈问题时请重现场景，只分享脱敏后的最小示例。不要上传整个配置目录、收件人、聊天记录、录音或原始截屏。
 
 Legacy data directories are not automatically imported. History, logs and drafts may contain private content. Share only a minimal redacted reproduction. Keep local configuration, recipients, messages, audio and screen captures private.
+
+## ChatGPT 订阅 · ChatGPT plan
+
+由用户在软件中发起，首次可能从 [OpenAI 的 GitHub 发布页](https://github.com/openai/codex/releases/tag/rust-v0.175.0) 下载官方组件，解包前核验 SHA-256。Mac 优先复用已登录的可信 Codex。新登录在系统浏览器完成，凭据由官方组件管理。单独的组件与账号目录位于 Mac 的 ~/Library/Application Support/Skydiving/ChatGPT 或 Windows 的 %LOCALAPPDATA%/Skydiving/ChatGPT。关闭订阅选项或停止服务后登录仍可能保留。请勿公开该目录。指令、写作内容及授权的窗口信息或图片会发往 OpenAI，可消耗订阅的 Codex 额度。
+
+Sign-in starts in the app. On request, the app downloads a pinned Codex release from OpenAI's GitHub repository and checks its SHA-256 before extraction. A Mac can reuse an existing trusted ChatGPT sign-in. For a new sign-in, the browser and Codex handle credentials. The component and separate profile live in the folders listed above. Stopping the service or selecting another provider can leave the account signed in. Keep that directory private. Requests, writing content and shared window information or images can reach OpenAI and consume Codex allowance.
+
+Windows 读取的片段在本机临时保留。选段转写作会追加到正文。确认 AI 整理会把所选内容发给所配模型。跨窗口填入的文字由目标应用处理，可能触发自动提交。
+Windows keeps extracted snippets temporarily in memory. Copying to the writer appends to the document. Approving AI summarization sends the selected text to your provider. The destination application may submit text as soon as it is filled.

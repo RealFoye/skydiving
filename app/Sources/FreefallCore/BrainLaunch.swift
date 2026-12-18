@@ -53,7 +53,7 @@ public enum BrainLaunch {
         Provider(name: "Local", vendor: "ollama", keyAccount: nil,
                  defaultModel: "qwen2.5vl:7b", keyHint: "Runs on this Mac with Ollama, no key needed"),
         Provider(name: ChatGPTPlan.providerName, vendor: "chatgpt", keyAccount: nil,
-                 defaultModel: "gpt-6.1-terra", keyHint: "Uses your own Codex CLI (codex login), no API key"),
+                 defaultModel: "gpt-6.1-terra", keyHint: "Sign in to ChatGPT in Settings, no API key"),
         Provider(name: "Demo", vendor: "fake", keyAccount: nil,
                  defaultModel: "demo", keyHint: "A scripted model for a first look: no key, no network"),
     ]

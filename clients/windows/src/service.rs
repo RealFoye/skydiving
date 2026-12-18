@@ -15,20 +15,23 @@ pub enum Provider {
     LmStudio,
     Existing,
     Sample,
+    ChatGPT,
 }
 
-pub const PROVIDERS: [Provider; 6] = [
+pub const PROVIDERS: [Provider; 7] = [
     Provider::DeepSeek,
     Provider::OpenRouter,
     Provider::Ollama,
     Provider::LmStudio,
     Provider::Existing,
     Provider::Sample,
+    Provider::ChatGPT,
 ];
 
 impl Provider {
     pub fn label(self) -> &'static str {
         match self {
+            Self::ChatGPT => "ChatGPT",
             Self::DeepSeek => "DeepSeek",
             Self::OpenRouter => "OpenRouter",
             Self::Ollama => "Ollama",
@@ -261,9 +264,16 @@ impl Service {
     pub fn start(setup: Setup) -> Result<Self, Problem> {
         setup.validate()?;
         let exe = std::env::current_exe().map_err(|_| Problem::Failed)?;
-        let mut command = Command::new(exe);
+        let mut command = if setup.provider == Provider::ChatGPT {
+            let mut cmd = crate::portable::command(true, "freefall.server.portable").map_err(|_| Problem::Local)?;
+            cmd.arg("writer");
+            cmd
+        } else {
+            let mut cmd = Command::new(exe);
+            cmd.arg("--writing-service");
+            cmd
+        };
         command
-            .arg("--writing-service")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());

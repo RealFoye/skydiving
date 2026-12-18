@@ -9,8 +9,8 @@ What Skydiving does and does not do here:
 - It finds `codex` in the usual install folders, then absolute PATH folders
   (never empty, relative or current-folder entries), or takes an absolute
   `codex_bin` / FREEFALL_CODEX_BIN. The file and its folder must be owned by
-  root or the user and not writable by others. It never installs or downloads
-  it, and every Codex command runs with that one path, a trimmed environment
+  root or the user and not writable by others. Discovery never downloads it. The separate GUI can install a pinned
+  helper on explicit request, and every Codex command runs with that one path, a trimmed environment
   (no API keys) and the home or an empty folder as working folder.
 - It never reads, copies or forwards the user's Codex credentials. It only
   runs the CLI, which signs in by itself; sign-in state comes from the
@@ -41,6 +41,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from collections import deque
 from glob import glob
 from pathlib import Path
@@ -213,13 +214,22 @@ def find_codex(config: Any = None, env: dict[str, str] | None = None, home: Path
     current-folder entries are skipped). Every candidate must pass
     `trusted_executable`. Callers keep the returned path and use it for every
     Codex command they run."""
-    if ownership_issue():
-        return None
     env = os.environ if env is None else env
     explicit = (getattr(config, "codex_bin", "") or env.get("FREEFALL_CODEX_BIN") or "").strip()
+    if sys.platform == "win32":
+        from .plan_login import managed, checked
+        path = managed()
+        return str(path) if not explicit and checked(path) else None
+    if ownership_issue():
+        return None
     if explicit:
         p = os.path.expanduser(explicit)
         return trusted_executable(p) if os.path.isabs(p) else None
+    if sys.platform == "darwin" and home is None and env is os.environ:
+        from .plan_login import managed, checked
+        path = managed()
+        if checked(path):
+            return str(path)
     seen: set[str] = set()
     for folder in [*_candidate_dirs(home or Path.home()), *_path_dirs(env)]:
         if folder in seen or not _safe_owner(Path(folder)):
@@ -262,6 +272,18 @@ def child_env(codex: str, env: dict[str, str] | None = None, home: Path | None =
     `#!/usr/bin/env node`), the usual install folders and the system ones."""
     env = os.environ if env is None else env
     out = {k: v for k, v in env.items() if k in _ENV_KEEP or k.startswith("LC_")}
+    if sys.platform in ("win32", "darwin"):
+        from .plan_login import managed, root
+        if Path(codex) == managed():
+            profile = root() / "profile"
+            profile.mkdir(mode=0o700, exist_ok=True)
+            out["CODEX_HOME"] = str(profile)
+            if sys.platform == "win32":
+                for name in ("SystemRoot", "WINDIR", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "TEMP", "TMP"):
+                    if name in env:
+                        out[name] = env[name]
+                out["PATH"] = str(Path(env["SystemRoot"]) / "System32")
+                return out
     folders = [
         os.path.dirname(codex),
         os.path.dirname(os.path.realpath(codex)),
@@ -282,6 +304,7 @@ def _run(argv: list[str], timeout: float = 15) -> subprocess.CompletedProcess | 
     try:
         return subprocess.run(
             argv,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -452,6 +475,7 @@ class ProcessTransport(Transport):
                 *self.argv,
                 cwd=self.cwd,
                 env=self.env,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -522,6 +546,7 @@ class CodexClient:
 
     def __init__(self, transport: Transport):
         self.t = transport
+        self.logins = asyncio.Queue()
         self._next = 0
         self._pending: dict[Any, asyncio.Future] = {}
         self._threads: dict[str, asyncio.Queue] = {}
@@ -547,7 +572,9 @@ class CodexClient:
     async def _read_loop(self) -> None:
         try:
             while (msg := await self.t.recv()) is not None:
-                if "method" in msg:
+                if msg.get("method") == "account/login/completed":
+                    self.logins.put_nowait(msg.get("params"))
+                elif "method" in msg:
                     tid = (msg.get("params") or {}).get("threadId") if isinstance(msg.get("params"), dict) else None
                     q = self._threads.get(tid) if tid else None
                     if q is not None:
@@ -562,6 +589,7 @@ class CodexClient:
             pass
         finally:
             self.closed = True
+            self.logins.put_nowait(None)
             gone = ProviderError(
                 "the Codex CLI stopped" + (f": {self.t.stderr_tail()}" if self.t.stderr_tail() else "")
             )
@@ -710,7 +738,9 @@ class ChatGPTProvider:
         argv: list[str] | None = None,
         transport_factory: Callable[[list[str], str | None], Transport] | None = None,
         turn_timeout_s: float = 90.0,
+        text_only: bool = False,
     ):
+        self.text_only = text_only
         self.model = "" if model in ("", "default") else model
         self.name = f"chatgpt:{self.model or 'default'}"
         self.codex_bin = codex_bin
@@ -733,7 +763,7 @@ class ChatGPTProvider:
         if self.workdir:
             Path(self.workdir).mkdir(mode=0o700, parents=True, exist_ok=True)
         client = await shared_client(argv, self.workdir, self._factory)
-        if not client.account:
+        if (client.account or {}).get("type") != "chatgpt":
             raise ProviderError(f"the Codex CLI is not signed in. {SIGN_IN_HINT}")
         return client
 
@@ -743,7 +773,7 @@ class ChatGPTProvider:
             "sandbox": "read-only",
             "approvalPolicy": "never",
             "ephemeral": True,
-            "dynamicTools": [TOOL_SPEC],
+            "dynamicTools": [] if self.text_only else [TOOL_SPEC],
             "config": {"web_search": "disabled"},
             "serviceName": "freefall",
         }
@@ -764,6 +794,8 @@ class ChatGPTProvider:
         self.timing = StreamTiming()
         client = await self._client()
         instructions, items = build_input(messages, images)
+        if self.text_only:
+            instructions = instructions.removeprefix(TOOL_PREAMBLE)
         started = await client.request("thread/start", self._thread_params(instructions))
         thread_id = str(((started or {}).get("thread") or {}).get("id") or "")
         if not thread_id:
@@ -796,7 +828,7 @@ class ChatGPTProvider:
                 method = msg.get("method")
                 params = msg.get("params") or {}
                 if "id" in msg:  # a request from Codex
-                    if method == "item/tool/call" and params.get("tool") == TOOL_NAME and not params.get("namespace"):
+                    if not self.text_only and method == "item/tool/call" and params.get("tool") == TOOL_NAME and not params.get("namespace"):
                         lines = split_lines(params.get("arguments"))
                         await client.reply(
                             msg,
@@ -839,7 +871,7 @@ class ChatGPTProvider:
                 elif method == "turn/completed":
                     finished = True
                     t = params.get("turn") or {}
-                    if t.get("status") == "failed":
+                    if t.get("status") == "failed" or (self.text_only and t.get("status") != "completed"):
                         err = t.get("error") or {}
                         raise ProviderError(f"Codex turn failed: {str(err.get('message') or 'unknown')[:200]}")
                     break

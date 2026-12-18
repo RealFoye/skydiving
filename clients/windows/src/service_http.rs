@@ -60,7 +60,7 @@ pub(super) fn request(setup: &Setup, data: Vec<u8>) -> Result<String, Problem> {
     // the OS certificate checks. Do not forward credentials on redirects.
     unsafe {
         let session = Handle::new(WinHttpOpen(
-            w!("Skydiving/17"),
+            w!("Skydiving/18"),
             WINHTTP_ACCESS_TYPE_NO_PROXY,
             PCWSTR::null(),
             PCWSTR::null(),

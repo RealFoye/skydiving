@@ -30,32 +30,74 @@ impl Drop for Worker {
     }
 }
 
-impl Worker {
-    pub fn start(setup: &Setup) -> Result<Self, Issue> {
-        if !available() {
-            return Err(Issue::NoBrain);
+pub(crate) fn command(account: bool, module: &str) -> Result<Command, Issue> {
+    if !available() {
+        return Err(Issue::NoBrain);
+    }
+    let path = runtime().ok_or(Issue::NoBrain)?;
+    let mut cmd = Command::new(&path);
+    cmd.current_dir(path.parent().ok_or(Issue::NoBrain)?)
+        .args(["-I", "-B", "-m", module])
+        .env_clear()
+        // Config declares default paths at import time. This pipe worker
+        // must not inherit the real profile, model tokens or proxy variables.
+        .env("USERPROFILE", path.with_file_name("isolated"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    for key in ["SystemRoot", "WINDIR", "TEMP", "TMP"] {
+        if let Some(v) = std::env::var_os(key) {
+            cmd.env(key, v);
         }
-        let path = runtime().ok_or(Issue::NoBrain)?;
-        let mut cmd = Command::new(&path);
-        cmd.current_dir(path.parent().ok_or(Issue::NoBrain)?)
-            .args(["-I", "-B", "-m", "freefall.server.portable"])
-            .env_clear()
-            // Config declares default paths at import time. This pipe worker
-            // must not inherit the real profile, model tokens or proxy variables.
-            .env("USERPROFILE", path.with_file_name("isolated"))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        for key in ["SystemRoot", "WINDIR", "TEMP", "TMP"] {
+    }
+    // Only the subscription helper receives the OS paths required by Codex.
+    if account {
+        for key in ["LOCALAPPDATA", "APPDATA", "USERPROFILE"] {
             if let Some(v) = std::env::var_os(key) {
                 cmd.env(key, v);
             }
         }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    Ok(cmd)
+}
+
+pub struct Login(Child);
+impl Login {
+    pub fn begin() -> Result<Self, Issue> {
+        command(true, "freefall.providers.plan_login")?
+            .arg("login")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .map(Self)
+            .map_err(|_| Issue::NoBrain)
+    }
+    pub fn result(&mut self) -> Option<i32> {
+        match self.0.try_wait() {
+            Ok(None) => None,
+            Ok(Some(exit)) => Some(exit.code().unwrap_or(5)),
+            Err(_) => Some(5),
         }
+    }
+}
+impl Drop for Login {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Worker {
+    pub fn start(setup: &Setup) -> Result<Self, Issue> {
+        let mut cmd = command(
+            setup.provider == crate::service::Provider::ChatGPT,
+            "freefall.server.portable",
+        )?;
         let setup = serde_json::to_string(setup).map_err(|_| Issue::NoBrain)?;
         let mut child = cmd.spawn().map_err(|_| Issue::NoBrain)?;
         let mut input = child.stdin.take().expect("piped stdin");

@@ -232,6 +232,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ n: Notification) {
+        state.cancelPlanLogin()
         state.cancelLocalAction()
         state.cancelDictation()
         state.session?.close()

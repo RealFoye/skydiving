@@ -2,6 +2,9 @@
 
 ## Unreleased · 未发布
 
+- Mac 和带内置服务的 Windows 可从软件发起 ChatGPT 登录，浏览器授权后使用订阅中的 Codex 额度。Windows 新增读取选定窗口、跨步骤引用和经核对的跨窗口填写。
+- Start ChatGPT sign-in in the Mac app or the Windows build with its bundled runtime. Authorize in your browser to use Codex plan access. Windows adds window text extraction, result reuse and reviewed transfers between windows.
+
 - Windows 可在本机启动随程序构建的单窗口规划器。独立的分析步骤可并行，依赖结果先合并，实际修改逐步核对。新增慢窗口回读与延迟按钮练习，状态不明时不重发操作。
 - Windows can run the shared window planner over private pipes. Independent analysis can overlap. The client checks delayed updates without repeating the action. See the [Windows build instructions](clients/windows/README.md) for the optional runtime and practice task.
 

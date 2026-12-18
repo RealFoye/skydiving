@@ -473,6 +473,8 @@ final class AppState: ObservableObject {
     /// One line about the brain: who runs it, or what went wrong, in plain words.
     @Published var brainNote: String?
     /// "Use my ChatGPT plan": is the user's Codex CLI there and signed in (category only).
+    @Published var planLoginRunning = false
+    var planProcess: Process?
     @Published var chatgptSignIn: ChatGPTPlan.SignIn = .unchecked
     /// The first-run dry run: nil = not run, else what happened.
     @Published var demo: DemoState = .idle

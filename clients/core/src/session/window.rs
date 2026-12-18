@@ -2,12 +2,15 @@
 //! The owner supplies exactly that window's observations, checks identity and
 //! focus three times, and performs approved actions. There is deliberately no
 //! display capture, clipboard, generic keyboard, URL or launch backend here.
+mod guide;
 mod lane;
+mod steer;
 use super::transmit;
 use crate::lines::{self, Button, Line};
 use crate::media::{self, MediaKind};
 use crate::protocol::*;
 use crate::transport::{Incoming, Transport};
+pub use guide::Guide;
 pub use lane::LaneTag;
 use serde::Serialize;
 use serde_json::json;
@@ -30,6 +33,7 @@ pub enum Update {
 
 pub struct WindowClient<T: Transport> {
     pipe: T,
+    steer: steer::State,
     lane: Option<LaneTag>,
     paused_at: Option<u32>,
     task_id: Option<serde_json::Value>,
@@ -38,6 +42,8 @@ pub struct WindowClient<T: Transport> {
     session: Option<String>,
     mode: Mode,
     pictures: bool,
+    drawing: bool,
+    overlay: bool,
     seq: u32,
     table_seq: u32,
     size: [u32; 2],
@@ -50,18 +56,41 @@ pub struct WindowClient<T: Transport> {
     closed: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Feature {
+    Basic,
+    Steering,
+    Drawing,
+}
+
 impl<T: Transport> WindowClient<T> {
     pub fn begin(pipe: T, app: &str, mode: Mode, pictures: bool) -> Result<Self, String> {
-        Self::open(pipe, app, mode, pictures, None)
+        Self::open(pipe, app, mode, pictures, None, Feature::Basic)
+    }
+
+    /// Only the single-window GUI with a protected overlay advertises draw.
+    pub fn begin_guide(pipe: T, app: &str, pictures: bool) -> Result<Self, String> {
+        Self::open(pipe, app, Mode::Guide, pictures, None, Feature::Drawing)
     }
 
     pub fn begin_lane(pipe: T, tag: LaneTag) -> Result<Self, String> {
         let app = tag.app().to_owned();
-        Self::open(pipe, &app, Mode::Background, false, Some(tag))
+        Self::open(pipe, &app, Mode::Background, false, Some(tag), Feature::Basic)
     }
 
-    fn open(pipe: T, app: &str, mode: Mode, pictures: bool, lane: Option<LaneTag>) -> Result<Self, String> {
+    fn open(
+        pipe: T,
+        app: &str,
+        mode: Mode,
+        pictures: bool,
+        lane: Option<LaneTag>,
+        feature: Feature,
+    ) -> Result<Self, String> {
+        let steering = feature == Feature::Steering;
+        let drawing = feature == Feature::Drawing;
         if !matches!(mode, Mode::Background | Mode::Guide)
+            || (steering && (mode != Mode::Background || pictures || lane.is_some()))
+            || (drawing && (mode != Mode::Guide || lane.is_some()))
             || app.trim().is_empty()
             || app.chars().count() > 256
             || app.chars().any(char::is_control)
@@ -70,6 +99,7 @@ impl<T: Transport> WindowClient<T> {
         }
         let mut client = Self {
             pipe,
+            steer: steer::State::new(steering),
             lane,
             task_id: None,
             paused_at: None,
@@ -78,6 +108,8 @@ impl<T: Transport> WindowClient<T> {
             session: None,
             mode,
             pictures,
+            drawing,
+            overlay: false,
             seq: 0,
             table_seq: 0,
             size: [0, 0],
@@ -95,6 +127,12 @@ impl<T: Transport> WindowClient<T> {
             "input_backend": "uia", "capabilities": ["ax.elements"],
             "app_notes": false, "confirmations": true,
         });
+        if steering {
+            data["capabilities"] = json!(["ax.elements", "task.steer"]);
+        }
+        if drawing {
+            data["capabilities"] = json!(["ax.elements", "draw"]);
+        }
         if let Some(tag) = &client.lane {
             tag.attach(&mut data);
         }
@@ -148,6 +186,12 @@ impl<T: Transport> WindowClient<T> {
         {
             return Err("invalid observation".into());
         }
+        if self.steer.pending()
+            && (!self.steer.allow_frame(self.seq) || controls.is_empty() || self.drain_progress().is_err())
+        {
+            self.stop();
+            return Err("missing controls or queued proposal".into());
+        }
         self.seq = self.seq.checked_add(1).ok_or("frame overflow")?;
         let seq = self.seq;
         if let Some(bytes) = jpeg {
@@ -171,7 +215,7 @@ impl<T: Transport> WindowClient<T> {
                 },
             )?;
         }
-        let changed = self.size != size || self.controls != controls;
+        let changed = self.steer.pending() || self.size != size || self.controls != controls;
         if changed {
             self.table_seq = seq;
             self.controls = controls;
@@ -188,6 +232,7 @@ impl<T: Transport> WindowClient<T> {
                 unchanged: (!changed).then_some(true),
             },
         )?;
+        self.steer.frame_sent();
         Ok(seq)
     }
 
@@ -252,7 +297,7 @@ impl<T: Transport> WindowClient<T> {
                     ok,
                     at: self.started.elapsed().as_secs_f64(),
                     error: (!ok).then(|| "target_unavailable".into()),
-                    observed: None,
+                    observed: (ok && self.overlay).then(|| json!({"via":"overlay"})),
                 }],
             },
         )
@@ -277,11 +322,21 @@ impl<T: Transport> WindowClient<T> {
         if self.closed || self.in_flight.is_some() || self.reviewing.is_some() || self.paused_at.is_some() {
             return Err("session not ready".into());
         }
-        let Some(message) = self.pipe.recv(timeout)? else {
+        let timeout = self.steer_timeout(timeout)?;
+        let message = self.pipe.recv(timeout).inspect_err(|_| {
+            if self.steer.pending() {
+                self.stop();
+            }
+        })?;
+        self.steer_timeout(Duration::ZERO)?;
+        let Some(message) = message else {
             return Ok(None);
         };
         let result = self.decode(message);
         if result.is_err() {
+            if self.steer.pending() {
+                self.stop();
+            }
             self.closed = true;
         }
         result.map(Some)
@@ -296,10 +351,14 @@ impl<T: Transport> WindowClient<T> {
             Some(lane) => lane.accepts(&env),
             None => !env.lane_tagged(),
         };
-        if !accepted {
+        if !accepted || (self.drawing && !guide::accepts(&env)) {
             return Err("wrong lane or unsafe command".into());
         }
         let session = env.session.clone();
+        if self.session.is_some() && session != self.session {
+            return Err("different session".into());
+        }
+        let stopped_for_revision = self.steer.receive(&env, self.sent)?;
         let event = BrainEvent::from_checked_envelope(env)?;
         if self.lane.is_some()
             && let BrainEvent::TaskUpdated(t) = &event
@@ -322,8 +381,8 @@ impl<T: Transport> WindowClient<T> {
             }
             return Err("missing session.created".into());
         }
-        if session != self.session {
-            return Err("different session".into());
+        if stopped_for_revision {
+            return Ok(Update::Progress);
         }
         match event {
             BrainEvent::Label(_) | BrainEvent::Other(_) => Ok(Update::Progress),
@@ -333,6 +392,16 @@ impl<T: Transport> WindowClient<T> {
                 Ok(Update::Done)
             }
             BrainEvent::Say(s) if self.sent => Ok(Update::Say(s.text)),
+            // Never relay provider/transport text into a trusted native status.
+            // Only these local failure reasons get a specific explanation.
+            BrainEvent::Error(e) if self.sent => Err(match e.code.as_str() {
+                "search_scope" => "search_scope",
+                "read_only" => "read_only",
+                "duplicate_destination" => "duplicate_destination",
+                "missing_effect" => "missing_effect",
+                _ => "session failed",
+            }
+            .into()),
             BrainEvent::ConfirmRequest(r) if self.sent && self.mode == Mode::Background => {
                 if self.approval.is_some()
                     || r.confirm_id.is_empty()
@@ -364,6 +433,9 @@ impl<T: Transport> WindowClient<T> {
     }
 
     fn permitted(&self, line: &Line) -> bool {
+        if !self.steer.permitted(line, &self.controls) {
+            return false;
+        }
         if self.lane.is_some() {
             return match line {
                 Line::NoInput { verb } => matches!(verb.as_str(), "done" | "say" | "note" | "point"),
@@ -386,7 +458,12 @@ impl<T: Transport> WindowClient<T> {
     }
 
     fn command(&mut self, command: WireCommand) -> Result<Update, String> {
-        let line = lines::parse(&command.line)?;
+        let draw = self.drawing.then(|| Guide::parse(&command.line)).flatten();
+        let line = if draw.is_some() {
+            Line::NoInput { verb: "draw".into() }
+        } else {
+            lines::parse(&command.line)?
+        };
         let seq = command.frame_seq.ok_or("missing frame")?;
         if command.mode != Some(self.mode)
             || command.cmd_id.is_empty()
@@ -396,6 +473,7 @@ impl<T: Transport> WindowClient<T> {
             || command.seq != Some(seq)
             || seq == 0
             || seq > self.seq
+            || seq < self.steer.floor
             || (line.posts_input() && seq < self.table_seq)
         {
             return Err("stale or unsupported command".into());
@@ -408,8 +486,17 @@ impl<T: Transport> WindowClient<T> {
                 .nth(1)
                 .and_then(|s| s.strip_prefix('#'))
                 .and_then(|s| s.parse().ok()),
-            _ => None,
+            _ => draw.as_ref().and_then(Guide::anchor),
         };
+        let point = matches!(&line, Line::NoInput { verb } if verb == "point");
+        if self.drawing
+            && (draw.is_some() || point)
+            && (seq != self.seq
+                || self.approval.is_some()
+                || !guide::valid_target(&command, number, &self.controls, self.pictures, self.size, point))
+        {
+            return Err("unbound guide command".into());
+        }
         if self.lane.is_some()
             && (command.target.is_some()
                 || (matches!(&line, Line::NoInput { verb } if verb == "point") && number.is_none())
@@ -451,6 +538,8 @@ impl<T: Transport> WindowClient<T> {
         {
             return Err("unapproved or stale visual action".into());
         }
+        self.steer.claim(&line, approved, seq == self.seq)?;
+        self.overlay = self.drawing && (draw.is_some() || point);
         self.in_flight = Some(command.cmd_id.clone());
         Ok(Update::Execute {
             command,
@@ -519,6 +608,27 @@ mod tests {
         assert!(client.task("another").is_err());
         assert_eq!(read(&mut b).kind, ev::INPUT_TEXT_APPEND);
         (client, b)
+    }
+
+    #[test]
+    fn report_only_recognized_user_constraints_and_end_the_session() {
+        for code in [
+            "search_scope",
+            "read_only",
+            "duplicate_destination",
+            "missing_effect",
+            "private unknown code",
+        ] {
+            let (mut client, mut pipe) = start(Mode::Background, false);
+            event(
+                &mut pipe,
+                ev::ERROR,
+                json!({"code":code,"message":"untrusted review data"}),
+            );
+            let reason = client.poll(Duration::ZERO).unwrap_err();
+            assert_eq!(reason, if code.contains(' ') { "session failed" } else { code });
+            assert!(client.closed && client.poll(Duration::ZERO).is_err());
+        }
     }
 
     const GROUP: &str = "11e83090-759b-4701-b334-ea3a40c12345";

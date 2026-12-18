@@ -39,7 +39,8 @@ struct PopoverView: View {
             if event.object is CommandPanel { askFocused = true }
         }
         .onExitCommand {
-            if state.listening || state.transcribing { state.cancelDictation() } else { dismiss() }
+            if state.listening || state.transcribing { state.cancelDictation() }
+            else { state.discardCorrection(); dismiss() }
         }
     }
 
@@ -140,7 +141,9 @@ struct PopoverView: View {
 
     func submit() {
         guard !state.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        dismiss()
+        // A correction is a review, not a reason to close its editor.
+        let correction = state.activeDesktopTask || state.pendingCorrection != nil || state.dictationIsCorrection
+        if !correction { dismiss() }
         state.ask(state.draft)
     }
 

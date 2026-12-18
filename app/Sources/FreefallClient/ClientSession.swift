@@ -92,6 +92,8 @@ public struct SessionEvents {
     public var cancelDictation: (_ notifyServer: Bool) -> Void = { _ in }
     public var label: (LabelUpdated) -> Void = { _ in }
     public var task: (TaskUpdated) -> Void = { _ in }
+    public var steeringChanged: (SteeringReview?) -> Void = { _ in }
+    public var steeringStarted: () -> Void = {}
     public var clock: (ClockReport) -> Void = { _ in }
     public var say: (String) -> Void = { _ in }
     public var error: (ErrorEvent) -> Void = { _ in }
@@ -163,6 +165,8 @@ public final class ClientSession {
 
     var queue: [WireCommand] = []
     private var progressTask: String?
+    let steering = SteeringState()
+    private var captureEpoch = UUID()
     private var actionNumber = 0
     var inFlight: WireCommand?
     let work = DispatchQueue(label: "freefall.exec")
@@ -194,7 +198,8 @@ public final class ClientSession {
     var confirmGuard = ConfirmBindingGuard()
     public var captureActive: Bool { capturing }
     var captureNeeded: Bool {
-        awaitingActivity || planning || busy || live != nil || progressTask != nil || insertPending || !queue.isEmpty || inFlight != nil
+        awaitingActivity || planning || busy || live != nil || progressTask != nil || insertPending || !queue.isEmpty ||
+        inFlight != nil || steering.flow.phase == .awaitingFrame || steering.flow.phase == .awaitingStart
     }
 
     /// Speaks `say` lines; nil = silent. Replaceable (tests use a fake).
@@ -245,6 +250,7 @@ public final class ClientSession {
     /// What this client tells the brain it can do.
     var capabilities: [String] {
         var c = Freefall.capabilities
+        if offersSteering { c.append("task.steer") }
         if config.writingDrafts { c.append("writing.draft") }
         if config.reviewDictation { c.append("dictation.review") }
         if overlay != nil {
@@ -309,6 +315,9 @@ public final class ClientSession {
 
     public func close() {
         stopped = true
+        steering.supported = false
+        resetSteering()
+        captureEpoch = UUID()
         connection.onEvent = nil
         connection.onOpen = nil
         connection.onClose = nil
@@ -341,8 +350,9 @@ public final class ClientSession {
 
     func opened() {
         let displays = Displays.all().map(Displays.info)
-        let create = SessionCreate(displays: displays, mode: config.mode, inputBackend: executor.inputBackend, targetApp: config.targetApp,
+        var create = SessionCreate(displays: displays, mode: config.mode, inputBackend: executor.inputBackend, targetApp: config.targetApp,
                                    capture: config.captureMode, confirmations: config.confirmations, capabilities: capabilities)
+        if offersSteering { create.platform = "macos" }
         var data = (try? JSONValue.from(create)) ?? [:]
         if case .object(var o) = data {
             o["drive_consent"] = .bool(config.driveConsent)
@@ -360,12 +370,12 @@ public final class ClientSession {
         stateTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.publishState() }
     }
 
-    func ensureCaptureRunning() {
-        guard config.captureEnabled, !stopped else { return }
+    func ensureCaptureRunning(forSteering: Bool = false) {
+        guard config.captureEnabled, !stopped || (forSteering && steering.flow.phase == .awaitingFrame) else { return }
         idleCaptureTimer?.invalidate()
         idleCaptureTimer = nil
         guard !capturing else { return }
-        if config.captureOnDemand && highestFrameSeq > 0 {
+        if !forSteering && config.captureOnDemand && highestFrameSeq > 0 {
             awaitingFreshFrameAfterResume = true
             resumeFrameTimer?.invalidate()
             resumeFrameTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: false) { [weak self] _ in
@@ -403,6 +413,8 @@ public final class ClientSession {
         idleCaptureTimer?.invalidate()
         idleCaptureTimer = nil
         guard capturing else { return }
+        captureEpoch = UUID()
+        steering.lastWindows = nil
         capturing = false
         latestFrameJPEG = nil
         if let stopper = captureStopper {
@@ -430,14 +442,21 @@ public final class ClientSession {
     }
 
     func startCapture() {
+        let epoch = UUID()
+        captureEpoch = epoch
         let c = ScreenCapturer(options: configCapture(), clock: clock, initialSeq: highestFrameSeq) { [weak self] f in
-            DispatchQueue.main.async { self?.sendFrame(f) }
+            DispatchQueue.main.async {
+                guard let self, self.captureEpoch == epoch else { return }
+                self.sendFrame(f)
+            }
         }
         c.onLog = { [weak self] m in DispatchQueue.main.async { self?.events.log(m) } }
         c.onError = { [weak self] e in
             DispatchQueue.main.async {
-                self?.events.log(e)
-                if e.contains("target app exited") { self?.capturing = false }
+                guard let self, self.captureEpoch == epoch else { return }
+                self.events.log(e)
+                self.steeringLostTarget()
+                if e.contains("target app exited") { self.capturing = false }
             }
         }
         capturer = c
@@ -458,6 +477,7 @@ public final class ClientSession {
     /// Keep system error text and private app names out of the overlay.
     func captureStartFailed(_ source: ScreenCapturer, error: Error, permitted: Bool) {
         guard capturer === source, !source.stopped else { return }
+        steeringLostTarget()
         capturing = false
         flushDeferredAfterResume()
         let cause = error as NSError
@@ -490,7 +510,7 @@ public final class ClientSession {
         let ws = NSWorkspace.shared.notificationCenter
         let retry: (Notification) -> Void = { [weak self] _ in
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                guard let self, self.connection.isOpen, !self.capturing else { return }
+                guard let self, self.connection.isOpen, !self.capturing, !self.stopped else { return }
                 self.capturer?.stop()
                 self.events.log("capture: retrying target app")
                 self.startCapture()
@@ -500,6 +520,21 @@ public final class ClientSession {
             ws.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main, using: retry),
             ws.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main, using: retry),
         ]
+        guard offersSteering else { return }
+        for name in [NSWorkspace.activeSpaceDidChangeNotification, NSWorkspace.willSleepNotification,
+                     NSWorkspace.screensDidSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
+            appObservers.append(ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.steeringLostTarget()
+            })
+        }
+        appObservers.append(ws.addObserver(forName: NSWorkspace.didActivateApplicationNotification,
+                                           object: nil, queue: .main) { [weak self] event in
+            guard let self, let pin = self.steering.pin,
+                  let app = event.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  app.processIdentifier != pin.identity.process.pid,
+                  app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
+            self.steeringLostTarget()
+        })
     }
 
     func configCapture() -> CaptureOptions {
@@ -523,13 +558,27 @@ public final class ClientSession {
 
     /// Allow one reviewed transcription without re-enabling the old turn's
     /// desktop commands. The ordered escape precedes the new audio stream.
-    public func interruptForDictation(_ id: UUID) {
-        userStop()
+    public func interruptForCorrection(allowSteering: Bool = true) {
+        let eligible = allowSteering && !stopped && !busy && !insertPending && !takeoverPending && live == nil &&
+            overlay?.model.confirm == nil && steering.restrictedTask == nil
+        stopped = true
+        halt(nack: .escape, forCorrection: eligible)
+        steeringTick()
+    }
+
+    public func interruptForDictation(_ id: UUID, allowSteering: Bool = true) {
+        interruptForCorrection(allowSteering: allowSteering)
         correctionClip = id.uuidString
         tap?.resetKillSwitch()
     }
 
     public func resumeInput() {
+        guard !steeringInProgress else { return }
+        resetSteering()
+        resumeSteeredInput()
+    }
+
+    func resumeSteeredInput() {
         correctionClip = nil
         stopped = false
         tap?.resetKillSwitch()
@@ -538,16 +587,19 @@ public final class ClientSession {
     /// `replay: true` (History's replay) asks the brain to start it as a
     /// model task: the title may be model text, so it is never remembered.
     public func sendText(_ text: String, replay: Bool = false, pointer: ClientState.Point? = nil) {
+        guard !steeringInProgress else { return }
+        let direct = !replay && progressTask == nil && !awaitingActivity && !busy && !insertPending && live == nil
         resumeInput()
         awaitingActivity = true
         ensureCaptureRunning()
         runAfterFreshFrame { [weak self] in
+            self?.setSteeringOrigin(trusted: direct)
             self?.send(EventType.inputTextAppend, InputTextAppend(text: text, replay: replay ? true : nil, pointer: pointer))
         }
     }
 
     public func requestWriting(_ request: WritingRequest) -> Bool {
-        guard supportsWriting else { return false }
+        guard supportsWriting, !steeringInProgress else { return false }
         resumeInput()
         send(EventType.writingRequest, request)
         return true
@@ -577,6 +629,8 @@ public final class ClientSession {
     }
 
     public func taskAction(_ type: String, id: String) {
+        guard steering.timer == nil, steering.restrictedTask == nil else { return }
+        resetSteering()
         if type == EventType.taskActivate {
             awaitingActivity = true
             ensureCaptureRunning()
@@ -602,7 +656,7 @@ public final class ClientSession {
     /// comes back down as a normal command. False when there is nothing to type.
     @discardableResult
     public func insertAnswer(_ text: String) -> Bool {
-        guard let t = AnswerText.forInsert(text) else { return false }
+        guard !steeringInProgress, let t = AnswerText.forInsert(text) else { return false }
         resumeInput()
         insertPending = true
         awaitingActivity = true
@@ -637,6 +691,7 @@ public final class ClientSession {
     /// Start the always-on live session (voice + screen). Audio then goes to
     /// the live model continuously via `sendAudio`; no `endAudio` needed.
     public func startLive(provider: String? = nil) {
+        guard !steeringInProgress else { return }
         resumeInput()
         awaitingActivity = true
         ensureCaptureRunning()
@@ -658,6 +713,7 @@ public final class ClientSession {
         let mapping = latest
         let frameJPEG = latestFrameJPEG
         let t0 = Date()
+        let requestEpoch = generation
         axWork.async { [weak self] in
             let app = AXSearch.app(target: target, bound: bound)
             let (name, axEls) = AXSearch.elements(of: app, mapping: mapping)
@@ -673,7 +729,7 @@ public final class ClientSession {
                 els += ScreenOCR.recognize(jpeg: jpeg, excludingSecureRects: securePx, allowedRects: allowedRects)
             }
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self, self.generation == requestEpoch, !self.stopped else { return }
                 self.send(EventType.axResult, AXResult(queryID: q.query_id, app: name, elements: els, windows: wins,
                                                           frame: mapping.map { [$0.shotW, $0.shotH] }))
                 self.events.axQuery(q, els.count, Date().timeIntervalSince(t0) * 1000)
@@ -715,12 +771,24 @@ public final class ClientSession {
 
     func sendFrame(_ f: CapturedFrame) {
         guard connection.isOpen || onSendMedia != nil else { return }
+        if stopped || steering.restrictedTask != nil { steeringFrame(f); return }
+        steering.lastWindows = f.windows
+        if steering.supported, steering.flow.phase != .idle {
+            if f.windows != 1 || steering.pin.map({ !steeringTargetBound($0) }) == true {
+                steeringLostTarget()
+                if stopped { return }
+            } else { bindSteeringWindow() }
+        }
+        publishFrame(f)
+    }
+
+    func publishFrame(_ f: CapturedFrame) {
         let seq = f.seq > highestFrameSeq ? f.seq : highestFrameSeq &+ 1
         highestFrameSeq = seq
         let normalized = seq == f.seq
             ? f
             : CapturedFrame(jpeg: f.jpeg, seq: seq, ts: f.ts, width: f.width, height: f.height,
-                            display: f.display, changedRect: f.changedRect, cropped: f.cropped, windows: f.windows)
+                            display: f.display, changedRect: f.changedRect, cropped: f.cropped, windows: f.windows, complete: f.complete)
         let media = MediaFrame(kind: .jpeg, ts: normalized.ts, seq: normalized.seq, payload: normalized.jpeg)
         onSendMedia?(media)
         if connection.isOpen {
@@ -734,7 +802,9 @@ public final class ClientSession {
         latest = normalized.mapping
         latestFrameJPEG = normalized.jpeg
         events.frame(normalized)
-        refreshElements(seq: normalized.seq, mapping: normalized.mapping)
+        if !stopped && steering.restrictedTask == nil {
+            refreshElements(seq: normalized.seq, mapping: normalized.mapping)
+        }
         if awaitingFreshFrameAfterResume {
             flushDeferredAfterResume()
         }
@@ -763,6 +833,7 @@ public final class ClientSession {
             return
         }
         readingElements = true
+        let requestEpoch = generation
         let target = config.targetApp
         axWork.async { [weak self] in
             let t0 = Date()
@@ -774,7 +845,9 @@ public final class ClientSession {
                 self.readingElements = false
                 self.elementReads.append(ms)
                 if self.elementReads.count > 200 { self.elementReads.removeFirst(100) }
-                self.publishTable(seq: seq, mapping: mapping, entries: entries, truncated: truncated)
+                if self.generation == requestEpoch && !self.stopped {
+                    self.publishTable(seq: seq, mapping: mapping, entries: entries, truncated: truncated)
+                }
                 if let next = self.pendingElements {
                     self.pendingElements = nil
                     self.refreshElements(seq: next.seq, mapping: next.mapping)
@@ -806,6 +879,7 @@ public final class ClientSession {
     }
 
     func publishState() {
+        guard !stopped else { return }
         let front = Apps.frontmost
         let p = Displays.pointer
         guard !busy else { return }
@@ -853,6 +927,8 @@ public final class ClientSession {
     /// the user's language before suggesting another attempt.
     static func failureText(_ error: ErrorEvent) -> String {
         switch error.code {
+        case "steering", "revision", "revision_expired", "revision_invalid", "steering_unavailable":
+            return tr("改口已失效。请先查看原窗口，再重新输入完整的剩余步骤。", "Correction expired. Check the original window and enter the remaining steps in full.")
         case "read_only":
             return tr("已按只读要求拦下操作。请核对当前页面。", "The request is read-only. No conflicting action was allowed.")
         case "search_scope":
@@ -882,6 +958,10 @@ public final class ClientSession {
     func handle(_ env: Envelope) {
         // A lane can never inherit this session's real keyboard or mouse.
         guard !LaneIdentity.tagged(env.data) else { return }
+        if steering.supported, env.type != EventType.sessionCreated, env.session != sessionID {
+            steeringLostTarget()
+            return
+        }
         if stopped {
             switch env.type {
             case EventType.commands, EventType.confirmRequest, EventType.inkDraw, EventType.say, EventType.axQuery:
@@ -892,7 +972,14 @@ public final class ClientSession {
         switch env.type {
         case EventType.sessionCreated:
             if let c = try? env.payload(SessionCreated.self) {
+                if sessionID != nil && steering.supported {
+                    userStop()
+                    steering.supported = false
+                    return
+                }
                 sessionID = c.session
+                steering.supported = offersSteering && c.task_steering == true && !c.session.isEmpty &&
+                    (env.session == nil || env.session == c.session)
                 supportsWriting = config.writingDrafts && c.writing_draft == true
                 reviewsDictation = config.reviewDictation && c.dictation_review == true
                 events.connected(c)
@@ -936,6 +1023,9 @@ public final class ClientSession {
             }
         case EventType.safetyStarted, EventType.safetyFinished:
             if let s = try? env.payload(SafetyEvent.self) {
+                if (s.risk ?? 0) > 0 || s.outcome == "block" || s.outcome == "confirm" {
+                    if steering.restrictedTask == nil { steeringLostTarget() }
+                }
                 events.safety(s, env.type == EventType.safetyFinished)
                 if s.outcome == "block" { overlay?.model.showError(s.reason.map { String($0.prefix(40)) } ?? "Blocked for safety") }
             }
@@ -948,6 +1038,8 @@ public final class ClientSession {
             if let s = try? env.payload(SayEvent.self) { say(s.text) }
         case EventType.taskUpdated:
             if let t = try? env.payload(TaskUpdated.self) {
+                if steering.supported { steeringTask(t, session: env.session) }
+                if stopped, t.state == "active" { return }
                 if t.state == "active", progressTask != t.task_id {
                     progressTask = t.task_id
                     actionNumber = 0
@@ -968,11 +1060,23 @@ public final class ClientSession {
                     scheduleIdleCaptureStop()
                 }
                 events.task(t)
+            } else if steering.supported {
+                steeringLostTarget()
             }
         case EventType.axQuery:
-            if let q = try? env.payload(AXQuery.self) { answerAX(q) }
+            if let q = try? env.payload(AXQuery.self) {
+                if steering.restrictedTask != nil {
+                    // Reuse only the latest validated window table. Never
+                    // broaden an amended request into a whole-app OCR scan.
+                    guard let pin = steering.pin, steeringTargetBound(pin),
+                          let reading = steering.reading else { userStop(); return }
+                    send(EventType.axResult, AXResult(queryID: q.query_id, app: pin.identity.app,
+                                                      elements: reading.elements, frame: steering.size))
+                } else { answerAX(q) }
+            }
         case EventType.liveState:
             if let l = try? env.payload(LiveState.self) {
+                if l.on { steeringLostTarget() }
                 live = l.on ? l : nil
                 awaitingActivity = false
                 if l.on {
@@ -1008,6 +1112,7 @@ public final class ClientSession {
                     if reviewsDictation && (!stopped || correctionClip == e.dictation_id) { events.error(e) }
                     return
                 }
+                if steering.supported { steeringLostTarget() }
                 if e.code == "insert" || e.code == "bad_event" { insertPending = false }  // that Insert will not come down
                 overlay?.model.showError(Self.failureText(e))
                 events.error(e)
@@ -1037,6 +1142,8 @@ public final class ClientSession {
     }
 
     func replyConfirm(id: String, approved: Bool) {
+        guard !stopped else { return }
+        if steering.restrictedTask == nil { resetSteering() }
         let allow: Bool
         if approved {
             allow = confirmGuard.approve(confirmID: id, current: currentConfirmContext())
@@ -1048,13 +1155,25 @@ public final class ClientSession {
             allow = false
         }
         send(EventType.confirmReply, ConfirmReply(confirmID: id, approved: allow))
+        if !allow && steering.restrictedTask != nil { userStop() }
     }
 
     func confirm(_ r: ConfirmRequest) {
+        if steering.restrictedTask == nil { resetSteering() }
+        else if !proposeSteeredWrite(r) {
+            replyConfirm(id: r.confirm_id, approved: false)
+            return
+        }
         confirmGuard.propose(confirmID: r.confirm_id, cmdID: r.cmd_id ?? "", context: currentConfirmContext(),
                              operation: r.operation, table: r.element_table)
         if let o = overlay {
-            o.model.requestConfirm(id: r.confirm_id, summary: r.summary,
+            var summary = r.summary
+            if steering.restrictedTask != nil, let line = r.operation,
+               case .typeElement(_, let text)? = CommandParser.parse(line)?.command, let pin = steering.pin {
+                let name = pin.identity.app
+                summary = tr("在 \(name) 原焦点写入一次「\(text)」", "Type once in the original \(name) field “\(text)”")
+            }
+            o.model.requestConfirm(id: r.confirm_id, summary: summary,
                                    countdown: Self.confirmWait(requested: r.countdown_s, limit: confirmCountdown))
         } else {
             // A headless test may simulate a choice in dry-run only.
@@ -1270,6 +1389,7 @@ public final class ClientSession {
     func pump() {
         guard inFlight == nil, !queue.isEmpty else { return }
         let cmd = queue.removeFirst()
+        if steering.restrictedTask == nil { steering.flow.dispatched(cmd) }
         inFlight = cmd
         busy = true
         // An Insert's `type` line, checked before any backend is picked.
@@ -1299,6 +1419,18 @@ public final class ClientSession {
             if case .rejected(let r)? = parsed?.result { reason = r }
             finish(cmd, ExecOutcome(ok: false, error: "bad_command: \(reason)", via: "none"))
             return
+        }
+        guard restrictedCommand(cmd, action: command, approved: approved) else {
+            refuseSteeredInput(cmd)
+            return
+        }
+        if steering.restrictedTask != nil {
+            switch command {
+            case .typeElement(_, let text):
+                runSteeredWrite(cmd, text: text, ticket: ticket)
+                return
+            default: break
+            }
         }
         if !approved && backend.mode != .dryRun && backend.mode != .guide {
             switch command {
@@ -1368,6 +1500,29 @@ public final class ClientSession {
         }
     }
 
+    private func refuseSteeredInput(_ cmd: WireCommand) {
+        finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
+    }
+
+    private func runSteeredWrite(_ cmd: WireCommand, text: String, ticket: UUID) {
+        guard let pin = steering.pin, !steering.wrote, !text.isEmpty else { refuseSteeredInput(cmd); return }
+        steering.wrote = true
+        work.async { [weak self] in
+            guard let self, self.generation == ticket else { return }
+            let result = pin.write(self.executor, text) { self.generation == ticket }
+            DispatchQueue.main.async {
+                guard self.generation == ticket else { return }
+                self.finish(cmd, result)
+            }
+        }
+    }
+
+    func finishSteeredInput() {
+        stopped = true
+        resetSteering()
+        halt(nack: nil)
+    }
+
     /// The desktop app never advertises observation or simulation as a
     /// real action. Guide points and ink are handled by show/runDraw.
     private func shouldIndicate(_ cmd: WireCommand, _ command: Command) -> Bool {
@@ -1408,7 +1563,7 @@ public final class ClientSession {
     /// What the brain gets for one command: `error` and `observed` only,
     /// never `localNote`.
     func commandResult(_ cmd: WireCommand, _ out: ExecOutcome) -> CommandResult {
-        var obs = out.observedJSON
+        var obs = steering.restrictedTask == nil ? out.observedJSON : JSONValue.object(["via": .string(out.via)])
         if case .object(var o) = obs, !out.planned.isEmpty, config.mode == .dryRun {
             o["planned"] = .array(out.planned.prefix(12).map { .string($0.describe) })
             obs = .object(o)
@@ -1421,6 +1576,7 @@ public final class ClientSession {
         inFlight = nil
         busy = !queue.isEmpty
         lastRanCmd = cmd.cmd_id
+        if steering.restrictedTask == nil { steering.flow.finished(ok: out.ok) }
         send(EventType.commandResults, CommandResults(results: [commandResult(cmd, out)]))
         // The local note may name another app: log and show it, never send it.
         // While the model may see Freefall the pill can land in a frame, so
@@ -1430,6 +1586,10 @@ public final class ClientSession {
             if let o = overlay { o.model.showError(o.visibleToCapture ? "Blocked by another app" : note) }
         }
         events.commandDone(cmd, out)
+        if steering.restrictedTask != nil && !out.ok {
+            userStop()
+            return
+        }
         if !queue.isEmpty {
             DispatchQueue.main.async { [weak self] in self?.pump() }
         }
@@ -1442,8 +1602,7 @@ public final class ClientSession {
         case .ignore: return
         case .interrupt: halt(nack: .userInput)
         case .killAll:
-            halt(nack: .escape)
-            stopped = true
+            userStop()
             overlay?.model.set(state: .paused, text: tr("已停止", "Stopped"))
         }
     }
@@ -1454,7 +1613,9 @@ public final class ClientSession {
     }
 
     /// Cancel pending work, release held input, tell the brain.
-    func halt(nack scope: NackScope?) {
+    func halt(nack scope: NackScope?, forCorrection: Bool = false) {
+        generation = UUID()
+        if scope != nil && !forCorrection { resetSteering() }
         overlay?.model.hideCursor(fade: scope == nil && overlay?.model.state == .done)
         let interruptPlan = scope == .userInput && config.interruptsOnInput && planning && !takeoverPending
         planning = false
@@ -1463,6 +1624,10 @@ public final class ClientSession {
         insertPending = false
         confirmGuard.clear()
         if scope == .escape {
+            overlay?.model.confirm = nil
+            pendingElements = nil
+            lastTable = nil
+            tables.removeAll()
             resumeFrameTimer?.invalidate()
             resumeFrameTimer = nil
             awaitingFreshFrameAfterResume = false
@@ -1475,7 +1640,6 @@ public final class ClientSession {
         }
         inFlight = nil
         busy = false
-        generation = UUID()
         let released = work.sync {
             simulation.releaseAll()
             return executor.releaseAll()
@@ -1483,7 +1647,8 @@ public final class ClientSession {
         guard let scope else { return }
         if interruptPlan || !ids.isEmpty || scope == .escape || !released.isEmpty {
             if scope == .userInput { takeoverPending = true }
-            send(EventType.inputNack, InputNack(scope: scope, cmdIDs: ids, released: released))
+            let revision = forCorrection ? steeringNack(task: progressTask, clean: ids.isEmpty && released.isEmpty) : nil
+            send(EventType.inputNack, revision ?? InputNack(scope: scope, cmdIDs: ids, released: released))
             events.log("nack \(scope.rawValue) cmds=\(ids) released=\(released)")
         }
     }

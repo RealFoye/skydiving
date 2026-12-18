@@ -370,7 +370,11 @@ public struct InputNack: Codable, Equatable, Sendable {
     public var scope: NackScope
     public var cmd_ids: [String]
     public var released: [String]
-    public init(scope: NackScope, cmdIDs: [String], released: [String]) {
+    public var revision_id: String?
+    public var revision_task: String?
+    public init(scope: NackScope, cmdIDs: [String], released: [String], revisionID: String? = nil, revisionTask: String? = nil) {
+        revision_id = revisionID
+        revision_task = revisionTask
         self.scope = scope
         self.cmd_ids = cmdIDs
         self.released = released
@@ -413,7 +417,9 @@ public struct InputTextAppend: Codable, Equatable, Sendable {
     public var text: String
     public var replay: Bool?
     public var pointer: ClientState.Point?
-    public init(text: String, replay: Bool? = nil, pointer: ClientState.Point? = nil) {
+    public var revision_id: String?
+    public init(text: String, replay: Bool? = nil, pointer: ClientState.Point? = nil, revisionID: String? = nil) {
+        revision_id = revisionID
         self.pointer = pointer
         self.text = text
         self.replay = replay
@@ -514,6 +520,7 @@ public struct SessionCreated: Codable, Equatable, Sendable {
     public var voice_local: Bool?
     public var writing_draft: Bool?
     public var dictation_review: Bool?
+    public var task_steering: Bool?
 }
 
 public enum AgentLabel: String, Codable, CaseIterable, Sendable {
@@ -646,6 +653,8 @@ public struct TaskUpdated: Codable, Equatable, Sendable {
     public var lane_label: String?
     public var lane_color: String?
     public var task_id: String
+    public var revision_id: String?
+    public var task_steering: Bool?
     public var state: String
     public var title: String
     public var notes: [String]?
@@ -673,6 +682,8 @@ public struct TaskUpdated: Codable, Equatable, Sendable {
         lane_id = try c.decodeIfPresent(String.self, forKey: .lane_id)
         lane_label = try c.decodeIfPresent(String.self, forKey: .lane_label)
         lane_color = try c.decodeIfPresent(String.self, forKey: .lane_color)
+        revision_id = try c.decodeIfPresent(String.self, forKey: .revision_id)
+        task_steering = try c.decodeIfPresent(Bool.self, forKey: .task_steering)
         state = try c.decode(String.self, forKey: .state)
         title = (try? c.decode(String.self, forKey: .title)) ?? ""
         if let list = try? c.decode([String].self, forKey: .notes) {

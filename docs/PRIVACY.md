@@ -96,3 +96,13 @@ Sign-in starts in the app. On request, the app downloads a pinned Codex release 
 
 Windows 读取的片段在本机临时保留。选段转写作会追加到正文。确认 AI 整理会把所选内容发给所配模型。跨窗口填入的文字由目标应用处理，可能触发自动提交。
 Windows keeps extracted snippets temporarily in memory. Copying to the writer appends to the document. Approving AI summarization sends the selected text to your provider. The destination application may submit text as soon as it is filled.
+
+## 改口与只指引 · Corrections and guidance
+
+单窗口任务在首次操作前可以协商一次改口。旧指令可能已经发给模型。确认改口后，原指令、改口文字与重新核对的窗口信息可能再次发给所选模型并计费。Mac 沿用该应用窗口原有的共享范围。Windows 的改口仅限无附图的控件核对，按住说话使用本机识别。只输入完成后愿意与所选模型分享的内容。停止无法撤回已发出的请求，也不能撤销已发生的操作。重新填写仍需单独批准。
+
+A single-window task may offer one correction before its first action. The original request may have reached the model already. Confirming can send the original instruction, your edit and refreshed window information to the selected provider and incur further charges. Mac retains the selected app's sharing scope. Windows corrections use control-only review and local speech transcription. Stopping cannot recall previous requests or undo actions. Any revised input needs separate approval.
+
+Windows 只指引可在所选控件附近显示标注。标注不会点击或填写，也不会扩大原来的共享范围。附近的人仍可能看见屏幕上的文字。目标变动时请重新核对窗口。
+
+Windows guidance can display annotations near selected controls. Annotations do not click, type or expand the sharing scope. People nearby may see the displayed text. Recheck the window after any change.

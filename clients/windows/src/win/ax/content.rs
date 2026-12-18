@@ -59,24 +59,14 @@ impl WinAx {
                 if count > MAX_NODES || depth > MAX_DEPTH {
                     return Err(Issue::Unavailable);
                 }
-                if !permitted(
-                    t.pid,
-                    node.CachedProcessId().ok(),
-                    node.CachedIsPassword().ok().map(|v| v.as_bool()),
-                ) {
+                if !permitted(t.pid, node.CachedProcessId().ok(), Self::cached_password(&node)) {
                     continue;
                 }
                 let ty = node.CachedControlType().map_err(|_| Issue::Unavailable)?;
                 if depth > 0 && ty == UIA_WindowControlTypeId {
                     continue;
                 }
-                let plain = || {
-                    permitted(
-                        t.pid,
-                        node.CurrentProcessId().ok(),
-                        node.CurrentIsPassword().ok().map(|v| v.as_bool()),
-                    )
-                };
+                let plain = || permitted(t.pid, node.CurrentProcessId().ok(), Self::current_password(&node));
                 if !plain() {
                     continue;
                 }

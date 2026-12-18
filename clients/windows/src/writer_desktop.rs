@@ -23,6 +23,8 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::core::BSTR;
 
+#[path = "writer_guide.rs"]
+mod guidance;
 #[path = "writer_lanes.rs"]
 pub(super) mod lanes;
 #[path = "writer_launch.rs"]
@@ -30,6 +32,8 @@ mod launch;
 use launch::Launch;
 #[path = "writer_session.rs"]
 mod session;
+#[path = "writer_steer.rs"]
+pub(super) mod steer;
 
 const LIMIT: Duration = Duration::from_secs(12);
 type Outcome = Result<String, Issue>;
@@ -38,6 +42,7 @@ enum Event {
     Receipt(String),
     Report(String),
     Mark([i32; 4], String),
+    Guide(Box<guidance::Proposal>),
     Preview(String),
     Contents(Target, Vec<Row>),
     LocalOcr(String),
@@ -46,6 +51,7 @@ enum Event {
     Done(Outcome),
 }
 struct Pending {
+    steer: Option<Arc<steer::Control>>,
     gate: Arc<Gate>,
     since: Instant,
     rx: mpsc::Receiver<Event>,
@@ -65,7 +71,10 @@ pub(super) struct Panel {
     results: Vec<Selection>,
     ocr_since: Option<Instant>,
     pending: Option<Pending>,
+    steer_view: Option<(steer::Phase, isize)>,
     mark: Option<Mark>,
+    guides: Vec<guidance::Overlay>,
+    guide_focus: u64,
 }
 impl Panel {
     pub fn has_results(&self) -> bool {
@@ -81,6 +90,8 @@ impl Panel {
         self.pending.is_some() || self.launching.is_some() || self.lanes.busy()
     }
     pub fn cancel(&mut self) -> bool {
+        self.mark = None;
+        self.guides.clear();
         let started = self.launching.take().is_some_and(|l| l.submitted());
         self.lanes.cancel() | self.pending.take().is_some_and(|p| p.gate.cancel()) | started
     }
@@ -131,6 +142,22 @@ fn issue(i: Issue) -> &'static str {
         Issue::CannotTransfer => tr(
             "选一段不超过 512 字的单行结果。清空指令或用 输入「{结果}」。",
             "Choose one line up to 512 characters. Clear the task or use type {result}.",
+        ),
+        Issue::SearchScope => tr(
+            "没有核对到指定范围内的搜索框。请打开正确页面，未改用其他搜索引擎。",
+            "No verified search field in the requested scope. Check the page. No other engine was used.",
+        ),
+        Issue::ReadOnly => tr(
+            "这项请求只允许查看。已阻止与要求冲突的操作。",
+            "This request is read-only. A conflicting action was blocked.",
+        ),
+        Issue::DuplicateDestination => tr(
+            "已有新建操作的回执。请先核对原文件，未再次新建。",
+            "A create action was acknowledged. Check the existing file before creating another.",
+        ),
+        Issue::MissingEffect => tr(
+            "没有收到匹配操作的回执。请先核对目标窗口，勿直接重复操作。",
+            "No matching receipt. Check the target window before repeating an action.",
         ),
         Issue::Model => tr(
             "模型未回复。检查服务、额度或视觉支持，请核对之前的操作。",
@@ -432,6 +459,9 @@ impl Request {
                         Err(e) => return Err(e),
                     };
                     self.valid()?;
+                    let guide_context = (mode == Mode::Guide)
+                        .then(|| self.context_with(list.clone()))
+                        .transpose()?;
                     let jpeg = if let Some(w) = watcher.as_mut() {
                         ax.picture_safe(&self.t)?;
                         let cached = w
@@ -503,12 +533,12 @@ impl Request {
                             }
                             ax.live(index, &self.t, original, Some(&prior))?;
                             self.valid()?;
-                            self.events
-                                .send(Event::Mark(
-                                    original.bounds,
-                                    format!("{}「{}」\r\n{note}", tr("指引", "Guide "), original.name),
-                                ))
-                                .map_err(|_| Issue::Stale)?;
+                            self.local_pointer(
+                                guide_context.as_ref(),
+                                original.bounds,
+                                Some((index, prior)),
+                                format!("{}「{}」\r\n{note}", tr("指引", "Guide "), original.name),
+                            )?;
                             return Ok(tr("仅做指引，没有执行此步。", "Guide only. No step executed.").into());
                         }
                         Next::GuidePoint(at, note) => {
@@ -518,12 +548,23 @@ impl Request {
                             }
                             let rect = gesture::guide_box(at, raw.bounds)?;
                             self.valid()?;
-                            self.events
-                                .send(Event::Mark(
-                                    rect,
-                                    format!("{} ({}, {})\r\n{note}", tr("视觉指引", "Visual guide"), at[0], at[1]),
-                                ))
-                                .map_err(|_| Issue::Stale)?;
+                            if let Some(context) = &guide_context {
+                                self.check_pixels(context)?;
+                                let (_, fresh) = watcher
+                                    .as_mut()
+                                    .ok_or(Issue::NoFrame)?
+                                    .capture_jpeg()
+                                    .map_err(|_| Issue::NoFrame)?;
+                                if jpeg.as_ref() != Some(&fresh) {
+                                    return Err(Issue::Stale);
+                                }
+                            }
+                            self.local_pointer(
+                                guide_context.as_ref(),
+                                rect,
+                                None,
+                                format!("{} ({}, {})\r\n{note}", tr("视觉指引", "Visual guide"), at[0], at[1]),
+                            )?;
                             return Ok(
                                 tr("仅做视觉指引，没有执行此步。", "Visual guide only. No step executed.").into(),
                             );
@@ -590,6 +631,7 @@ impl Request {
     }
 }
 struct Request {
+    steer: Option<Arc<steer::Control>>,
     lane: Option<LaneHandle>,
     auto_actions: bool,
     takeover: bool,
@@ -607,6 +649,11 @@ struct Request {
 }
 impl Request {
     fn valid(&self) -> Result<(), Issue> {
+        if let Some(control) = &self.steer
+            && control.status().0.pending()
+        {
+            control.live()?;
+        }
         if !self.gate.waiting() || self.lane.as_ref().is_some_and(LaneHandle::stopped) {
             return Err(Issue::Stale);
         }
@@ -614,7 +661,7 @@ impl Request {
     }
     fn check_target(&self) -> Result<(), Issue> {
         let raw = probe::raw_window(probe::hwnd(self.t.window));
-        if self.lane.is_some() && (self.takeover || raw.iconic) {
+        if (self.lane.is_some() || self.steer.is_some()) && (self.takeover || raw.iconic) {
             return Err(Issue::Stale);
         }
         let now = identify(raw);
@@ -663,6 +710,9 @@ impl Request {
     }
     fn commit(&self) -> Result<(), Issue> {
         self.valid()?;
+        if let Some(control) = &self.steer {
+            control.before_input()?;
+        }
         match &self.lane {
             Some(lane) => lane.claim(),
             None => self.gate.claim(),
@@ -1055,9 +1105,12 @@ impl Request {
                         .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
                         .map_err(|_| Issue::Unavailable)?;
                     if !field.CurrentIsReadOnly().is_ok_and(|b| !b.as_bool())
-                        || !live.CurrentIsPassword().is_ok_and(|b| !b.as_bool())
+                        || WinAx::current_password(&live) != Some(false)
                         || !field.CurrentValue().is_ok_and(|v| v.is_empty())
                     {
+                        return Err(Issue::Unavailable);
+                    }
+                    if WinAx::current_password(&live) != Some(false) {
                         return Err(Issue::Unavailable);
                     }
                     self.commit()?;
@@ -1066,7 +1119,7 @@ impl Request {
                         .map_err(|_| Issue::Unconfirmed)?;
                     readiness::verify(&self.gate, || {
                         still_here()?;
-                        if !live.CurrentIsPassword().is_ok_and(|b| !b.as_bool()) {
+                        if WinAx::current_password(&live) != Some(false) {
                             return Err(Issue::Unconfirmed);
                         }
                         let actual = field.CurrentValue().map_err(|_| Issue::Unconfirmed)?;
@@ -1854,6 +1907,24 @@ impl Window {
                 policy,
                 tr("同意开始本次任务？", "Start this task?")
             );
+            let ask_text = if shared
+                && mode == Mode::Review
+                && !pictures
+                && !self.prefs.auto_actions_v1
+                && original == line
+                && desktop::steer::suitable(&line)
+            {
+                format!(
+                    "{}\n\n{}",
+                    tr(
+                        "在提出操作前，如显示「改口」，可点它或按 F8 先停止旧计划，再核对修改。",
+                        "Before the first proposal, Revise or F8 stops the old plan so you can review a change, when available."
+                    ),
+                    ask_text
+                )
+            } else {
+                ask_text
+            };
             let ask_text = format!("{}\n\n{}\n{}", tr("本次任务", "Task"), line, ask_text);
             if !ask(self.h, &ask_text) {
                 self.status(tr("未开始，未获取画面。", "Cancelled before capture."));
@@ -1909,7 +1980,19 @@ impl Window {
         let gate = Arc::new(Gate::default());
         let since = Instant::now();
         let target_window = t.window;
+        let steer = if command == REVIEW
+            && launched.is_none()
+            && source.is_none()
+            && !takeover
+            && !self.prefs.auto_actions_v1
+        {
+            steer::for_task(&job, &original, &t, &gate)
+        } else {
+            None
+        };
+        self.desktop.guide_focus = APP_FOCUS_CHANGES.get();
         let request = Request {
+            steer: steer.clone(),
             lane: None,
             auto_actions: self.prefs.auto_actions_v1,
             takeover,
@@ -1931,6 +2014,7 @@ impl Window {
             return;
         }
         self.desktop.pending = Some(Pending {
+            steer,
             gate,
             since,
             rx,
@@ -1944,10 +2028,13 @@ impl Window {
         self.refresh();
     }
     pub(super) fn end_desktop(&mut self) {
+        let revised = self.clear_steering();
         let sent = self.desktop.cancel();
         self.clear_results();
         self.status(if sent {
             issue(Issue::Unconfirmed)
+        } else if revised {
+            steer::restart()
         } else {
             tr(
                 "已停止。之前的操作不会被撤销。",
@@ -1979,8 +2066,13 @@ impl Window {
         {
             self.clear_mark();
         }
+        self.sync_steering();
         let Some(p) = &self.desktop.pending else { return };
-        if p.since.elapsed() > Duration::from_secs(62) {
+        if p.since.elapsed() > Duration::from_secs(62) && !p.steer.as_ref().is_some_and(|s| s.status().0.pending()) {
+            if p.steer.as_ref().is_some_and(|s| s.attempted()) {
+                self.end_desktop();
+                return;
+            }
             let sent = self.desktop.cancel();
             self.clear_results();
             self.status(issue(if sent { Issue::Unconfirmed } else { Issue::Timeout }));
@@ -2003,7 +2095,9 @@ impl Window {
         };
         match event {
             Event::Progress(s) => {
-                self.status(&s);
+                if !p.steer.as_ref().is_some_and(|s| s.status().0.pending()) {
+                    self.status(&s);
+                }
                 self.desktop.pending.as_mut().unwrap().since = Instant::now();
             }
             Event::Receipt(s) | Event::Report(s) => {
@@ -2012,6 +2106,16 @@ impl Window {
                 p.log.push_str("\r\n");
                 let log = p.log.clone();
                 set(self.child(HELP), &log);
+            }
+            Event::Guide(proposal) => {
+                if proposal.display(&mut self.desktop, self.h) {
+                    self.status(tr("仅作指引，没有点击。", "Guide only. Nothing was clicked."));
+                } else {
+                    self.status(tr(
+                        "无法确认指引位置，已隐藏。",
+                        "Could not verify placement. Guide hidden.",
+                    ));
+                }
             }
             Event::Mark(bounds, s) => {
                 set(self.child(HELP), &s);
@@ -2037,6 +2141,8 @@ impl Window {
                 self.show_results(source, rows);
             }
             Event::Done(res) => {
+                let revised = self.clear_steering();
+                self.desktop.guides.clear();
                 self.desktop.pending = None;
                 match res {
                     Ok(s) if s.contains("\r\n") => {
@@ -2044,6 +2150,7 @@ impl Window {
                         self.status(tr("已读取所选窗口，未执行操作。", "Read only. No action performed."));
                     }
                     Ok(s) => self.status(&s),
+                    Err(e) if revised && e != Issue::Unconfirmed => self.status(steer::restart()),
                     Err(e) => self.status(issue(e)),
                 }
                 self.refresh();
@@ -2054,6 +2161,7 @@ impl Window {
 
 impl Window {
     pub(super) fn clear_mark(&mut self) {
+        self.desktop.guides.clear();
         self.desktop.mark = None;
     }
 }
@@ -2083,12 +2191,10 @@ impl Mark {
         }
         let (w, h) = (r - x, b - y);
         let d = px(4);
-        for (l, t, width, height) in [
-            (x - d, y - d, w + 2 * d, d),
-            (x - d, b, w + 2 * d, d),
-            (x - d, y, d, h),
-            (r, y, d, h),
-        ] {
+        if w < 2 * d || h < 2 * d {
+            return mark;
+        }
+        for (l, t, width, height) in [(x, y, w, d), (x, b - d, w, d), (x, y, d, h), (r - d, y, d, h)] {
             unsafe {
                 if let Ok(bar) = CreateWindowExW(
                     WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW,
@@ -2104,10 +2210,21 @@ impl Mark {
                     None,
                     None,
                 ) {
-                    let _ = SetLayeredWindowAttributes(bar, COLORREF(0), 210, LWA_ALPHA);
-                    let _ = ShowWindow(bar, SW_SHOWNOACTIVATE);
                     mark.bars.push(bar);
+                    if SetLayeredWindowAttributes(bar, COLORREF(0), 210, LWA_ALPHA).is_err()
+                        || SetWindowDisplayAffinity(bar, WDA_EXCLUDEFROMCAPTURE).is_err()
+                        || !guidance::excluded(bar)
+                    {
+                        return mark;
+                    }
+                } else {
+                    return mark;
                 }
+            }
+        }
+        for &bar in &mark.bars {
+            unsafe {
+                let _ = ShowWindow(bar, SW_SHOWNOACTIVATE);
             }
         }
         mark

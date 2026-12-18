@@ -99,6 +99,7 @@ class WireGate(SafetyGate):
         )
 
         self.held = session.held
+        self.revised = self.revision_attempted = False
         self.intent = None  # user scope only, never inferred from provider or page text
         self.delivery = None  # scoped to one direct request, shared by its desktop steps
         self._search_keys = {}
@@ -178,6 +179,14 @@ class WireGate(SafetyGate):
         if self.intent and (reason := self.intent.refusal(cmd, self.keys_down(cmd))):
             self.intent.blocked = reason
             v = Verdict("deny", reason)
+        if self.revised and cmd.verb not in {"say", "wait", "note", "done"}:
+            if (cmd.verb != "el_type" or self.revision_attempted or self.held_keys()
+                    or any(c in cmd.args.get("text", "") for c in "\r\n\t")):
+                v = Verdict("deny", "correction needs a single named field")
+            elif v.action != "deny":
+                self.revision_attempted = True
+                cmd.args["ax_only"] = True
+                v = Verdict("confirm", "review correction", v.risk, v.decision_ms, v.backend)
         sending = False
         if self.delivery:
             search = self._search_keys.pop(id(cmd), None) is cmd
@@ -333,7 +342,7 @@ class WireSink(Executor):
             frame_seq=frame.seq,
             mode=s.mode,
         )
-        if not lane and (point := target(cmd, frame)):
+        if not lane and s.current not in getattr(s, "revised_tasks", ()) and (point := target(cmd, frame)):
             item["target"] = point
         if cmd.verb == "copy":
             # The picture is cut from the frame the model looked at, so it is
@@ -440,6 +449,12 @@ class SessionBrain(Brain):
     _pen_interrupted = False
     stops_on_refused_line = False  # _dispatch below stops or recovers on each line
 
+    def _plan(self, cmd):
+        # The streaming loop calls this synchronously before queueing any
+        # assessment. A stop during risk evaluation must not offer a revision.
+        self.executor.s.steerable = None
+        return super()._plan(cmd)
+
     def frontmost_app(self):
         """The client's last report (client.state); None in Private mode when
         another app is in front, or before the first report."""
@@ -503,6 +518,12 @@ class SessionBrain(Brain):
             if assessment:
                 assessment.cancel()
             self._stop_drawing("repeated stroke or unrelated action during continuation")
+            return
+        if getattr(self.gate, "revised", False) and cmd.verb == "point":
+            if assessment:
+                assessment.cancel()
+            self._not_run(cmd)
+            self.killswitch.trigger("corrections cannot operate a pointer")
             return
         if cmd.verb == "point" and self.gate.intent and (self.gate.intent.scope.read_only or self.gate.intent.search):
             if assessment:
@@ -665,7 +686,8 @@ class SessionBrain(Brain):
     async def run(self, task):
         intent = None
         if not self.cfg.dry_run and not self.cfg.guide and not self.cfg.native_pen:
-            intent = StepIntent.for_step(task, getattr(self, "request_scope", None))
+            intent = getattr(self, "revision_intent", None) or StepIntent.for_step(
+                task, getattr(self, "request_scope", None))
             if intent.constrained:
                 self.gate.intent = intent
                 self.cfg.early_done_threshold = None

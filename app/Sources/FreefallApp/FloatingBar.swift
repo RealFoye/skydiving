@@ -43,6 +43,7 @@ struct FloatingBar: View {
         if state.searchBoard != nil { return tr("公开检索", "Public search") }
         if state.laneBoard != nil { return tr("并行任务", "Parallel tasks") }
         guard hasDetails else { return "Skydiving" }
+        if state.pendingCorrection != nil && state.steeringReview != nil { return tr("改口待核对", "Review correction") }
         if state.pendingCorrection != nil { return tr("新指令待核对", "Review request") }
         if state.writeLocked { return tr("请核对结果", "Check result") }
         if let chat = state.chatDraft, state.requiresNameChoice { return chat.channel.title + tr(" · 选择名称", " · Choose") }
@@ -76,6 +77,9 @@ struct FloatingBar: View {
         if let phase = state.workflowStatus, busy { return phase }
         if state.menuBarActivity.isActive { return state.menuBarActivity.displayLabel.word }
         if busy { return tr("正在处理", "Working") }
+        if state.pendingCorrection != nil, let review = state.steeringReview {
+            return tr("核对改口 · 剩余 \(review.seconds) 秒 ›", "Review · \(review.seconds)s left ›")
+        }
         if state.pendingCorrection != nil { return tr("编辑或丢弃 ›", "Edit or discard ›") }
         if state.hasDraft {
             if state.writeLocked { return tr("已暂停 · 防止重复 ›", "Check before retry ›") }

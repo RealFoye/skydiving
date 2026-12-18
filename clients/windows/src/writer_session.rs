@@ -5,7 +5,7 @@ use super::*;
 use freefall_client_core::{
     lines::{self, Line},
     protocol::{Mode as WireMode, WireCommand},
-    session::window::{LaneTag, Update, WindowClient},
+    session::window::{Guide, LaneTag, Update, WindowClient},
 };
 use freefall_windows::{
     desktop::{
@@ -46,7 +46,7 @@ impl Reviewed {
 }
 
 impl Request {
-    fn context_with(&self, controls: Vec<desktop::Control>) -> Result<Context, Issue> {
+    pub(super) fn context_with(&self, controls: Vec<desktop::Control>) -> Result<Context, Issue> {
         self.valid()?;
         let h = probe::hwnd(self.t.window);
         let raw = probe::raw_window(h);
@@ -80,13 +80,19 @@ impl Request {
         self.context_with(WinAx::single()?.controls(&self.t)?)
     }
 
-    fn check_pixels(&self, context: &Context) -> Result<(), Issue> {
+    pub(super) fn checked_controls(&self, context: &Context) -> Result<WinAx, Issue> {
         self.valid()?;
-        WinAx::single()?.picture_safe(&self.t)?;
-        if self.context()? != *context {
+        let mut ax = WinAx::single()?;
+        ax.picture_safe(&self.t)?;
+        self.valid()?;
+        if self.context_with(ax.controls(&self.t)?)? != *context {
             return Err(Issue::Stale);
         }
-        Ok(())
+        Ok(ax)
+    }
+
+    pub(super) fn check_pixels(&self, context: &Context) -> Result<(), Issue> {
+        self.checked_controls(context).map(drop)
     }
 
     fn snapshot(&self, context: &Context) -> Result<WindowSnapshot, Issue> {
@@ -191,6 +197,15 @@ impl Request {
             None
         };
         self.valid()?;
+        // Do not even send a revised snapshot to the private worker before
+        // checking the unfiltered UIA tree. This path never requests pixels.
+        if self
+            .steer
+            .as_ref()
+            .is_some_and(|state| state.status().0 == steer::Phase::Submitting || state.revised())
+        {
+            self.checked_controls(&view.context)?;
+        }
         client
             .observe(size, view.elements.clone(), jpeg.as_deref())
             .map_err(|_| Issue::InvalidPlan)?;
@@ -213,6 +228,18 @@ impl Request {
             }
         } else {
             let i = action.resolve(&now.controls)?;
+            if self.steer.as_ref().is_some_and(|s| s.revised()) {
+                self.checked_controls(&now)?;
+                let entry = &now.controls[i];
+                if entry.name.trim().is_empty()
+                    || !desktop::lanes::control_allowed(&entry.name, &entry.id)
+                    || policy::is_high_risk_label(&entry.name)
+                    || policy::is_high_risk_label(&entry.id)
+                    || matches!(action, Action::Fill {value,..} if policy::is_high_risk_label(value))
+                {
+                    return Err(Issue::InvalidPlan);
+                }
+            }
             obs.ax.live(i, &self.t, &now.controls[i], None)?;
         }
         self.valid()?;
@@ -303,6 +330,44 @@ impl Request {
             .map_err(|_| Issue::Stale)
     }
 
+    fn present_guide(
+        &self,
+        watch: &mut guidance::Watch,
+        obs: &Observation,
+        command: &WireCommand,
+        verb: &str,
+    ) -> Result<(), Issue> {
+        let shape = if verb == "draw" {
+            Some(Guide::parse(&command.line).ok_or(Issue::InvalidPlan)?)
+        } else {
+            None
+        };
+        let context = &obs.view.context;
+        if shape == Some(Guide::Clear) {
+            return watch.present(self, context, None, shape, None);
+        }
+        let (anchor, binding) = if let Some(el) = &command.element {
+            let i = obs.view.index(el.n)?;
+            let control = &context.controls[i];
+            let previous = obs.ax.live(i, &self.t, control, None)?;
+            (guidance::Anchor::Control(control.bounds), Some((i, previous)))
+        } else {
+            let point = command.target.ok_or(Issue::Missing)?;
+            if shape.is_some() || !point.x.is_finite() || !point.y.is_finite() {
+                return Err(Issue::InvalidPlan);
+            }
+            let published = obs.jpeg.as_ref().ok_or(Issue::NoFrame)?;
+            if self.picture(context)? != *published {
+                return Err(Issue::Stale);
+            }
+            (
+                guidance::Anchor::Pixel(obs.view.size, [point.x as i64, point.y as i64]),
+                None,
+            )
+        };
+        watch.present(self, context, Some(anchor), shape, binding)
+    }
+
     fn point(&self, obs: &Observation, command: &WireCommand) -> Result<(), Issue> {
         let context = self.context()?;
         if context != obs.view.context {
@@ -342,6 +407,19 @@ impl Request {
         if self.lane.is_some() && (pictures || self.mode != Mode::Review || self.takeover) {
             return Err(Issue::InvalidPlan);
         }
+        if self.steer.is_some()
+            && (self.lane.is_some()
+                || self.mode != Mode::Review
+                || pictures
+                || self.auto_actions
+                || self.takeover
+                || self.source.is_some()
+                || self.after.is_some()
+                || self.read_after
+                || self.baseline.is_some())
+        {
+            return Err(Issue::InvalidPlan);
+        }
         let pipe = SessionWorker::start(&setup, pictures)?;
         let mode = if self.mode == Mode::Guide {
             WireMode::Guide
@@ -352,6 +430,10 @@ impl Request {
             let window = format!("{}-{}-{}", self.t.pid, self.t.window, self.t.created);
             let tag = LaneTag::new(lane.id(), &self.t.image, lane.group(), &window).map_err(|_| Issue::InvalidPlan)?;
             WindowClient::begin_lane(pipe, tag)
+        } else if self.steer.is_some() {
+            WindowClient::begin_steering(pipe, &self.t.image)
+        } else if self.mode == Mode::Guide && !self.takeover {
+            WindowClient::begin_guide(pipe, &self.t.image, pictures)
         } else {
             WindowClient::begin(pipe, &self.t.image, mode, pictures)
         }
@@ -368,7 +450,9 @@ impl Request {
         let mut approval = None;
         let mut completed = Vec::<Action>::new();
         let mut steps = 0;
+        let mut guides = guidance::Watch::default();
         loop {
+            guides.tick(self)?;
             if self.lane.as_ref().is_some_and(LaneHandle::paused) && obs.is_some() {
                 // No outstanding permit, action or review may cross this
                 // boundary. The server also requires a fresh UIA observation.
@@ -395,11 +479,47 @@ impl Request {
             if !self.gate.waiting() {
                 return Err(Issue::Stale);
             }
-            let Some(event) = client.poll(Duration::from_millis(20)).map_err(|_| Issue::Model)? else {
+            if self
+                .steer
+                .as_ref()
+                .is_some_and(|s| s.status().0 == steer::Phase::Stopping)
+            {
+                if pictures
+                    || steps != 0
+                    || !completed.is_empty()
+                    || approval.is_some()
+                    || obs.is_none()
+                    || self.after.is_some()
+                {
+                    return Err(Issue::Stale);
+                }
+                let delta = self.steer_delta(client)?;
+                let fresh = self.publish(client, false)?;
+                if self.context()? != fresh.view.context {
+                    return Err(Issue::Stale);
+                }
+                self.steer_resume(client, &delta)?;
+                obs = Some(fresh);
+                last = Instant::now();
+                continue;
+            }
+            let Some(event) = client
+                .poll(Duration::from_millis(20))
+                .map_err(|reason| match reason.as_str() {
+                    "search_scope" => Issue::SearchScope,
+                    "read_only" => Issue::ReadOnly,
+                    "duplicate_destination" => Issue::DuplicateDestination,
+                    "missing_effect" => Issue::MissingEffect,
+                    _ => Issue::Model,
+                })?
+            else {
                 continue;
             };
             self.lane_checkpoint()?;
             self.valid()?;
+            if let Some(s) = &self.steer {
+                s.boundary(client.can_steer(), !matches!(event, Update::Ready | Update::Progress))?;
+            }
             last = Instant::now();
             match event {
                 Update::Ready => {
@@ -448,7 +568,12 @@ impl Request {
                     let mut refresh = false;
                     match line {
                         Line::NoInput { ref verb } => {
-                            if verb == "point" {
+                            if self.mode == Mode::Guide && matches!(verb.as_str(), "draw" | "point") {
+                                if let Err(e) = self.present_guide(&mut guides, current, &command, verb) {
+                                    let _ = client.finish(&command.cmd_id, false);
+                                    return Err(e);
+                                }
+                            } else if verb == "point" {
                                 self.point(current, &command)?
                             }
                             if verb == "done"
@@ -461,6 +586,7 @@ impl Request {
                         Line::Wait { ms } => {
                             let until = Instant::now() + Duration::from_millis(ms);
                             while Instant::now() < until {
+                                guides.tick(self)?;
                                 self.lane_checkpoint()?;
                                 if !self.gate.waiting() {
                                     return Err(Issue::Stale);
@@ -509,11 +635,13 @@ impl Request {
                     client.finish(&command.cmd_id, true).map_err(|_| Issue::Unconfirmed)?;
                     self.lane_checkpoint()?;
                     if refresh {
+                        guides = guidance::Watch::default();
                         obs = Some(self.publish(client, pictures)?)
                     }
                     last = Instant::now();
                 }
                 Update::Done => {
+                    guides.finish(self)?;
                     return Ok(tr(
                         "共享会话已结束，请核对上方记录。",
                         "Session ended. Check the record above.",

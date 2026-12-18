@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -17,6 +18,7 @@ def check(command):
     concurrent = {"LaneAlpha": "press #2", "LaneBeta": 'type #1 "青竹"', "LaneGamma": 'type #1 "银杏"'}
     overlap = threading.Barrier(3, timeout=20)
     parallel = []
+    extras = []
 
     class Stub(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -29,7 +31,18 @@ def check(command):
             prompt = json.dumps(body["messages"], ensure_ascii=False)
             assert "搜索" in prompt and "Delete" in prompt
             markers = [name for name in concurrent if name in prompt]
-            if markers:
+            if "SteerChange" in prompt:
+                assert "SteerOriginal" in prompt and "data:image" not in prompt
+                extras.append("revision")
+                reply = 'type #1 "蓝色"'
+            elif "SteerOriginal" in prompt:
+                time.sleep(1.5)
+                reply = 'type #1 "橙色"'
+            elif "GuideShapes" in prompt:
+                assert "data:image" not in prompt
+                extras.append("guide")
+                reply = "box #1"
+            elif markers:
                 marker, = markers
                 i = list(concurrent).index(marker) + 1
                 assert f"Fixture{i}.exe" in prompt and "data:image" not in prompt
@@ -48,8 +61,12 @@ def check(command):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Content-Length", str(len(result)))
-            self.end_headers()
-            self.wfile.write(result)
+            try:
+                self.end_headers()
+                self.wfile.write(result)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                if "SteerOriginal" not in prompt or "SteerChange" in prompt:
+                    raise
 
     class Server(ThreadingHTTPServer):
         allow_reuse_address = False
@@ -68,14 +85,17 @@ def check(command):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            subprocess.run([*command, "--ignored", "--exact", "portable_private_v1_session"],
-                           timeout=90, check=True, env={**os.environ, "SKYDIVING_FIXTURE_PORT": str(port),
-                                                         "SKYDIVING_FIXTURE_IMAGE": str(path)})
+            env = {**os.environ, "SKYDIVING_FIXTURE_PORT": str(port), "SKYDIVING_FIXTURE_IMAGE": str(path),
+                   "SKYDIVING_FIXTURE_STEER": "1", "SKYDIVING_FIXTURE_GUIDE": "1"}
+            for test in ("portable_private_v1_session", "portable_guide_shapes"):
+                subprocess.run([*command, "--ignored", "--exact", test], timeout=90, check=True, env=env)
         finally:
             server.shutdown()
             thread.join(timeout=2)
     assert seen == [0, 1, 2]
     assert sorted(parallel) == sorted(concurrent)
+    assert extras == ["revision", "guide"], extras
+    print("Confirmed a fresh-frame correction and an element-bound Guide annotation.")
     print("Three isolated workers overlapped. Review and pause stayed independent.")
     print("Verified private v1 controls, guide with synthetic JPEG, and exact review + acknowledgement.")
 

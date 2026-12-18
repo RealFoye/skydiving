@@ -39,6 +39,7 @@ from ..elements import ElementStore
 from ..types import Frame, Message
 from .dispatch import DryRunOnly, SessionBrain, WireGate, WireSink, scripted
 from .evidence import IntentEvidence
+from . import steering
 
 HEADER = struct.Struct(">BdI")
 ACTION_TIMES_KEPT = 200
@@ -174,6 +175,10 @@ class Session:
         self.mode = "dry-run"
         self.modes = {"dry-run"}
         self.consent = False
+        self.steerable = self.revision = self.resuming = None
+        self.used_revisions = set()
+        self.revised_tasks = set()
+        self.revision_shown = False
         self.serial = 0
         self.pending = {}
         self.audio = bytearray()
@@ -287,6 +292,8 @@ class Session:
             await self.emit("computer.label.updated", label=value)
 
     async def request(self, key, kind, timeout, **data):
+        if kind in ("confirm.request", "computer.commands"):
+            self.steerable = None  # before the first await, even if the reply is lost
         if (kind in ("confirm.request", "computer.commands") and self.coordinator
                 and not self.coordinator.claim(self)):
             return False if kind == "confirm.request" else {"ok": False, "error": "desktop_busy"}
@@ -363,6 +370,7 @@ class Session:
             # "your voice stays on this Mac" only when its brain reports this.
             voice_local=voice_stays_local(self.cfg),
             **({"writing_draft": True} if "writing.draft" in self.capabilities else {}),
+            **({"task_steering": True} if steering.eligible(self) else {}),
             **({"dictation_review": True} if "dictation.review" in self.capabilities else {}),
         )
         await self.emit("computer.label.updated", label=self.status)
@@ -584,6 +592,17 @@ class Session:
                 else:
                     self.job = asyncio.create_task(self.compose(request, instruction))
             case "input.text.append":
+                if "revision_id" in d:
+                    revision, self.revision = self.revision, None
+                    if not revision or event.get("session") != self.id:
+                        raise ValueError("no revision on this connection")
+                    original = revision.original(self, d)
+                    # The new seq and its matching table passed the revision fence.
+                    # Windows may timestamp consecutive events at the same tick.
+                    self.fresh_after = None
+                    self.request_pointer = None
+                    await self.start(d["text"], user=True, revision=(revision.id, original))
+                    return
                 self.request_pointer = _point(d.get("pointer"))
                 replay = d.get("replay", False)
                 if not isinstance(replay, bool):
@@ -613,7 +632,10 @@ class Session:
                 if d["confirm_id"] != getattr(self, "cmd_id", None):
                     self.resolve(d["confirm_id"], d["approved"] is True)
             case "computer.input.nack":
-                await self.stop()
+                revision = None
+                if event.get("session") == self.id and "revision_id" in d:
+                    revision = steering.Revision.offer(self, d)
+                await self.stop(revision=revision)
                 if d.get("scope") == "escape":
                     await self.live_stop()  # Esc twice ends the live session too
             case "memory.set":
@@ -636,6 +658,7 @@ class Session:
             case "draw.event":
                 self.draw_event(d)
             case "live.start":
+                self.revision = self.steerable = None
                 # The client already has a live.state with the reason; keep the
                 # session open so it can retry. Direct callers (bench) still get it.
                 with suppress(LiveStartError):
@@ -652,6 +675,9 @@ class Session:
                 self.elements.receive(d)
             case "task.activate" | "task.dismiss" | "task.finish":
                 key = int(d["task_id"])
+                self.revision = self.steerable = None
+                if key in self.revised_tasks and event["type"] == "task.activate":
+                    raise ValueError("a correction cannot be replayed")
                 if not self.tasks.get(key):
                     raise ValueError("unknown task")
                 if self.current == key or (event["type"] == "task.activate" and self.job and not self.job.done()):
@@ -690,7 +716,16 @@ class Session:
     def describe(self, t):
         if t is None:
             raise ValueError("unknown task")
+        extra = {}
+        if ("task.steer" in self.capabilities and t.status == "active"
+                and t.id != self.steerable and t.id not in self.revised_tasks):
+            extra["task_steering"] = False
+        if self.revision and self.revision.task == t.id and t.id in self.stopped and not self.revision_shown:
+            extra["revision_id"] = self.revision.id
+        if self.resuming and self.current == t.id == self.resuming[0] and t.status == "active":
+            extra["revision_id"] = self.resuming[1]
         return dict(
+            **extra,
             task_id=t.id,
             title=t.title,
             state="stopped" if t.id in self.stopped else t.status,
@@ -703,6 +738,8 @@ class Session:
     async def publish_tasks(self):
         for t in self.tasks.list():
             await self.emit("task.updated", **self.describe(t))
+        self.resuming = None
+        self.revision_shown = True
 
     @property
     def private_capture(self):
@@ -826,18 +863,19 @@ class Session:
         if self.turn_busy():
             raise ValueError("busy, stop the active task first")
 
-    async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False):
+    async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False, revision=None):
         """user=True only for tasks the user started in the app (typed, spoken,
         re-activated user task): their origin is "user" and the app may
         remember them. Live delegation, MCP clients and model-added tasks are not."""
         self.idle()
+        self.revision = self.steerable = self.resuming = None
         if not text.strip():
             raise ValueError("empty task")
         self.validate_mode(mode or self.mode)
         # Instant commands ("scroll down", "next tab", ...) run without a model.
         # A task re-activated from the list or sent to a named provider is
         # always planned by the model.
-        if self.lane is None and key is None and provider is None and not compound(text):
+        if not revision and self.lane is None and key is None and provider is None and not compound(text):
             intent = instant.match(text, last_scroll=self.last_scroll, now=self.clock.now(), platform=self.platform)
             if intent is not None:
                 return self.start_instant(text, intent, mode, decider, user=user)
@@ -865,7 +903,14 @@ class Session:
             b.gate.delivery = Delivery.for_request(text)
             if b.gate.delivery.requested:
                 b.cfg.early_done_threshold = None
-            if self.memory and getattr(self.cfg, "experience_paths", True) and self.experience is not None:
+            if revision:
+                steering.configure(b, revision[1], text)
+                self.resuming = (t.id, revision[0])
+                self.revised_tasks.add(t.id)
+            elif (not compound(text) and steering.eligible(self) and not b.gate.delivery.requested
+                  and len(text) <= 1800):
+                self.steerable = t.id
+            if not revision and self.memory and getattr(self.cfg, "experience_paths", True) and self.experience is not None:
                 app_name = self.target_app or self.state.get("frontmost_app") or ""
                 if isinstance(app_name, str) and app_name.strip():
                     try:
@@ -877,7 +922,7 @@ class Session:
         if direct and self.mode == "drive" and self.consent and native_drawing(text):
             b.cfg.native_pen = True
             b.cfg.early_done_threshold = None
-        workflow = direct and compound(text)
+        workflow = direct and not revision and compound(text)
         if workflow:
             b.cfg.max_turns = self.cfg.workflow_turns
         elif b.cfg.native_pen:
@@ -928,6 +973,7 @@ class Session:
                     result.status == "done"
                     and not getattr(b.cfg, "dry_run", True)
                     and not getattr(b.cfg, "native_pen", False)
+                    and t.id not in self.revised_tasks
                     and not workflow
                 ):
                     verified_ok = (
@@ -957,7 +1003,8 @@ class Session:
                                 )
                             except Exception as exc:
                                 log(f"experience learn failed: {redact(f'{type(exc).__name__}: {exc}')}"[:200])
-                self.remember(t, outcome)
+                if t.id not in self.revised_tasks:
+                    self.remember(t, outcome)
             # "asked": the model put a question to the user (spoken as a say
             # line); the user answers with a new request. Not a failure.
             if result.status in ("done", "asked"):
@@ -1219,8 +1266,9 @@ class Session:
         self.job = asyncio.create_task(run())
         return self.job
 
-    async def stop(self, notify=True):
+    async def stop(self, notify=True, *, revision=None):
         self.stopping = True
+        self.steerable = self.revision = self.resuming = None
         self.audio.clear()
         self.audio_overflow = False
         if self.live is not None:
@@ -1231,6 +1279,9 @@ class Session:
                 job.cancel()
                 await asyncio.gather(job, return_exceptions=True)
         if self.current:
+            if revision and revision.task == self.current and steering.eligible(self):
+                self.revision = revision
+                self.revision_shown = False
             self.stopped.add(self.current)
             self.tasks.done(self.current)
             self.current = None

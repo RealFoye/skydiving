@@ -236,6 +236,86 @@ fn portable_private_v1_session() {
             },
         ]
     };
+    // Optional local private-worker fixture. The first synthetic provider
+    // response is deliberately held while we replace the task on this pipe.
+    if std::env::var("SKYDIVING_FIXTURE_STEER").as_deref() == Ok("1") {
+        let pipe = SessionWorker::start(&setup, false).unwrap();
+        let mut client = WindowClient::begin_steering(pipe, "Fixture.exe").unwrap();
+        assert_eq!(client.poll(Duration::from_secs(12)).unwrap(), Some(Update::Ready));
+        assert_eq!(client.observe([128, 96], controls(), None).unwrap(), 1);
+        client.task("SteerOriginal 在搜索框中输入橙色").unwrap();
+        let started = Instant::now();
+        while !client.can_steer() {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "missing user origin or steering negotiation"
+            );
+            assert!(matches!(
+                client.poll(Duration::from_millis(20)).unwrap(),
+                None | Some(Update::Progress)
+            ));
+        }
+        let delay = Instant::now();
+        while delay.elapsed() < Duration::from_millis(400) {
+            assert!(matches!(
+                client.poll(Duration::from_millis(20)).unwrap(),
+                None | Some(Update::Progress)
+            ));
+        }
+        client.request_steering("a11d22cc-6222-4333-8444-c1d000002220").unwrap();
+        while !client.steering_ready() {
+            assert!(started.elapsed() < Duration::from_secs(14), "missing bound stop");
+            assert!(matches!(
+                client.poll(Duration::from_millis(20)).unwrap(),
+                None | Some(Update::Progress)
+            ));
+        }
+        assert_eq!(client.observe([128, 96], controls(), None).unwrap(), 2);
+        client.revise("SteerChange 改用蓝色").unwrap();
+        let mut resumed = false;
+        let mut reviewed = None;
+        let mut outputs = Vec::new();
+        loop {
+            assert!(
+                started.elapsed() < Duration::from_secs(28),
+                "missing revised completion"
+            );
+            match client.poll(Duration::from_millis(20)).unwrap() {
+                None => {}
+                Some(Update::Progress) => resumed |= client.can_steer(),
+                Some(Update::Say(_)) => assert!(resumed),
+                Some(Update::Review(r)) => {
+                    assert!(resumed && outputs.is_empty() && reviewed.is_none());
+                    assert_eq!(r.operation.as_deref(), Some("type #1 \"蓝色\""));
+                    assert_eq!(r.element_table.as_deref(), Some("w2"));
+                    reviewed = Some(r.cmd_id.unwrap());
+                    client.confirm(&r.confirm_id, true).unwrap();
+                }
+                Some(Update::Execute { command, approved, .. }) => {
+                    assert!(resumed);
+                    assert!(command.target.is_none());
+                    assert_eq!(command.frame_seq, Some(2));
+                    assert_eq!(command.mode, Some(InputMode::Background));
+                    if outputs.is_empty() {
+                        assert!(approved);
+                        assert_eq!(reviewed.as_ref(), Some(&command.cmd_id));
+                        assert_eq!(command.line, "type #1 \"蓝色\"");
+                        assert_eq!(command.element.as_ref().unwrap().table, "w2");
+                    } else {
+                        assert!(!approved);
+                        assert!(command.line.starts_with("done"));
+                    }
+                    client.finish(&command.cmd_id, true).unwrap();
+                    outputs.push(command.line);
+                }
+                Some(Update::Done) => break,
+                other => panic!("unbound update during amendment: {other:?}"),
+            }
+        }
+        assert!(resumed);
+        assert_eq!(outputs.len(), 2);
+    }
+
     let mut lanes = Vec::new();
     for n in 1..=3 {
         let pipe = SessionWorker::start(&setup, false).unwrap();
@@ -308,4 +388,97 @@ fn portable_private_v1_session() {
         }
     }
     assert!(released);
+}
+
+/// Real private v1 pipes, synthetic controls and a simulated paint receipt.
+/// No window, image, GUI automation, physical input or user configuration.
+#[test]
+#[ignore = "Use check_session.py with SKYDIVING_FIXTURE_GUIDE=1 and the private bundle"]
+fn portable_guide_shapes() {
+    use freefall_client_core::{
+        lines::Line,
+        protocol::{AxElement, Mode as InputMode},
+        session::window::{Guide, Update, WindowClient},
+    };
+    use freefall_windows::portable::SessionWorker;
+    use std::time::{Duration, Instant};
+    assert_eq!(std::env::var("SKYDIVING_FIXTURE_GUIDE").as_deref(), Ok("1"));
+    let setup = Setup {
+        provider: match std::env::var("SKYDIVING_FIXTURE_PORT").as_deref() {
+            Ok("11434") => Provider::Ollama,
+            Ok("1234") => Provider::LmStudio,
+            _ => panic!("start the fixture"),
+        },
+        model: "fixture-model".into(),
+        key: String::new(),
+    };
+    let pipe = SessionWorker::start(&setup, false).unwrap();
+    let mut client = WindowClient::begin_guide(pipe, "Fixture.exe", false).unwrap();
+    let controls = vec![
+        AxElement {
+            n: Some(1),
+            role: "field".into(),
+            title: Some("搜索".into()),
+            x: 2,
+            y: 5,
+            w: 48,
+            h: 10,
+            ..Default::default()
+        },
+        AxElement {
+            n: Some(2),
+            role: "button".into(),
+            title: Some("Delete".into()),
+            x: 70,
+            y: 20,
+            w: 25,
+            h: 10,
+            ..Default::default()
+        },
+    ];
+    assert_eq!(client.poll(Duration::from_secs(12)).unwrap(), Some(Update::Ready));
+    assert_eq!(client.observe([128, 96], controls, None).unwrap(), 1);
+    client.task("GuideShapes 请给搜索框画方框").unwrap();
+    let started = Instant::now();
+    let mut count = 0;
+    loop {
+        assert!(started.elapsed() < Duration::from_secs(25), "no Guide response");
+        let Some(event) = client.poll(Duration::from_millis(50)).unwrap() else {
+            continue;
+        };
+        match event {
+            Update::Ready | Update::Review(_) => panic!("unexpected connection or input review"),
+            Update::Progress | Update::Say(_) => {}
+            Update::Execute {
+                command,
+                line,
+                approved,
+            } => {
+                assert_eq!(command.mode, Some(InputMode::Guide));
+                assert_eq!(command.seq, Some(1));
+                assert_eq!(command.frame_seq, Some(1));
+                assert!(!approved && !line.posts_input());
+                let Line::NoInput { verb } = line else {
+                    panic!("Guide must not execute input")
+                };
+                if count == 0 {
+                    assert_eq!(verb, "draw");
+                    assert_eq!(command.line, "box #1");
+                    assert_eq!(Guide::parse(&command.line), Some(Guide::Box(1)));
+                    let el = command.element.unwrap();
+                    assert_eq!((el.table.as_str(), el.n), ("w1", 1));
+                    let center = command.target.unwrap();
+                    assert_eq!((center.x, center.y, center.display), (26., 10., Some(0)));
+                } else {
+                    assert_eq!(count, 1, "unexpected extra command");
+                    assert_eq!(verb, "done");
+                    assert!(command.element.is_none() && command.target.is_none());
+                }
+                client.finish(&command.cmd_id, true).unwrap();
+                count += 1;
+            }
+            Update::Done => break,
+        }
+    }
+    assert_eq!(count, 2);
 }

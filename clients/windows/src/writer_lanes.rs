@@ -182,9 +182,12 @@ impl Job {
             }
             Event::Done(result) => self.finish(result.unwrap_or_else(|e| issue(e).into())),
             // A lane never requests a raw gesture or an unbound mark.
-            Event::Mark(..) | Event::Preview(_) | Event::LanePreview(..) | Event::Contents(..) | Event::LocalOcr(_) => {
-                self.cancel(issue(Issue::InvalidPlan))
-            }
+            Event::Guide(_)
+            | Event::Mark(..)
+            | Event::Preview(_)
+            | Event::LanePreview(..)
+            | Event::Contents(..)
+            | Event::LocalOcr(_) => self.cancel(issue(Issue::InvalidPlan)),
         }
     }
 
@@ -376,6 +379,7 @@ fn prepare(owner: isize, assignment: Assignment, handle: &LaneHandle) -> (Reques
     let (events, rx) = mpsc::channel();
     let (reply, answers) = mpsc::channel();
     let request = Request {
+        steer: None,
         lane: Some(handle.clone()),
         auto_actions: false,
         takeover: false,

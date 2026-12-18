@@ -13,14 +13,34 @@ use windows::core::Interface;
 
 /// Reject unsupported (UIA would otherwise synthesize false), malformed or
 /// unknown values. A custom control does not identify its input semantics.
+fn explicit_password(value: &VARIANT) -> Option<bool> {
+    if value.vt() != VT_BOOL {
+        return None;
+    }
+    bool::try_from(value).ok()
+}
+
 fn plain_node(ty: i32, password: &VARIANT) -> bool {
     (UIA_ButtonControlTypeId.0..=UIA_AppBarControlTypeId.0).contains(&ty)
         && ty != UIA_CustomControlTypeId.0
-        && password.vt() == VT_BOOL
-        && bool::try_from(password) == Ok(false)
+        && explicit_password(password) == Some(false)
 }
 
 impl WinAx {
+    /// A missing UIA property is not evidence that a field is safe.
+    /// Ask the provider to omit UIA's synthesized default in both paths.
+    pub(super) fn cached_password(node: &IUIAutomationElement) -> Option<bool> {
+        // SAFETY: the caller holds the cached element in its COM apartment.
+        let value = unsafe { node.GetCachedPropertyValueEx(UIA_IsPasswordPropertyId, true) }.ok()?;
+        explicit_password(&value)
+    }
+
+    pub fn current_password(node: &IUIAutomationElement) -> Option<bool> {
+        // SAFETY: the caller owns the live reference in this COM apartment.
+        let value = unsafe { node.GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true) }.ok()?;
+        explicit_password(&value)
+    }
+
     pub fn single() -> Result<Self, Issue> {
         let session = Self::new().map_err(|_| Issue::Unavailable)?;
         unsafe { session.cache.AddProperty(UIA_IsOffscreenPropertyId) }.map_err(|_| Issue::Unavailable)?;
@@ -120,9 +140,7 @@ impl WinAx {
                 if count > MAX_NODES || depth > MAX_DEPTH {
                     return Err(Issue::Unavailable);
                 }
-                if node.CachedProcessId().ok() != Some(t.pid as i32)
-                    || node.CachedIsPassword().map(|b| b.as_bool()).unwrap_or(true)
-                {
+                if node.CachedProcessId().ok() != Some(t.pid as i32) || Self::cached_password(&node) != Some(false) {
                     continue;
                 }
                 let ty = node.CachedControlType().map_err(|_| Issue::Unavailable)?;
@@ -204,7 +222,7 @@ impl WinAx {
                 return Err(Issue::Stale);
             }
             if !desktop::eligible(
-                node.CurrentIsPassword().ok().map(|v| v.as_bool()),
+                Self::current_password(node),
                 node.CurrentIsEnabled().is_ok_and(|v| v.as_bool()),
                 node.CurrentIsOffscreen().map(|b| b.as_bool()).unwrap_or(true),
                 node.CurrentProcessId().ok() == Some(t.pid as i32),
@@ -313,6 +331,14 @@ mod tests {
         assert_eq!(hidden_check(false, false), Ok(()));
         assert_eq!(hidden_check(true, false), Err(Issue::NoFrame));
         assert_eq!(hidden_check(false, true), Err(Issue::NoFrame));
+    }
+
+    #[test]
+    fn unsupported_and_synthesized_password_values_are_not_false() {
+        assert_eq!(explicit_password(&false.into()), Some(false));
+        assert_eq!(explicit_password(&true.into()), Some(true));
+        assert_eq!(explicit_password(&0_i32.into()), None);
+        assert_eq!(explicit_password(&VARIANT::default()), None);
     }
 
     #[test]

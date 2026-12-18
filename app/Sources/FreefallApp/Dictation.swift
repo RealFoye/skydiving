@@ -16,7 +16,18 @@ extension AppState {
     /// here; a preference change cannot send locally buffered PCM to a server.
     func startListening(from trigger: TalkTrigger = .shortcut) {
         session?.stopSpeaking()
-        guard searchBoard == nil, laneBoard == nil, !writeLocked, !localBusy, !recordingShortcut, !listening, !transcribing, !live, overlay.model.confirm == nil else { return }
+        guard searchBoard == nil, laneBoard == nil, !writeLocked, !localBusy, !recordingShortcut, !listening, !transcribing, !live else { return }
+        let id = UUID()
+        let correcting = activeDesktopTask || pendingCorrection != nil || !pendingText.isEmpty
+        guard correcting || overlay.model.confirm == nil else { return }
+        // Stop on key-down, before permissions, connection checks or audio.
+        if correcting { beginCorrection(clip: id) }
+        defer {
+            if correcting && dictationID != id {
+                session?.cancelSteering()
+                dictationIsCorrection = false
+            }
+        }
         guard disclosureAccepted else { needsDisclosure = true; showDisclosure(); return }
         guard micPermission() == .authorized else {
             if micPermission() == .notDetermined {
@@ -42,18 +53,8 @@ extension AppState {
             voiceError(tr("当前服务无法预览听写，请改用本机普通话或键盘。", "This service cannot preview dictation. Use local Mandarin or type instead."))
             return
         }
-        let id = UUID()
-        dictationIsCorrection = activeDesktopTask || pendingCorrection != nil || !pendingText.isEmpty
-        if dictationIsCorrection {
-            pendingText.removeAll()
-            awaitingTaskStart = false
-            session?.interruptForDictation(id)
-            guard macMandarin || session?.reviewsDictation == true else {
-                dictationIsCorrection = false
-                voiceError(tr("已请求停止。当前服务不支持核对插话，请改用键盘。", "Stop requested. Use the keyboard to correct this task with this service."))
-                return
-            }
-        } else { session?.resumeInput() }
+        dictationIsCorrection = correcting
+        if !correcting { session?.resumeInput() }
         dictationID = id
         speechCaption = SpeechCaption(id: id)
         captionPointer = nil
@@ -174,7 +175,7 @@ extension AppState {
               transcribing, !listening, !macMandarin, !live else { return }
         if result.stopped == true {
             cancelDictation(notify: false)
-            pendingCorrection = nil
+            discardCorrection()
             overlay.model.set(state: .paused, text: tr("已停止", "Stopped"))
             return
         }
@@ -216,7 +217,7 @@ extension AppState {
         let ambiguous = RequestRouting.localChat(text).map {
             !RecipientHint.matches($0, in: savedNames).isEmpty
         } ?? false
-        let review = reviewSpeech || ambiguous
+        let review = dictationIsCorrection || reviewSpeech || ambiguous
         captionPointer = pointer
         guard speechCaption?.finish(id: id, text: text, review: review) == true else {
             cancelDictation(notify: false)
@@ -304,6 +305,7 @@ extension AppState {
     /// on cancellation: that would turn a partial recording into a command.
     func cancelDictation(notify: Bool = true) {
         guard dictationID != nil else { return }
+        if dictationIsCorrection { session?.cancelSteering() }
         dictationIsCorrection = false
         let streaming = (listening && activeClip == nil) || dictationPointer != nil
         dictationPointer = nil

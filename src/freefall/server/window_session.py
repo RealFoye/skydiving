@@ -7,10 +7,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import struct
 import sys
 from types import SimpleNamespace
 
+from .. import draw
 from ..config import Config
 from ..safety.gate import SafetyGate
 from ..types import Frame
@@ -23,6 +25,21 @@ _EVENTS = frozenset({
     "ax.elements", "media.frame.meta", "client.state", "computer.command.results",
     "confirm.reply", "input.text.append", "computer.input.nack", "ax.result",
 })
+
+
+def guide_shape(command):
+    """A narrower client contract than the regular overlay on macOS."""
+    line = command.get("line", "")
+    if line == "clear":
+        return set(command).isdisjoint({"element", "target", "image"})
+    if not re.fullmatch(
+            r'(?:(?:box|highlight|circle|arrow|step [1-9][0-9]?) #[1-9][0-9]{0,2}'
+            r'|(?:answer|card) #[1-9][0-9]{0,2} "[^"\\\r\n\t<>@]{1,80}")', line):
+        return False
+    if re.search(r"https?|www|\.[a-z]|://|密码|密碼|口令|验证码|驗證碼|密钥|密鑰|支付|转账|管理员|password|passcode|token|otp", line, re.I):
+        return False
+    return (command.get("element") is not None and command.get("target") is not None
+            and line.isprintable() and not draw.asks_for_secret(line) and draw.strip_links(line) == line)
 
 
 def read_packet(stream):
@@ -109,13 +126,18 @@ class WindowSession(Session):
 
     async def create(self, data):
         app = data.get("target_app")
+        allowed = [["ax.elements"]]
+        if not self.lane and data.get("mode") == "guide":
+            allowed.append(["ax.elements", "draw"])
+        if not self.lane and self.controls_only and data.get("mode") == "background":
+            allowed.append(["ax.elements", "task.steer"])
         if self.lane and (not self.controls_only or (self._factory and self.lane.platform != "windows")):
             raise ValueError("lane requires a control-only connection")
         if (data.get("capture") != "app" or not isinstance(app, str) or not app.strip()
                 or data.get("platform") != (self.lane.platform if self.lane else "windows")
                 or data.get("mode") not in ("background", "guide")
                 or data.get("modes") != [data["mode"]] or data.get("drive_consent")
-                or data.get("confirmations") is False or data.get("capabilities") != ["ax.elements"]):
+                or data.get("confirmations") is False or data.get("capabilities") not in allowed):
             raise ValueError("only one bound target is allowed")
         await super().create(data)
 
@@ -158,7 +180,8 @@ class WindowSession(Session):
                     or data.get("display") != 0 or data.get("windows") != 1):
                 raise ValueError("unexpected media")
         if kind == "input.text.append":
-            if (self._started or set(data) != {"text"} or not isinstance(data["text"], str)
+            correction = self._started and self.revision and set(data) == {"text", "revision_id"}
+            if ((not correction and (self._started or set(data) != {"text"})) or not isinstance(data.get("text"), str)
                     or not 0 < len(data["text"].strip()) <= 1800
                     or self.elements.latest is None or self.elements.latest.frame_seq != self.ring.seq):
                 raise ValueError("one request on a fresh observation required")
@@ -217,6 +240,19 @@ class WindowSession(Session):
             self.ring.push(Frame(b"", *frame, self.clock.now(), changed=changed,
                                  meta={"display": self.display, "controls_only": True}), seq=seq)
 
+    async def publish_tasks(self):
+        if "task.steer" not in self.capabilities:
+            return await super().publish_tasks()
+        # A private worker follows one current task only. Do not replay the
+        # old stopped event when announcing the newly confirmed revision.
+        tasks = self.tasks.list()
+        if tasks:
+            item = self.describe(tasks[-1])
+            item["task_id"] = str(item["task_id"])
+            await self.emit("task.updated", **item)
+            self.resuming = None
+            self.revision_shown = True
+
     async def request(self, key, kind, timeout, **data):
         # Local review may still be required for a nominally low-risk UIA
         # action. Its 60s dialog and bounded readback fit inside this wait.
@@ -230,6 +266,11 @@ class WindowSession(Session):
             if table and (not current or current.table != table):
                 return False if kind == "confirm.request" else {"ok": False, "error": "stale_target"}
         if kind == "computer.commands":
+            if self.mode == "guide" and "draw" in self.capabilities:
+                command, = data["cmds"]
+                if (command["line"].split(" ", 1)[0] not in {"point", "say", "wait", "note", "done"}
+                        and not guide_shape(command)):
+                    return {"ok": False, "error": "unsupported_guide_shape"}
             timeout = 75
         return await super().request(key, kind, timeout, **data)
 
@@ -249,6 +290,13 @@ class WindowSession(Session):
             "Do not use shell commands, raw typing, arbitrary shortcuts or a clipboard. "
             "Verify the new view before declaring success. If blocked, say what is missing."
         )
+        if self.mode == "guide" and "draw" in self.capabilities:
+            brain.hints.append(
+                "Windows Guide: show a named control with point #N, box #N, highlight #N, circle #N, "
+                'arrow #N, step K #N (K=1..99), card #N "text", answer #N "text" or clear. '
+                "No coordinates, options, markup, URLs or dialogs. Plain text only (1..80 characters). "
+                "Never operate the app. If the target is uncertain, use say instead."
+            )
         if self.lane:
             brain.hints.append(
                 "This task has one isolated window. Never switch apps or tabs to another site, open "

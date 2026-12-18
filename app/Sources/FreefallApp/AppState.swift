@@ -450,6 +450,8 @@ final class AppState: ObservableObject {
     @Published var tasks: [TaskRecord] = []
     @Published var draft = ""
     @Published var pendingCorrection: String?
+    @Published var steeringReview: SteeringReview?
+    @Published var heldCorrection: String?
     var dictationIsCorrection = false
     var awaitingTaskStart = false
     @Published var listening = false
@@ -1022,7 +1024,9 @@ final class AppState: ObservableObject {
             guard let self, let s, self.session === s else { return }
             self.cancelLocalAction()
             self.cancelDictation(notify: notify)
+            if notify { self.discardCorrection() }
         }
+        observeSteering(s)
         s.events.connected = { [weak self, weak s] created in
             guard let self, let s, self.session === s else { return }
             self.status = .connected
@@ -1115,9 +1119,11 @@ final class AppState: ObservableObject {
     func ask(_ text: String, replay: Bool = false, preserveDraft: Bool = false, pointer: ClientState.Point? = nil) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty, !localBusy, searchBoard == nil, laneBoard == nil else { return }
+        let interruptingSpeech = dictationIsCorrection
         if dictationID != nil { cancelDictation() }
         if !replay && forcedMode == nil && !live && !writeLocked &&
-            (pendingCorrection != nil || activeDesktopTask || (!pendingText.isEmpty && Self.explicitCorrection(t))) {
+            (interruptingSpeech || pendingCorrection != nil || activeDesktopTask ||
+             ((!pendingText.isEmpty || session?.stopped == true) && Self.explicitCorrection(t))) {
             holdCorrection(t)
             if !preserveDraft { draft = "" }
             return
@@ -1232,6 +1238,8 @@ final class AppState: ObservableObject {
         stopSpecialTasks()
         awaitingTaskStart = false
         pendingCorrection = nil
+        steeringReview = nil
+        heldCorrection = nil
         workflowStatus = nil
         cancelLocalAction()
         overlay.model.hideCursor()
@@ -1245,7 +1253,7 @@ final class AppState: ObservableObject {
     /// Live on: the mic streams continuously to the live model, which watches
     /// the screen and acts through the same safety gate and modes.
     func setLive(_ on: Bool) {
-        if on == live || (on && (localBusy || writeLocked || searchBoard != nil || laneBoard != nil)) { return }
+        if on == live || (on && (localBusy || writeLocked || pendingCorrection != nil || session?.steeringInProgress == true || searchBoard != nil || laneBoard != nil)) { return }
         if !on { wantsLive = false; endLive(notify: true); return }
         // Live streams the mic to its model: refused while the voice stays on
         // this Mac (the brain refuses it too), before asking for any consent.
@@ -1375,6 +1383,8 @@ final class AppState: ObservableObject {
     func taskUpdated(_ t: TaskUpdated) {
         if t.state == "active" { awaitingTaskStart = false }
         TaskBook.update(t, session: brainSession, mode: effectiveMode.rawValue, in: &tasks)
+        // Corrections are not standalone instructions for future memory.
+        if t.revision_id != nil { rememberedTaskIDs.insert(t.task_id) }
         // Task ids restart with each brain session; this set is cleared on connect.
         if MemoryPolicy.remembers(t, memoryOn: companion.memoryEnabled, firstRun: forcedMode != nil),
            rememberedTaskIDs.insert(t.task_id).inserted {

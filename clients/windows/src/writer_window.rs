@@ -199,7 +199,7 @@ use windows::Win32::UI::{
     HiDpi::{
         AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_SYSTEM_AWARE, GetDpiForSystem, SetProcessDpiAwarenessContext,
     },
-    Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled, SetFocus, VK_ESCAPE},
+    Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled, SetFocus, VK_ESCAPE, VK_F8},
     WindowsAndMessaging::*,
 };
 use windows::core::{PCWSTR, PWSTR, w};
@@ -359,11 +359,21 @@ extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     // WM_APP notifications carry only scalar ids, never borrowed pointers.
     unsafe {
         match msg {
-            WM_ACTIVATEAPP if wp.0 == 0 => APP_FOCUS_CHANGES.set(APP_FOCUS_CHANGES.get().wrapping_add(1)),
+            WM_ACTIVATEAPP if wp.0 == 0 => {
+                desk::steer::emergency(h);
+                APP_FOCUS_CHANGES.set(APP_FOCUS_CHANGES.get().wrapping_add(1));
+            }
             WM_COMMAND => {
                 let code = (wp.0 >> 16) as u32;
                 let id = wp.0 & 0xffff;
-                if scope::action(id) {
+                if id == STOP && code == BN_CLICKED {
+                    desk::steer::emergency(h);
+                }
+                if desk::steer::action(id) {
+                    if let Some(ticket) = desk::steer::notification(h, id, code, lp) {
+                        let _ = PostMessageW(Some(h), ACTION, WPARAM(id), LPARAM(ticket));
+                    }
+                } else if scope::action(id) {
                     if scope::notice(h, id, code, lp) {
                         let _ = PostMessageW(Some(h), ACTION, WPARAM(id), LPARAM(0));
                     }
@@ -387,6 +397,7 @@ extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 let _ = PostMessageW(Some(h), ACTION, WPARAM(FOLD), LPARAM(0));
             }
             WM_CLOSE => {
+                desk::steer::emergency(h);
                 scope::emergency(h);
                 let _ = PostMessageW(Some(h), EXIT, WPARAM(0), LPARAM(0));
             }
@@ -435,6 +446,7 @@ struct Window {
     binding_voice: bool,
     voice_binding: Binding,
     voice: Option<Job>,
+    steer_voice: Option<isize>,
     desktop: desk::Panel,
     scope: scope::Panel,
     save_warning: Option<&'static str>,
@@ -556,6 +568,7 @@ impl Window {
                 binding_voice: false,
                 voice_binding: Binding::default(),
                 voice: None,
+                steer_voice: None,
                 desktop: desk::Panel::default(),
                 scope: scope::Panel::default(),
                 save_warning: None,
@@ -679,6 +692,7 @@ impl Window {
             button(INSPECT, tr("查看控件", "Controls"))?;
             button(READ_TEXT, tr("读内容", "Read text"))?;
             desk::lanes::build(&control)?;
+            desk::steer::build(&control)?;
             scope::build(&control)?;
             control(
                 RESULTS,
@@ -1031,6 +1045,7 @@ impl Window {
             place(OPEN, w - p - px(228), bottom - px(59), px(228), px(37));
             self.layout_lanes(w, bottom, p);
             self.layout_scope(w, bottom, p);
+            self.layout_steering(w, p);
         }
     }
 
@@ -1098,6 +1113,7 @@ impl Window {
         self.setup_controls();
         self.refresh_lanes();
         self.refresh_scope();
+        self.refresh_steering();
     }
     fn selected(&self) -> Provider {
         let idx = unsafe { SendMessageW(self.child(PROVIDER), CB_GETCURSEL, None, None).0 };
@@ -1662,6 +1678,8 @@ impl Window {
     fn cancel_current(&mut self) {
         if self.scope.open {
             self.cancel_scope();
+        } else if self.steer_voice.is_some() {
+            self.end_desktop();
         } else if self.voice.is_some() {
             self.finish_voice(Err(Failure::Cancelled));
         } else if self.desktop.busy() {
@@ -1861,6 +1879,7 @@ pub fn run() -> windows::core::Result<()> {
                         match msg.wParam.0 {
                             caption::CANCEL | caption::EDIT => win.caption_action(msg.wParam.0, msg.lParam.0),
                             floating::FLOAT_TALK => win.begin_voice(Trigger::Button),
+                            id if desk::steer::action(id) => win.steer_action(id, msg.lParam.0),
                             id if scope::action(id) => win.scope_action(id),
                             id if desk::lanes::actions(id) => win.lane_action(id, msg.lParam.0),
                             id => win.action(id),
@@ -1903,11 +1922,13 @@ pub fn run() -> windows::core::Result<()> {
                     _ => {}
                 }
             }
-            if msg.hwnd == win.child(TALK) && msg.message == WM_LBUTTONDOWN {
+            let talk = msg.hwnd == win.child(TALK)
+                || (msg.hwnd == win.child(desk::steer::SPEAK) && win.steer_voice_ticket().is_some());
+            if talk && msg.message == WM_LBUTTONDOWN {
                 win.begin_voice(Trigger::Button);
                 continue;
             }
-            if msg.hwnd == win.child(TALK) && msg.message == WM_KEYDOWN && msg.wParam.0 == 32 {
+            if talk && msg.message == WM_KEYDOWN && msg.wParam.0 == 32 {
                 if msg.lParam.0 & (1 << 30) == 0 {
                     win.begin_voice(Trigger::Space);
                 }
@@ -1922,6 +1943,16 @@ pub fn run() -> windows::core::Result<()> {
                 }
                 win.recording = false;
                 win.show_binding();
+            }
+            if msg.message == WM_KEYDOWN
+                && msg.wParam.0 == VK_F8.0 as usize
+                && msg.lParam.0 & (1 << 30) == 0
+                && [VK_CONTROL, VK_MENU, VK_SHIFT]
+                    .iter()
+                    .all(|key| GetKeyState(key.0 as i32) >= 0)
+                && win.steer_key()
+            {
+                continue;
             }
             if msg.message == WM_KEYDOWN && msg.wParam.0 == VK_ESCAPE.0 as usize {
                 win.cancel_current();
@@ -2029,6 +2060,7 @@ pub fn check_controls(dir: &Path) -> Result<(), ()> {
     }
     win.check_lanes()?;
     win.check_scope()?;
+    win.check_steering()?;
     // Offline result picker: never enumerate or open external windows.
     {
         use freefall_windows::desktop::{Target, content::Row};

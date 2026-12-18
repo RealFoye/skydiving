@@ -2,6 +2,7 @@
 //! matching, implicit send, or search for a substitute target.
 pub mod content;
 pub mod gesture;
+pub mod guide;
 pub mod lanes;
 #[cfg(any(windows, test))]
 pub(crate) mod launch;
@@ -11,6 +12,8 @@ pub mod readiness;
 pub mod recovery;
 pub mod route;
 pub mod session;
+#[cfg(any(windows, test))]
+pub mod steer;
 pub mod vision;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -175,6 +178,10 @@ pub enum Issue {
     NoFrame,
     VisionUnavailable,
     NoBrain,
+    SearchScope,
+    ReadOnly,
+    DuplicateDestination,
+    MissingEffect,
     Model,
     InvalidPlan,
     Repeated,

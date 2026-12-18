@@ -206,6 +206,7 @@
       "properties": {
         "text": {"type": "string"},
         "pointer": {"$ref": "#/$defs/ReleasePointer"},
+        "revision_id": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"},
         "replay": {"type": "boolean", "description": "true: a History replay. The title may be model text, so the task starts with origin model and is never remembered. Absent or false: typed by the user."}
       },
       "examples": [{"text": "show me a dry run"}, {"text": "show me a dry run", "replay": true}]
@@ -261,6 +262,8 @@
       "type": "object", "required": ["scope", "cmd_ids", "released"], "additionalProperties": false,
       "properties": {
         "scope": {"enum": ["user-input", "escape", "permission"]},
+        "revision_id": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"},
+        "revision_task": {"type": "string", "pattern": "^[1-9][0-9]{0,18}$"},
         "cmd_ids": {"type": "array", "items": {"type": "string"}},
         "released": {"type": "array", "items": {"type": "string"}}
       },
@@ -378,6 +381,7 @@
         "provider": {"type": ["string", "null"]},
         "decider": {"type": ["string", "null"]},
         "writing_draft": {"type": "boolean"},
+        "task_steering": {"type": "boolean"},
         "dictation_review": {"type": "boolean"},
         "voice_local": {"type": "boolean", "description": "speech-to-text runs on this Mac (whisper-local); Live is refused"}
       },
@@ -482,6 +486,8 @@
         "lane_label": {"type": "string", "minLength": 1, "maxLength": 80},
         "lane_color": {"type": "string", "enum": ["#245AD3", "#047568", "#8544B8"]},
         "task_id": {"type": ["integer", "string"]},
+        "revision_id": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"},
+        "task_steering": {"type": "boolean", "description": "False revokes steering for this task even when the session supports it. Cannot grant authority."},
         "state": {"enum": ["active", "queued", "done", "stopped"]},
         "title": {"type": "string"},
         "notes": {"oneOf": [{"type": "array", "items": {"type": "string"}}, {"type": "string"}]},

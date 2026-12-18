@@ -91,7 +91,7 @@ impl WinAx {
         // SAFETY: cached reads on an element from this thread's UIA client.
         unsafe {
             let control_type = e.CachedControlType().map(|c| c.0).unwrap_or(0); // unknown: "group", never listed as a control
-            let is_password = e.CachedIsPassword().map(|b| b.as_bool()).unwrap_or(true); // unknown: treat as secret
+            let is_password = Self::cached_password(e) != Some(false); // unknown: treat as secret
             let r = e.CachedBoundingRectangle().unwrap_or_default();
             let mut out = UiaElement {
                 handle: self.store.len(),
@@ -113,6 +113,7 @@ impl WinAx {
             };
             self.store.push(e.clone());
             if uia::reads_value(control_type, is_password, under_password)
+                && Self::current_password(e) == Some(false)
                 && let Ok(p) = e.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
                 && let Ok(v) = p.CurrentValue()
             {
@@ -208,6 +209,9 @@ impl Accessibility for WinAx {
             .ok_or("stale_target")?
             .clone();
         let live = self.store.get(found.handle).ok_or("stale_target")?.clone();
+        if Self::current_password(&live) != Some(false) {
+            return Err("stale_target".into());
+        }
         let mut e = found;
         e.patterns = Self::patterns(&live);
         // The current text, to append to (never read for a password field:
@@ -229,6 +233,9 @@ impl Accessibility for WinAx {
             None
         };
         let act = uia::plan_act(&e, action, current.as_deref())?;
+        if Self::current_password(&live) != Some(false) {
+            return Err("stale_target".into());
+        }
         // SAFETY: pattern calls on a live element of the bound target.
         unsafe {
             match &act {

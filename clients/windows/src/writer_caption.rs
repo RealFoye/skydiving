@@ -220,6 +220,12 @@ fn origin(anchor: RECT, work: RECT) -> (i32, i32) {
 extern "system" fn caption_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
+            WM_ACTIVATEAPP if wp.0 == 0 => {
+                let owner = HWND(GetWindowLongPtrW(h, GWLP_USERDATA) as *mut _);
+                if desk::steer::correction_caption(owner) {
+                    let _ = ShowWindow(h, SW_HIDE);
+                }
+            }
             WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
             WM_LBUTTONUP | WM_CLOSE => {
                 let main = HWND(GetWindowLongPtrW(h, GWLP_USERDATA) as *mut _);

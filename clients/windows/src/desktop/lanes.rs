@@ -19,8 +19,12 @@ pub struct Assignment {
 }
 
 pub fn independent(goal: &str) -> bool {
+    independent_with_limit(goal, GOAL_LIMIT)
+}
+
+pub(super) fn independent_with_limit(goal: &str, limit: usize) -> bool {
     let s = goal.trim().to_ascii_lowercase();
-    (1..=GOAL_LIMIT).contains(&s.chars().count())
+    (1..=limit).contains(&s.chars().count())
         && clean(goal)
         && !content::has_slot(&s)
         && route::parse(&s).is_none()

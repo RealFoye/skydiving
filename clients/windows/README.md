@@ -170,3 +170,9 @@ Use a synthetic 8–25 second Mandarin WAV (16 kHz, mono PCM16) and Speech.exe n
 ```powershell
 python clients/windows/tests/check_speech_stream.py path/to/Speech.exe path/to/synthetic.wav
 ```
+
+## 首次操作前改口与标注 · Corrections and guidance
+
+使用内置大脑，在单窗口 AI 核对、未附图且尚未收到操作或确认请求时，可在 Skydiving 窗口点击“改口”或按 F8。输入修改或按住说话，点“核对修改”。只有同一目标重新核对成功才继续。最多填写一个空白框，操作前仍需单独批准。窗口切换、超时或执行过操作时请先检查现场，再输入完整的剩余步骤。只指引模式支持与控件编号绑定的标注，不输入文字或点击。详见[协议顺序](../../protocol/task-steering.md)。
+
+In single-window review with the bundled service and images off, click Revise or press F8 in Skydiving before the first action or approval. Type the correction or hold to talk, then review it. At most one blank field can be filled after a separate approval. After a timeout, target change or prior action, inspect the result and enter the remaining request in full. Guide mode can annotate a control without typing or clicking.

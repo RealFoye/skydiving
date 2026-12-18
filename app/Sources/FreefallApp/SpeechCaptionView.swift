@@ -27,7 +27,7 @@ struct SpeechCaptionView: View {
                         if c.phase != .editing {
                             Button(tr("编辑", "Edit")) { state.editCaption(id: c.id) }
                         }
-                        Button(tr("确认", "Confirm")) { state.confirmCaption(id: c.id) }
+                        Button(state.dictationIsCorrection ? tr("下一步", "Next") : tr("确认", "Confirm")) { state.confirmCaption(id: c.id) }
                             .disabled(c.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                             .fontWeight(.semibold)
                     }

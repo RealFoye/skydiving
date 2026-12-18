@@ -328,7 +328,20 @@ impl Window {
         if self.editor.busy() {
             self.stop();
         }
-        if self.desktop.busy() {
+        self.steer_voice = self.steer_voice_ticket();
+        if self.steering_in_progress() && self.steer_voice.is_none() {
+            self.status(tr(
+                "请等待原任务停止后，再按住说话。",
+                "Wait for the old task to stop before dictating.",
+            ));
+            return;
+        }
+        if self.steer_voice.is_some() && (self.folded || unsafe { GetForegroundWindow() } != self.h) {
+            self.steer_voice = None;
+            self.end_desktop();
+            return;
+        }
+        if self.desktop.busy() && self.steer_voice.is_none() {
             self.end_desktop();
             let earlier = text(self.child(HELP));
             set(
@@ -344,7 +357,7 @@ impl Window {
             );
         }
         self.clear_mark();
-        self.voice = Job::start(text(self.child(REQUEST)), move |cancel, tx| {
+        self.voice = Job::start(text(self.speech_field()), move |cancel, tx| {
             let stream = Decoder::new(tx)?;
             let pcm = capture(trigger, cancel, tx, &stream)?;
             if cancelled(cancel) {
@@ -367,11 +380,19 @@ impl Window {
         self.refresh();
     }
 
+    fn speech_field(&self) -> HWND {
+        self.child(if self.steer_voice.is_some() {
+            desk::steer::DELTA
+        } else {
+            REQUEST
+        })
+    }
+
     fn attach_caption(&self) {
         self.caption.attach(if self.folded {
             self.float.handle()
         } else {
-            self.child(REQUEST)
+            self.speech_field()
         });
     }
 
@@ -383,14 +404,25 @@ impl Window {
             self.cancel_current();
         } else if id == caption::EDIT {
             if let Some(words) = self.voice.as_mut().and_then(Job::accept) {
+                let steering = self.steer_voice.is_some();
                 self.finish_voice(Ok(words));
-                self.fold(false);
+                if !steering {
+                    self.fold(false);
+                }
             }
         }
     }
 
     pub(super) fn collect_voice(&mut self) {
         if self.voice.is_none() {
+            return;
+        }
+        // A correction belongs only to this foreground review. Check before
+        // placing the topmost window and before consuming a queued partial.
+        if self.steer_voice.is_some()
+            && (self.steer_voice != self.steer_voice_ticket() || unsafe { GetForegroundWindow() } != self.h)
+        {
+            self.end_desktop();
             return;
         }
         // The explicit self-test uses hidden windows and never polls real input.
@@ -425,11 +457,20 @@ impl Window {
             let _ = KillTimer(Some(self.h), 2);
         }
         self.caption.clear();
-        let field = self.child(REQUEST);
+        let field = self.speech_field();
+        let ticket = self.steer_voice.take();
         if let Some(job) = self.voice.take() {
             if result.is_ok() && job.original != text(field) {
                 result = Err(Failure::Changed);
             }
+        }
+        if ticket.is_some()
+            && (ticket != self.steer_voice_ticket()
+                || result
+                    .as_ref()
+                    .is_ok_and(|s| s.chars().count() > 1800 || !freefall_windows::desktop::clean(s)))
+        {
+            result = Err(Failure::Changed);
         }
         let (msg, short) = match result {
             Ok(s) => {
@@ -486,7 +527,9 @@ impl Window {
                 )
             }
         };
-        self.float_note = Some(short);
+        if ticket.is_none() {
+            self.float_note = Some(short);
+        }
         self.status(msg);
         self.refresh();
     }

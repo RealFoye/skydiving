@@ -12,8 +12,8 @@ use windows::Win32::System::Threading::{
     QueryFullProcessImageNameW, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW, GetWindowRect,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    ES_PASSWORD, EnumChildWindows, EnumWindows, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetWindowLongPtrW,
+    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -115,6 +115,39 @@ fn class_name(h: HWND) -> String {
     // SAFETY: buf is a valid out buffer; a stale handle yields 0 characters.
     let n = unsafe { GetClassNameW(h, &mut buf) };
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+/// UIA can omit entire native children, including classic password edits.
+/// Require every visible child to be covered by the inspected UIA subtree.
+/// No field text or messages to the target, just HWND identity and styles.
+pub(super) fn picture_children(h: HWND, pid: u32) -> Option<std::collections::HashSet<isize>> {
+    let mut children: Vec<HWND> = Vec::new();
+    // SAFETY: collect only appends handles and the vector outlives enumeration.
+    // EnumChildWindows has no defined return value.
+    let _ = unsafe { EnumChildWindows(Some(h), Some(collect), LPARAM(&mut children as *mut Vec<HWND> as isize)) };
+    let mut visible = std::collections::HashSet::new();
+    for child in children {
+        if pid_of(child) != pid {
+            return None;
+        }
+        let class = class_name(child).to_ascii_lowercase();
+        if class.is_empty() {
+            return None;
+        }
+        // SAFETY: read-only queries on the child that belongs to this HWND.
+        unsafe {
+            if class == "edit" || class.starts_with("richedit") || class.contains(".edit.") {
+                let style = GetWindowLongPtrW(child, GWL_STYLE) as u32;
+                if style == 0 || style & ES_PASSWORD as u32 != 0 {
+                    return None;
+                }
+            }
+            if IsWindowVisible(child).as_bool() {
+                visible.insert(child.0 as isize);
+            }
+        }
+    }
+    Some(visible)
 }
 
 /// A Store app frame's child windows as (class, pid, hwnd); empty for any

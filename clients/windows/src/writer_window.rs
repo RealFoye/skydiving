@@ -787,7 +787,7 @@ impl Window {
             self.end_desktop();
         }
         self.clear_mark();
-        if folded && self.desktop.has_results() {
+        if folded && self.desktop.has_reading() {
             self.clear_results();
             self.refresh();
         }
@@ -1032,7 +1032,7 @@ impl Window {
                 (TRANSFER, !blocked && self.desktop.has_results()),
                 (TO_BODY, !blocked && !locked && self.desktop.has_results()),
                 (SUMMARIZE, !blocked && !locked && self.desktop.has_results()),
-                (FORGET_TEXT, !blocked && self.desktop.has_results()),
+                (FORGET_TEXT, !blocked && self.desktop.has_reading()),
                 (REFRESH, !blocked),
                 (REQUEST, !busy && !self.desktop.busy()),
                 (CLEAR, !busy && !blocked),
@@ -1996,6 +1996,22 @@ pub fn check_controls(dir: &Path) -> Result<(), ()> {
             || win.desktop.has_results()
             || unsafe { IsWindowEnabled(win.child(TRANSFER)).as_bool() }
         {
+            return Err(());
+        }
+        win.show_local_ocr("测试内容 · press #1");
+        if !text(win.child(HELP)).contains("测试内容")
+            || !win.desktop.has_reading()
+            || win.desktop.has_results()
+            || [TRANSFER, SUMMARIZE, TO_BODY]
+                .iter()
+                .any(|&id| unsafe { IsWindowEnabled(win.child(id)).as_bool() })
+            || !unsafe { IsWindowEnabled(win.child(FORGET_TEXT)).as_bool() }
+            || text(win.child(REQUEST)) != original_request
+        {
+            return Err(());
+        }
+        win.action(FORGET_TEXT);
+        if win.desktop.has_reading() || !text(win.child(HELP)).is_empty() {
             return Err(());
         }
         win.action(READ_TEXT);

@@ -6,7 +6,11 @@
 
 [Windows 客户端](../clients/windows/README.md)的本地指令和可选普通话转写在本机运行。说话中的临时字幕只在本机绘制，字幕窗会请求系统排除采集，设置失败时不显示。松手后终稿仅填入输入框，不会执行。AI 写作请求发送写作要求。确认 AI 窗口任务后，所选模型会收到指令、目标应用名、可见控件名称和位置、候选操作和本次步骤记录。内置窗口会话默认只使用控件，不发送输入框的值。显式选择附图还会发送目标窗口图像。发现密码控件或无法判断时阻止发送图像。应用有时无法正确标记敏感区域，使用前请先关闭私密内容。名称、记录和图片可能暴露私人信息。云端模型可能收费。偏好保存在 `%LOCALAPPDATA%\Skydiving\writer.json`，选择记住的密钥保存在 Windows 凭据管理器。停止无法撤销已提交的操作。
 
+在本地指令模式明确批准「本机识字」只会识别所选窗口的文字，不连接模型。内置 AI 任务若同意附图，且可见控件少于 3 个，系统也可能在本机识别图中文字并把文字随图片一并发给所选模型。识别文字只能用作参考，本次任务之后的动作均需逐步核对。预览可主动清除。
+
 Local commands and optional Mandarin dictation run on the PC. Previews stay local. The caption panel stays hidden if Windows cannot set its capture exclusion. Final text only fills the request field. AI writing shares the prompt. Approved AI window tasks share the request, target application name, visible control labels and bounds, eligible actions and task history with the chosen provider. Bundled window sessions omit field values. Images require separate consent. Detected password fields or an unverifiable control tree block images. Applications may mislabel sensitive areas. Close private content first. These inputs can contain sensitive information and incur charges. Preferences stay under LocalAppData. Saved keys use Windows Credential Manager. Stopping cannot undo submitted actions.
+
+In Local mode, approving `local ocr` reads one window on the device without a model. In a bundled AI task, opting into window images also lets the app share locally recognized text with the chosen model when fewer than three controls are visible. OCR output is evidence only. Sharing it requires review of all subsequent actions in that task. Clear the local preview when finished.
 
 ## macOS · 什么会离开电脑？
 

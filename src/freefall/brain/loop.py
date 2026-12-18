@@ -717,7 +717,8 @@ class Brain:
         hits = [
             (el["w"] * el["h"], n, el)
             for n, el in table.elements.items()
-            if el["x"] <= x < el["x"] + el["w"] and el["y"] <= y < el["y"] + el["h"]
+            if str(el.get("role", "")).casefold() != "ocrtext"
+            and el["x"] <= x < el["x"] + el["w"] and el["y"] <= y < el["y"] + el["h"]
         ]
         if not hits:
             return cmd

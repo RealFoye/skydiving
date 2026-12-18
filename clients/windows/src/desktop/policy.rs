@@ -88,8 +88,7 @@ fn split_en_words(label: &str) -> Vec<String> {
         let camel_boundary = !cur.is_empty()
             && c.is_ascii_uppercase()
             && (prev.is_some_and(|p| p.is_ascii_lowercase())
-                || (prev.is_some_and(|p| p.is_ascii_uppercase())
-                    && next.is_some_and(|n| n.is_ascii_lowercase())));
+                || (prev.is_some_and(|p| p.is_ascii_uppercase()) && next.is_some_and(|n| n.is_ascii_lowercase())));
         if camel_boundary {
             words.push(std::mem::take(&mut cur));
         }

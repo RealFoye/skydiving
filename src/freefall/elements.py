@@ -100,6 +100,11 @@ class ElementTable:
             if space == "norm1000":
                 cx, cy = round(cx * 1000 / max(1, self.width)), round(cy * 1000 / max(1, self.height))
             name = element_name(el)
+            if el["role"].casefold() == "ocrtext":
+                # Keep evidence useful for reading, without advertising an
+                # action number or converting text into a UIA target.
+                out.append(f"Read-only OCR {quote(name[:120])} @{cx},{cy}")
+                continue
             line = f"#{n} {element_role(el)}"
             if name:
                 line += " " + quote(name[:PROMPT_VALUE_CHARS])

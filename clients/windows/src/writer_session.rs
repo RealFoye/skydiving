@@ -8,8 +8,12 @@ use freefall_client_core::{
     session::window::{Update, WindowClient},
 };
 use freefall_windows::{
-    desktop::session::{Approved, Context, Proposed, View, dimensions},
+    desktop::{
+        ocr,
+        session::{Approved, Context, Proposed, View, dimensions},
+    },
     portable::SessionWorker,
+    win::{capture::WindowSnapshot, ocr::Reader},
 };
 use windows::Win32::UI::WindowsAndMessaging::{GUITHREADINFO, GetGUIThreadInfo, GetWindowThreadProcessId};
 
@@ -33,7 +37,7 @@ impl Reviewed {
         self.token.consume(&context, action)?;
         if let Some(image) = self.image {
             let next = request.picture(&context)?;
-            if image != next.1 {
+            if image != next {
                 return Err(Issue::Stale);
             }
         }
@@ -76,19 +80,85 @@ impl Request {
         self.context_with(WinAx::single()?.controls(&self.t)?)
     }
 
-    fn picture(&self, context: &Context) -> Result<([u32; 2], Vec<u8>), Issue> {
-        let ax = WinAx::single()?;
-        ax.picture_safe(&self.t)?;
+    fn check_pixels(&self, context: &Context) -> Result<(), Issue> {
         self.valid()?;
-        let image = WindowWatcher::open(&self.t)
-            .map_err(|_| Issue::NoFrame)?
-            .observation(dimensions(context.bounds)?)
-            .map_err(|_| Issue::NoFrame)?;
-        ax.picture_safe(&self.t)?;
+        WinAx::single()?.picture_safe(&self.t)?;
         if self.context()? != *context {
             return Err(Issue::Stale);
         }
-        Ok(image)
+        Ok(())
+    }
+
+    fn snapshot(&self, context: &Context) -> Result<WindowSnapshot, Issue> {
+        let size = dimensions(context.bounds)?;
+        self.check_pixels(context)?;
+        let frame = WindowWatcher::open(&self.t)
+            .and_then(|w| w.snapshot(size))
+            .map_err(|_| Issue::NoFrame)?;
+        // The stream is already closed. No recognition or sharing before
+        // checking the entire subtree and window binding a second time.
+        self.check_pixels(context)?;
+        Ok(frame)
+    }
+
+    fn picture(&self, context: &Context) -> Result<Vec<u8>, Issue> {
+        self.snapshot(context)?.jpeg().map_err(|_| Issue::NoFrame)
+    }
+
+    fn recognize(
+        &self,
+        view: &View,
+        frame: &WindowSnapshot,
+        reader: &Reader,
+    ) -> Result<Option<Vec<ocr::Evidence>>, Issue> {
+        self.valid()?;
+        let rows = frame.recognize(reader, || self.gate.waiting() && self.since.elapsed() < LIMIT);
+        // Recognition can outlive a cancellation or a focus change. Discard
+        // both the pixels and the text if the observation is no longer safe.
+        self.check_pixels(&view.context)?;
+        Ok(rows)
+    }
+
+    /// Separate, explicitly authorized read-only command. No planner,
+    /// no JPEG, no selection or transfer handle, no instruction parser.
+    pub(super) fn local_ocr(&mut self) -> Outcome {
+        self.progress(tr("正在核对本机识字范围…", "Checking the window for local OCR…"))?;
+        let context = self.context()?;
+        let size = dimensions(context.bounds)?;
+        let view = View::new(context, size)?;
+        if !ocr::sparse(view.elements.len()) {
+            return Ok(tr(
+                "窗口有可用控件，请用「读内容」。未采集画面。",
+                "Controls are available. Use Read text. No image captured.",
+            )
+            .into());
+        }
+        let unavailable = tr(
+            "本机中英文识字不可用。请检查 Windows 识字语言包和应用支持。",
+            "Local OCR unavailable. Check Windows OCR languages and app support.",
+        );
+        let Some(reader) = Reader::installed() else {
+            return Ok(unavailable.into());
+        };
+        self.progress(tr(
+            "正在本机识别所选窗口的文字…",
+            "Recognizing text in this window locally…",
+        ))?;
+        let frame = self.snapshot(&view.context)?;
+        let Some(rows) = self.recognize(&view, &frame, &reader)? else {
+            return Ok(unavailable.into());
+        };
+        if rows.is_empty() {
+            return Err(Issue::NoContent);
+        }
+        let text = rows.iter().map(ocr::Evidence::text).collect::<Vec<_>>().join("\r\n");
+        self.valid()?;
+        self.events.send(Event::LocalOcr(text)).map_err(|_| Issue::Stale)?;
+        Ok(tr(
+            "本机识字完成，请核对原文。可点「清除」。",
+            "Local OCR complete. Check the original. Choose Clear to discard.",
+        )
+        .into())
     }
 
     fn publish(&mut self, client: &mut Link, pictures: bool) -> Result<Observation, Issue> {
@@ -96,19 +166,30 @@ impl Request {
         let mut ax = WinAx::single()?;
         let controls = self.observe(&mut ax, None, false)?;
         let context = self.context_with(controls)?;
-        let (size, jpeg) = if pictures {
-            let (size, data) = self.picture(&context)?;
-            (size, Some(data))
-        } else {
-            if context.controls.is_empty() {
-                return Err(Issue::Missing);
-            }
-            (dimensions(context.bounds)?, None)
+        let frame = ocr::shared_frame(pictures, || self.snapshot(&context))?;
+        let size = match &frame {
+            Some(frame) => frame.size(),
+            None => dimensions(context.bounds)?,
         };
-        let view = View::new(context, size)?;
-        if view.elements.is_empty() && !pictures {
+        let mut view = View::new(context, size)?;
+        let jpeg = if let Some(frame) = frame {
+            let data = frame.jpeg().map_err(|_| Issue::NoFrame)?;
+            if ocr::sparse(view.elements.len())
+                && let Some(reader) = Reader::installed()
+            {
+                self.check_pixels(&view.context)?;
+                if let Some(rows) = self.recognize(&view, &frame, &reader)?
+                    && view.add_ocr(rows)
+                {
+                    ocr::require_review(&mut self.mode, &mut self.auto_actions);
+                }
+            }
+            Some(data)
+        } else if view.elements.is_empty() {
             return Err(Issue::Missing);
-        }
+        } else {
+            None
+        };
         self.valid()?;
         client
             .observe(size, view.elements.clone(), jpeg.as_deref())
@@ -127,7 +208,7 @@ impl Request {
                 return Err(Issue::NoFrame);
             };
             g.events(now.bounds)?;
-            if self.picture(&now)?.1 != *expected {
+            if self.picture(&now)? != *expected {
                 return Err(Issue::Stale);
             }
         } else {
@@ -236,6 +317,8 @@ impl Request {
             if obs.jpeg.is_none() || !p.x.is_finite() || !p.y.is_finite() {
                 return Err(Issue::NoFrame);
             }
+            // A password edit could have appeared since this guide was planned.
+            self.check_pixels(&context)?;
             gesture::guide_box(obs.view.normalized(p.x as i64, p.y as i64)?, context.bounds)?
         };
         self.valid()?;

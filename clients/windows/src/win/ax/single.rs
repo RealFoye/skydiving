@@ -3,11 +3,23 @@
 use super::*;
 use crate::desktop::session::protected_field;
 use crate::desktop::{self, Control, Issue, Kind, Target};
+use windows::Win32::System::Variant::{VARIANT, VT_BOOL};
 use windows::Win32::UI::Accessibility::{
-    IUIAutomationElementArray, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_EditControlTypeId,
-    UIA_HyperlinkControlTypeId, UIA_IsOffscreenPropertyId, UIA_TabItemControlTypeId, UIA_WindowControlTypeId,
+    IUIAutomationElementArray, UIA_AppBarControlTypeId, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
+    UIA_CustomControlTypeId, UIA_EditControlTypeId, UIA_HyperlinkControlTypeId, UIA_IsOffscreenPropertyId,
+    UIA_NativeWindowHandlePropertyId, UIA_TabItemControlTypeId, UIA_WindowControlTypeId,
 };
 use windows::core::Interface;
+
+/// Reject unsupported (UIA would otherwise synthesize false), malformed or
+/// unknown values. A custom control does not identify its input semantics.
+fn plain_node(ty: i32, password: &VARIANT) -> bool {
+    (UIA_ButtonControlTypeId.0..=UIA_AppBarControlTypeId.0).contains(&ty)
+        && ty != UIA_CustomControlTypeId.0
+        && password.vt() == VT_BOOL
+        && bool::try_from(password) == Ok(false)
+}
+
 impl WinAx {
     pub fn single() -> Result<Self, Issue> {
         let session = Self::new().map_err(|_| Issue::Unavailable)?;
@@ -22,12 +34,20 @@ impl WinAx {
         if probe::pid_of(h) != t.pid || probe::start_time(t.pid) != Some(t.created) {
             return Err(Issue::Stale);
         }
+        let mut children_to_check = probe::picture_children(h, t.pid).ok_or(Issue::NoFrame)?;
         // SAFETY: the cache is for this HWND's subtree only. A successful
         // GetCachedChildren with a null array is a leaf, not a failed query.
         unsafe {
+            let cache = self.cache.Clone().map_err(|_| Issue::NoFrame)?;
+            cache
+                .AddProperty(UIA_NativeWindowHandlePropertyId)
+                .map_err(|_| Issue::NoFrame)?;
+            cache
+                .SetTreeFilter(&self.uia.RawViewCondition().map_err(|_| Issue::NoFrame)?)
+                .map_err(|_| Issue::NoFrame)?;
             let root = self
                 .uia
-                .ElementFromHandleBuildCache(h, &self.cache)
+                .ElementFromHandleBuildCache(h, &cache)
                 .map_err(|_| Issue::NoFrame)?;
             if root.CurrentNativeWindowHandle().ok() != Some(h) {
                 return Err(Issue::Stale);
@@ -36,22 +56,24 @@ impl WinAx {
             let mut count = 0;
             while let Some((node, depth)) = stack.pop() {
                 count += 1;
-                if count > MAX_NODES
-                    || depth > MAX_DEPTH
-                    || node.CachedProcessId().ok() != Some(t.pid as i32)
-                    || !node.CachedIsPassword().is_ok_and(|v| !v.as_bool())
-                {
+                if count > MAX_NODES || depth > MAX_DEPTH || node.CachedProcessId().ok() != Some(t.pid as i32) {
                     return Err(Issue::NoFrame);
                 }
                 let ty = node.CachedControlType().map_err(|_| Issue::NoFrame)?;
-                if (ty == UIA_WindowControlTypeId && depth > 0)
-                    || (ty == UIA_EditControlTypeId
-                        && protected_field(
-                            &node.CachedName().map_err(|_| Issue::NoFrame)?.to_string(),
-                            &node.CachedAutomationId().map_err(|_| Issue::NoFrame)?.to_string(),
-                        ))
+                let password = node
+                    .GetCachedPropertyValueEx(UIA_IsPasswordPropertyId, true)
+                    .map_err(|_| Issue::NoFrame)?;
+                if !plain_node(ty.0, &password)
+                    || (ty == UIA_WindowControlTypeId && depth > 0)
+                    || protected_field(
+                        &node.CachedName().map_err(|_| Issue::NoFrame)?.to_string(),
+                        &node.CachedAutomationId().map_err(|_| Issue::NoFrame)?.to_string(),
+                    )
                 {
                     return Err(Issue::NoFrame);
+                }
+                if let Ok(window) = node.CachedNativeWindowHandle() {
+                    children_to_check.remove(&(window.0 as isize));
                 }
                 let mut raw = std::ptr::null_mut();
                 (Interface::vtable(&node).GetCachedChildren)(node.as_raw(), &mut raw)
@@ -69,6 +91,9 @@ impl WinAx {
                     stack.push((children.GetElement(i).map_err(|_| Issue::NoFrame)?, depth + 1));
                 }
             }
+        }
+        if !children_to_check.is_empty() {
+            return Err(Issue::NoFrame);
         }
         Ok(())
     }
@@ -206,5 +231,98 @@ impl WinAx {
             }
         }
         Ok(node.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, DispatchMessageW, ES_PASSWORD, MSG, PM_REMOVE, PeekMessageW, WINDOW_STYLE,
+        WS_CHILD, WS_POPUP, WS_VISIBLE,
+    };
+    use windows::core::w;
+
+    // Synthetic hidden parent and its empty edit only. Never capture, type
+    // into a field, read field values, inspect other apps or draw anything.
+    fn hidden_check(root_password: bool, child_password: bool) -> Result<(), Issue> {
+        // SAFETY: the hidden parent owns the test edit and lives until the worker has returned.
+        unsafe {
+            let style = |password| WINDOW_STYLE(if password { ES_PASSWORD as u32 } else { 0 });
+            let h = CreateWindowExW(
+                Default::default(),
+                w!("EDIT"),
+                w!(""),
+                WS_POPUP | style(root_password),
+                0,
+                0,
+                320,
+                120,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let _edit = CreateWindowExW(
+                Default::default(),
+                w!("EDIT"),
+                w!(""),
+                WS_CHILD | WS_VISIBLE | style(child_password),
+                5,
+                5,
+                140,
+                32,
+                Some(h),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let pid = std::process::id();
+            let t = Target {
+                window: h.0 as isize,
+                pid,
+                created: probe::start_time(pid).unwrap(),
+                title: "Example".into(),
+                image: "example.exe".into(),
+            };
+            let worker = std::thread::spawn(move || {
+                RoInitialize(RO_INIT_MULTITHREADED).unwrap();
+                let result = WinAx::single().and_then(|ax| ax.picture_safe(&t));
+                RoUninitialize();
+                result
+            });
+            let mut msg = MSG::default();
+            let started = std::time::Instant::now();
+            while !worker.is_finished() {
+                assert!(started.elapsed() < std::time::Duration::from_secs(10));
+                while PeekMessageW(&mut msg, Some(h), 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            DestroyWindow(h).unwrap();
+            worker.join().unwrap()
+        }
+    }
+
+    #[test]
+    fn hidden_ocr_password_policy() {
+        assert_eq!(hidden_check(false, false), Ok(()));
+        assert_eq!(hidden_check(true, false), Err(Issue::NoFrame));
+        assert_eq!(hidden_check(false, true), Err(Issue::NoFrame));
+    }
+
+    #[test]
+    fn only_known_explicitly_non_password_controls_pass() {
+        let edit = UIA_EditControlTypeId.0;
+        assert!(plain_node(edit, &false.into()));
+        assert!(!plain_node(edit, &true.into()));
+        assert!(!plain_node(edit, &VARIANT::default()));
+        assert!(!plain_node(edit, &0_i32.into()));
+        assert!(!plain_node(0, &false.into()));
+        assert!(!plain_node(UIA_CustomControlTypeId.0, &false.into()));
     }
 }

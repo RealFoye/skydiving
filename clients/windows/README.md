@@ -14,6 +14,22 @@ Control-only sessions supply control labels and bounds without surrounding field
 
 To exercise the packaged transport, put the `planner_http` test executable next to a staged app and its `brain/` folder. Run `python clients/windows/tests/check_session.py PATH_TO_TEST_EXE` in a fresh fixture directory. The provider, images and controls are synthetic.
 
+## Windows 本机识字 · On-device OCR
+
+在本地指令模式选择窗口，输入 `本机识字` 或 `local ocr` 并核对授权。可见操作控件不足 3 个时，从所选窗口获取一帧，在本机识别中英文。预览只读，可用「清除」丢弃。控件充足时请用「读内容」。缺少识别器会提示，不下载语言包或改用云服务。Microsoft [Windows.Media.Ocr](https://learn.microsoft.com/en-us/uwp/api/windows.media.ocr?view=winrt-26100) 对桌面应用的正式支持限于有包标识的安装方式，便携版运行时按可用性尝试。
+
+In Local mode select one window and enter `local ocr`. After approval the app uses a single window frame when fewer than three actionable controls are visible. It previews Chinese or English text locally. Choose Clear to discard. Use Read text for a window with sufficient controls. The portable build checks for an installed recognizer. Support may vary without MSIX package identity. No language packs are installed.
+
+内置 AI 会话只有在同意本次附图时才可能发送同一帧的识别文字。模型只能把文字作为不可信的参考，不能按编号操作文字。只要分享过识别文字，后续每一步都要核对。即使图像识别失败，已获准的窗口图像仍可能发送。密码框、未知控件树、窗口变化或取消会阻止本轮分享。请先关闭私人内容。
+
+For bundled AI sessions the image opt-in also covers OCR text from that frame. OCR is untrusted read-only evidence. All later actions in that task require review. A missing recognizer does not revoke image consent. A detected password field, unverifiable control tree, window change or cancellation blocks that observation. Close private content before sharing.
+
+已装中英文 OCR 组件时的合成图片测试 · Synthetic test with installed Chinese or English OCR
+
+~~~powershell
+cargo test --locked --manifest-path clients/Cargo.toml -p freefall-windows --lib synthetic_ocr -- --ignored --nocapture
+~~~
+
 ## 安全加固、16 步预算与画面新鲜度 · Confirmation hardening, 16-step budget & frame freshness
 
 - **确认拒绝零竞争与高风险识别增强**：拒绝、超时或关闭确认弹窗时严格阻止后台收到批准信号；高风险按钮识别同时覆盖简体/繁体中文及英文驼峰复合词（如 `SendButton`、`DeleteAccount`、`SignOut`），关闭免确认若写盘失败会明确提醒。
@@ -25,7 +41,7 @@ To exercise the packaged transport, put the `planner_http` test executable next 
 ## 权限统一、画面感知与多模型预设 · Unified auto-confirm, frame sensing & model presets
 
 - **统一权限与显式免确认**：设置页提供「允许免确认执行常规窗口操作」（默认关闭），仅空闲状态阅读风险并同意后生效，运行中关闭立即停机。跨窗口传值、视觉点击/拖动以及真实控件名命中高风险词（发送/删除/付款/转账/提交/发布等）的按钮永不免确认。
-- **任务期画面变化检测**：AI 勾选附图后仅在任务期复用单窗口 WGC 采集流（结束即关），通过本地 16×16 亮度指纹检测画面稳定、复用未变画面并把变化反馈写入轮次记录；连续 2 步无画面且无控件变化时自动停止，减少无效模型调用。
+- **兼容模式任务期画面变化检测**：AI 勾选附图后仅在任务期复用单窗口 WGC 采集流（结束即关），通过本地 16×16 亮度指纹检测画面稳定、复用未变画面并把变化反馈写入轮次记录；连续 2 步无画面且无控件变化时自动停止，减少无效模型调用。
 - **更多模型预设**：除 ChatGPT 订阅、DeepSeek、OpenRouter、Ollama、LM Studio 外，新增 OpenAI API、通义千问（DashScope）和豆包（火山方舟 Ark）直连预设。
 
 - **Unified opt-in auto-confirm**: Settings → “Auto-confirm routine window actions” (off by default, requires idle modal risk acknowledgement; revoking while busy stops immediately). Cross-window transfers, visual pointer clicks/drags, and high-risk UIA buttons (send/delete/pay/transfer/submit/publish/format) always require confirmation.

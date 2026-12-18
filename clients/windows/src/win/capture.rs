@@ -258,6 +258,31 @@ pub struct WindowWatcher {
     stream: Stream,
 }
 
+/// One scaled window image without a live WGC stream. The owner must check
+/// the UIA tree again before using its pixels, including for offline OCR.
+pub struct WindowSnapshot {
+    pixels: Bgra,
+    jpeg: Jpeg,
+}
+
+impl WindowSnapshot {
+    pub fn size(&self) -> [u32; 2] {
+        [self.pixels.width, self.pixels.height]
+    }
+
+    pub fn jpeg(&self) -> Result<Vec<u8>, String> {
+        self.jpeg.encode(&self.pixels)
+    }
+
+    pub fn recognize(
+        &self,
+        reader: &super::ocr::Reader,
+        active: impl Fn() -> bool,
+    ) -> Option<Vec<crate::desktop::ocr::Evidence>> {
+        reader.recognize(&self.pixels, active)
+    }
+}
+
 impl WindowWatcher {
     pub fn open(target: &crate::desktop::Target) -> Result<Self, String> {
         let h = probe::hwnd(target.window);
@@ -309,16 +334,32 @@ impl WindowWatcher {
         Ok(frame)
     }
 
-    /// Only enough lifetime for a requested observation. Both UIA checks
-    /// must pass before the JPEG leaves the caller.
-    pub fn observation(&mut self, source: [u32; 2]) -> Result<([u32; 2], Vec<u8>), String> {
+    fn scaled_window(&mut self, source: [u32; 2]) -> Result<Bgra, String> {
         let frame = self.fresh()?;
-        if [frame.width, frame.height] != source {
+        if [frame.width, frame.height] != source
+            || self.stream.size.Width != frame.width as i32
+            || self.stream.size.Height != frame.height as i32
+        {
             return Err("capture geometry changed".into());
         }
         let width = 1280.min((1280u64 * u64::from(frame.width) / u64::from(frame.height)).max(1) as u32);
-        let scaled = frame::downscale(frame, width);
+        Ok(frame::downscale(frame, width))
+    }
+
+    /// Only enough lifetime for a requested observation. Both UIA checks
+    /// must pass before the JPEG leaves the caller.
+    pub fn observation(&mut self, source: [u32; 2]) -> Result<([u32; 2], Vec<u8>), String> {
+        let scaled = self.scaled_window(source)?;
         Ok(([scaled.width, scaled.height], self.jpeg.encode(&scaled)?))
+    }
+
+    /// Consume the watcher. Neither OCR nor JPEG encoding keeps a stream
+    /// open, and both use exactly the same pixels at exactly the same scale.
+    pub fn snapshot(mut self, source: [u32; 2]) -> Result<WindowSnapshot, String> {
+        Ok(WindowSnapshot {
+            pixels: self.scaled_window(source)?,
+            jpeg: self.jpeg,
+        })
     }
 
     /// Cheap local fingerprint sample without JPEG encoding.

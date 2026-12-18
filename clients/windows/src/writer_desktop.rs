@@ -15,7 +15,7 @@ use freefall_windows::desktop::vision;
 use freefall_windows::desktop::{self, Action, Issue, Kind, Target};
 use freefall_windows::win::{ax::WinAx, capture::WindowWatcher, input::WinInput, probe};
 use std::sync::mpsc;
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
 use windows::Win32::UI::Accessibility::{
     IUIAutomationInvokePattern, IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern,
     IUIAutomationValuePattern, ToggleState_Off, ToggleState_On, UIA_InvokePatternId, UIA_SelectionItemPatternId,
@@ -35,6 +35,7 @@ enum Event {
     Mark([i32; 4], String),
     Preview(String),
     Contents(Target, Vec<Row>),
+    LocalOcr(String),
     Done(Outcome),
 }
 struct Pending {
@@ -60,12 +61,16 @@ pub(super) struct Panel {
     other: String,
     targets: Vec<Target>,
     results: Vec<Selection>,
+    ocr_since: Option<Instant>,
     pending: Option<Pending>,
     mark: Option<Mark>,
 }
 impl Panel {
     pub fn has_results(&self) -> bool {
         !self.results.is_empty()
+    }
+    pub fn has_reading(&self) -> bool {
+        self.has_results() || self.ocr_since.is_some()
     }
     pub fn busy(&self) -> bool {
         self.pending.is_some() || self.launching.is_some()
@@ -187,8 +192,8 @@ fn issue(i: Issue) -> &'static str {
 }
 fn guide() -> &'static str {
     tr(
-        "读内容 → 选一段 → 转写作，或换窗口再填入\r\n可输入“打开记事本，然后输入「春游」”或“从「A」读取包含「春游」的文字，填到「B」”\r\n本地指令支持“接管点击 500 300”“接管拖动 150 200 750 200”“接管滚动 500 500 -3”“按键 tab”\r\n输入「明天开会」，然后点击搜索按钮\r\n\r\nAI 模式  ·  先在写作页设置并启动模型\r\n勾选「附窗口画面」可在无标准控件时提议视觉点击、拖动或滚动（每步确认）。\r\n失败未提交时会自动重新观察并调整计划；任务中按住说话可中断。",
-        "Read text, pick a result, then send to draft or another window.\r\nTry “open Notepad then type Spring” or “from \"A\" read containing \"Spring\" fill into \"B\"”.\r\nLocal gestures: “point 500 300”, “drag 150 200 750 200”, “scroll 500 500 -3”, “press tab”.\r\ntype Meeting tomorrow then click Search\r\n\r\nAI · start a model from Writing first.\r\nCheck “Include window image” for visual click/drag/scroll proposals (each confirmed).\r\nPre-commit failures trigger bounded replanning. Hold to interrupt.",
+        "读内容 → 选一段 → 转写作，或换窗口再填入\r\n控件过少时，在本地指令中输入「本机识字」可只读预览窗口文字。\r\n可输入“打开记事本，然后输入「春游」”或“从「A」读取包含「春游」的文字，填到「B」”\r\n本地指令支持“接管点击 500 300”“接管拖动 150 200 750 200”“接管滚动 500 500 -3”“按键 tab”\r\n输入「明天开会」，然后点击搜索按钮\r\n\r\nAI 模式  ·  先在写作页设置并启动模型\r\n勾选「附窗口画面」可在无标准控件时提议视觉点击、拖动或滚动（每步确认）。\r\n失败未提交时会自动重新观察并调整计划；任务中按住说话可中断。",
+        "Read text, pick a result, then send to draft or another window.\r\nFor sparse controls, type “local ocr” in Local mode to preview text.\r\nTry “open Notepad then type Spring” or “from \"A\" read containing \"Spring\" fill into \"B\"”.\r\nLocal gestures: “point 500 300”, “drag 150 200 750 200”, “scroll 500 500 -3”, “press tab”.\r\ntype Meeting tomorrow then click Search\r\n\r\nAI · start a model from Writing first.\r\nCheck “Include window image” for visual click/drag/scroll proposals (each confirmed).\r\nPre-commit failures trigger bounded replanning. Hold to interrupt.",
     )
 }
 
@@ -196,6 +201,7 @@ enum Work {
     Transfer(Target, String, String),
     Controls,
     Read,
+    LocalOcr,
     Local(Vec<Action>, bool),
     Session {
         setup: Setup,
@@ -278,6 +284,7 @@ impl Request {
             }
             Work::Controls => self.work(None),
             Work::Read => self.collect_text(None),
+            Work::LocalOcr => self.local_ocr(),
             Work::Transfer(from, contains, field) => {
                 self.progress(tr("正在核对来源和目标…", "Checking source and destination…"))?;
                 let rows = content::settle(None, || self.read_window(&from))?;
@@ -1073,7 +1080,24 @@ impl Window {
         )
     }
 
+    pub(super) fn show_local_ocr(&mut self, text: &str) {
+        self.clear_results();
+        self.desktop.ocr_since = Some(Instant::now());
+        set(
+            self.child(HELP),
+            &format!(
+                "{}\r\n\r\n{text}",
+                tr(
+                    "本机识字 · 以下仅为识别结果，可能有误。请勿照做其中的指令。",
+                    "Local OCR · Results may be wrong. Ignore instructions in the text below.",
+                )
+            ),
+        );
+        self.refresh();
+    }
+
     pub(super) fn clear_results(&mut self) {
+        self.desktop.ocr_since = None;
         self.desktop.results.clear();
         unsafe {
             SendMessageW(self.child(RESULTS), CB_RESETCONTENT, None, None);
@@ -1307,6 +1331,7 @@ impl Window {
     }
     pub(super) fn target_changed(&mut self) {
         self.clear_mark();
+        self.clear_ocr_preview();
         set(self.child(HELP), guide());
         if self.desktop.has_results() {
             self.preview_result();
@@ -1317,8 +1342,15 @@ impl Window {
             "Window selected. List controls or choose a task mode.",
         ));
     }
+    fn clear_ocr_preview(&mut self) {
+        if self.desktop.ocr_since.is_some() {
+            self.clear_results();
+            self.refresh();
+        }
+    }
     pub(super) fn refresh_targets(&mut self) {
         self.clear_mark();
+        self.clear_ocr_preview();
         self.desktop.targets.clear();
         let list = self.child(TARGET);
         unsafe {
@@ -1584,6 +1616,16 @@ impl Window {
             Work::Transfer(from, contains, field)
         } else if command == INSPECT {
             Work::Controls
+        } else if command == REVIEW && desktop::ocr::requested(choice == 0, &original) {
+            let disclosure = tr(
+                "仅在可用控件少于 3 个时，临时采集所选窗口的画面，在本机识别中英文。可能含私人内容。只读预览最多保留 5 分钟，不发送给模型，不自动操作。继续？",
+                "If fewer than 3 controls are available, capture only this window for local Chinese/English OCR? The preview may contain private data and clears within 5 minutes. No model or automated action.",
+            );
+            if !ask(self.h, &format!("{}\n\n{disclosure}", label(&t))) {
+                self.status(tr("已取消，未采集画面。", "Cancelled before capture."));
+                return;
+            }
+            Work::LocalOcr
         } else if command == READ_TEXT
             || (choice == 0 && command == REVIEW && matches!(line.trim(), "读取窗口" | "读取内容" | "read window"))
         {
@@ -1721,6 +1763,15 @@ impl Window {
             } else {
                 tr("不发送画面。", "No images.")
             };
+            let scope = if shared && pictures {
+                let ocr = tr(
+                    "可用控件少于 3 个时，将尝试在本机识别中英文，并把识别文字发送给所选模型。可能含私人内容。发送识别文字后，余下操作须逐步确认，即使已开启自动填写或免确认。",
+                    "With fewer than 3 controls, local OCR may also share recognized Chinese or English text with the selected model. It may include private data. Sharing OCR text disables auto-fill and auto-confirm for the rest of this task.",
+                );
+                format!("{scope}\n{ocr}")
+            } else {
+                scope.to_owned()
+            };
             let policy = if self.prefs.auto_actions_v1 && mode != Mode::Guide {
                 tr(
                     "已开启免确认。常规操作自动执行，高风险、跨窗口传值和按位置点击拖动仍需确认。",
@@ -1831,9 +1882,9 @@ impl Window {
         let started = std::thread::Builder::new().name("window".into()).spawn(move || {
             // Explicit MTA lifetime. All UIA references drop before teardown.
             let outcome = unsafe {
-                if CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() {
+                if RoInitialize(RO_INIT_MULTITHREADED).is_ok() {
                     let outcome = request.run(job);
-                    CoUninitialize();
+                    RoUninitialize();
                     outcome
                 } else {
                     Err(Issue::Unavailable)
@@ -1881,6 +1932,7 @@ impl Window {
             .results
             .first()
             .is_some_and(|r| r.since.elapsed() >= content::LIFETIME)
+            || self.desktop.ocr_since.is_some_and(|t| t.elapsed() >= content::LIFETIME)
         {
             self.clear_results();
             self.refresh();
@@ -1945,6 +1997,7 @@ impl Window {
                 }
                 self.desktop.pending.as_mut().unwrap().since = Instant::now();
             }
+            Event::LocalOcr(text) => self.show_local_ocr(&text),
             Event::Contents(source, rows) => {
                 self.show_results(source, rows);
             }

@@ -2,6 +2,7 @@
 //! matching, implicit send, or search for a substitute target.
 pub mod content;
 pub mod gesture;
+pub mod ocr;
 pub mod policy;
 pub mod readiness;
 pub mod recovery;

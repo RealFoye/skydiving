@@ -335,6 +335,8 @@ def _element_line(verb: str, verb_raw: str, verb_word: str, rest: str, raw: str,
     el = elements.get(n)
     if not isinstance(el, dict):
         return bad(f"no element #{n} in the table")
+    if str(el.get("role", "")).casefold() == "ocrtext":
+        return bad(f"element #{n} is a read-only OCR observation, not a control")
     if kind not in {"el_focus", "el_point"} and el.get("enabled") is False:
         return bad(f"element #{n} is disabled")
     args: dict[str, Any] = {"el": n, "element": el, "table": getattr(elements, "table", None)}

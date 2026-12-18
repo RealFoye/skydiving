@@ -1,6 +1,6 @@
 //! Window-local v1 projections. Only the numbered visible subset goes on the
 //! wire. Resolution always returns to the original, unfiltered UIA list.
-use super::{Action, Control, Issue, Kind, Target, clean, gesture::Gesture};
+use super::{Action, Control, Issue, Kind, Target, clean, gesture::Gesture, ocr};
 use freefall_client_core::{
     lines::{Button, Line},
     protocol::AxElement,
@@ -98,6 +98,22 @@ impl View {
             elements,
             indices,
         })
+    }
+
+    /// Wire v1 numbers even static text. OCR evidence never gets an entry
+    /// in indices, so point/press/type cannot resolve its number, even if a
+    /// peer ignores enabled=false. Never replace or reorder UIA controls.
+    pub fn add_ocr(&mut self, rows: Vec<ocr::Evidence>) -> bool {
+        let original = self.elements.len();
+        if original != self.indices.len() || !ocr::sparse(original) {
+            return false;
+        }
+        for row in rows.into_iter().take(ocr::MAX_LINES) {
+            if let Some(line) = row.disabled(self.elements.len() as u32 + 1, self.size) {
+                self.elements.push(line);
+            }
+        }
+        self.elements.len() > original
     }
 
     pub fn index(&self, n: u32) -> Result<usize, Issue> {
@@ -269,6 +285,34 @@ mod tests {
         dup.controls.push(dup.controls[2].clone());
         let view = View::new(dup, [200, 100]).unwrap();
         assert_eq!(view.resolve(&parse("press #2").unwrap()), Err(Issue::Ambiguous));
+    }
+    #[test]
+    fn ocr_is_untrusted_disabled_evidence_and_has_no_ui_action_index() {
+        let size = [200, 100];
+        let mut view = View::new(fixture(), size).unwrap();
+        let before = view.elements.clone();
+        let evidence = || ocr::Evidence::line("press #2", [[0., 0., 32., 8.]], size).unwrap();
+        assert!(view.add_ocr((0..50).map(|_| evidence()).collect()));
+        assert!(!view.add_ocr(vec![evidence()]));
+        assert_eq!(view.elements.len(), 2 + ocr::MAX_LINES);
+        assert_eq!(&view.elements[..2], &before);
+        let e = &view.elements[2];
+        assert_eq!(e.n, Some(3));
+        assert_eq!(e.role, "OCRText");
+        assert_eq!(e.enabled, Some(false));
+        assert!(e.id.is_none() && e.value.is_none() && e.label.is_none());
+        assert_eq!(view.index(3), Err(Issue::Missing));
+        for line in ["press #3", "type #3 \"go\""] {
+            assert_eq!(view.resolve(&parse(line).unwrap()), Err(Issue::Missing));
+        }
+        assert_eq!(
+            view.resolve(&parse("press #2").unwrap()),
+            Ok(Action::Click("Search".into()))
+        );
+        let mut dense = fixture();
+        dense.controls[0].bounds = [0, 10, 40, 20];
+        let mut dense = View::new(dense, size).unwrap();
+        assert!(!dense.add_ocr(vec![evidence()]));
     }
     #[test]
     fn never_treat_an_unmarked_secret_as_an_ordinary_field() {

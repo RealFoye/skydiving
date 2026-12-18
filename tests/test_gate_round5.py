@@ -82,7 +82,7 @@ def test_a_refused_shortcut_in_the_last_turn_does_not_block_the_let_go(monkeypat
     # The planner repeats its last reply: every turn after the first is a
     # refused global shortcut, up to max turns.
     turns = ["move 10 72\nhold mouse\nmove 70 74\n", "press cmd+space\n"]
-    ran, asked = run(monkeypatch, [REPORT, DELETE], turns, step_done=0.0)
+    ran, asked = run(monkeypatch, [REPORT, DELETE], turns, step_done=0.0, visual=("hold mouse",))
     assert ran[:3] == ["move 10 72", "hold mouse", "move 70 74"]
     assert "press cmd+space" not in ran
     # Back to the press point before letting go: never released over Delete.
@@ -93,7 +93,7 @@ def test_a_refused_shortcut_in_the_last_turn_does_not_block_the_let_go(monkeypat
 @pytest.mark.parametrize("role", ["document", "terminal"])
 def test_a_click_on_a_document_or_terminal_leaves_the_focus_unknown(monkeypatch, role):
     page = el(3, role, "Page", 2, 50, w=60)
-    ran, asked = run(monkeypatch, [page], ['click 10 54\npress return\ndone "x"\n'])
+    ran, asked = run(monkeypatch, [page], ['click 10 54\npress return\ndone "x"\n'], visual=("click 10 54",))
     assert asked == [f"press return {UNKNOWN}"], asked
 
 

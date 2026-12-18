@@ -102,23 +102,23 @@ struct SettingsView: View {
             if on { askAutomatic = true } else { state.setAutomaticActions(false) }
         })) {
             VStack(alignment: .leading, spacing: 4) {
-                Text(tr("免确认执行", "Run without confirmations")).font(.headline)
+                Text(tr("减少低风险询问", "Fewer low-risk prompts")).font(.headline)
                 Text(state.confirmRisky
                      ? (state.canChangeConfirmation
-                        ? tr("默认关闭。开启后，发送、删除、付款等风险操作不再逐次询问。", "Off by default. When enabled, sending, deleting and paying may run without asking.")
+                        ? tr("默认关闭。仅减少普通输入框的询问。发送、删除、付款和按坐标操作仍需确认。", "Off by default. Reduce prompts in ordinary fields. Sending, deleting, paying and pointer actions still require approval.")
                         : tr("请先结束当前任务或录音。", "Finish the current task or recording first."))
-                     : tr("已开启，可能直接发送消息、删除内容或付款。随时关闭可恢复询问。", "On. Messages, deletions and payments may happen immediately. Turn off to restore prompts."))
+                     : tr("已开启。高风险操作、跨窗口传值和按坐标操作仍需确认。", "On. High-risk actions, transfers between windows and pointer actions still require approval."))
                     .font(T.callout).foregroundStyle(state.confirmRisky ? OB.ink2 : P.cutaway).fixedSize(horizontal: false, vertical: true)
             }
         }
         .disabled(state.confirmRisky && !state.canChangeConfirmation)
-        .alert(tr("允许免确认执行？", "Run without confirmations?"), isPresented: $askAutomatic) {
+        .alert(tr("减少低风险询问？", "Reduce low-risk prompts?"), isPresented: $askAutomatic) {
             Button(tr("取消", "Cancel"), role: .cancel) {}
             Button(tr("了解风险，开启", "Accept risk and enable"), role: .destructive) {
                 state.setAutomaticActions(true, acknowledged: true)
             }
         } message: {
-            Text(tr("语音可能听错，模型也可能选错人。发送消息、删除文件、购买和付款可能立即发生且无法撤销。此设置会保留到你主动关闭。系统授权、目标核对、禁止操作和紧急停止仍有效。", "Speech and model errors can cause irreversible messages, deletions, purchases or payments. This stays on until you turn it off. macOS permissions, target checks, blocked actions and emergency stop still apply."))
+            Text(tr("识别或选错输入框会填入错误内容。此设置会保留到你主动关闭。风险确认、目标核对与紧急停止始终有效。", "Mistakes can put text in the wrong field. This stays on until you turn it off. Protected actions still require approval. Target checks and emergency stop stay on."))
         }
     }
 

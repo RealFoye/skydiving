@@ -96,8 +96,16 @@ def test_refusal_gets_a_retry_even_if_early_step_done_would_pass(monkeypatch, fi
     planner(monkeypatch, [first, ['open "Safari"', 'done "opened Safari"']], seen)
     monkeypatch.setattr("freefall.server.session.get_decider", lambda *_: FakeDecider({"step_done": 0.95}))
 
-    async def request(key, kind, timeout, *, cmds):
+    approvals = []
+
+    async def request(key, kind, timeout, *, cmds=None, **kw):
+        if kind == "confirm.request":
+            assert kw["summary"] == "click 10 10"
+            approvals.append(kw["cmd_id"])
+            return True
         line = cmds[0]["line"]
+        if line == "click 10 10":
+            assert approvals == [cmds[0]["cmd_id"]]
         lines.append(line)
         return {"ok": False, "error": "open_not_found"} if line == 'open "Missing"' else {"ok": True}
 

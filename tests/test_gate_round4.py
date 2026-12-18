@@ -60,7 +60,7 @@ SCRIPT_HELD = "move 10 72\nhold mouse\nmove 70 74\n"
     ],
 )
 def test_a_run_ending_with_the_mouse_held_lets_go_where_it_went_down(monkeypatch, script, step_done):
-    ran, asked = run(monkeypatch, [REPORT, DELETE], script, step_done=step_done)
+    ran, asked = run(monkeypatch, [REPORT, DELETE], script, step_done=step_done, visual=("hold mouse",))
     ran = [x for x in ran if not x.startswith("done ")]
     assert ran[:3] == ["move 10 72", "hold mouse", "move 70 74"]
     # Back to the press point before letting go: never released over Delete.
@@ -72,7 +72,7 @@ def test_a_repeat_guarded_run_still_lets_go_where_the_mouse_went_down(monkeypatc
     # #86's repeat guard skips the third copy of a turn and ends the run as
     # stuck; it skips only MUTATING verbs, so the let-go lines still run.
     turns = [SCRIPT_HELD] + ["press a\n"] * 3
-    ran, asked = run(monkeypatch, [REPORT, DELETE], turns, step_done=0.0)
+    ran, asked = run(monkeypatch, [REPORT, DELETE], turns, step_done=0.0, visual=("hold mouse",))
     assert ran[:3] == ["move 10 72", "hold mouse", "move 70 74"]
     assert asked == [] and ran.count("press a") == 2, (asked, ran)  # the third copy was skipped
     assert ran[-2:] == ["move 10 72", "release mouse"], ran
@@ -80,7 +80,7 @@ def test_a_repeat_guarded_run_still_lets_go_where_the_mouse_went_down(monkeypatc
 
 
 def test_a_run_that_released_the_mouse_itself_sends_nothing_more(monkeypatch):
-    ran, asked = run(monkeypatch, [REPORT, DELETE], ['move 10 72\nhold mouse\nmove 20 72\nrelease mouse\ndone "x"\n'])
+    ran, asked = run(monkeypatch, [REPORT, DELETE], ['move 10 72\nhold mouse\nmove 20 72\nrelease mouse\ndone "x"\n'], visual=("hold mouse",))
     assert [x for x in ran if not x.startswith("done ")] == ["move 10 72", "hold mouse", "move 20 72", "release mouse"]
 
 
@@ -102,7 +102,7 @@ def test_a_report_naming_no_command_yet_counts(monkeypatch):
 @pytest.mark.parametrize("role", ["field", "combobox"])
 def test_a_click_on_a_rust_text_field_names_the_focus(monkeypatch, role):
     name = el(3, role, "Name", 2, 50, w=60)
-    ran, asked = run(monkeypatch, [name], ['click 10 54\ntype "Bob Smith"\npress return\ndone "x"\n'])
+    ran, asked = run(monkeypatch, [name], ['click 10 54\ntype "Bob Smith"\npress return\ndone "x"\n'], visual=("click 10 54",))
     assert asked == [] and "press return" in ran and 'type "Bob Smith"' in ran
 
 

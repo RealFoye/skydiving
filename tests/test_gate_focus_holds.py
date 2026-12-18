@@ -29,6 +29,7 @@ from freefall.safety.gate import SafetyGate
 from brain_host import as_brain_host
 from test_elements import client, payload
 from test_server import send
+from visual_approval import VisualApproval
 
 LOW = 0.1 * 4
 
@@ -57,6 +58,7 @@ async def replay(
     decider_fails=False,
     fail_after_refusal=False,
     platform="macos",
+    visual=(),
 ):
     """Run `task` with the fake planner writing `script`. Risk questions score
     0.1, or the decider raises (`decider_fails`) so the offline check
@@ -64,7 +66,7 @@ async def replay(
     with `focus_late`, right after the first command ran). With
     `fail_after_refusal`, every line after a refused confirmation comes back
     ok=false. Returns (lines run, confirmations,
-    planner); every confirmation is refused."""
+    planner); only explicitly listed visual actions are approved."""
     monkeypatch.setenv("FREEFALL_FAKE_ANSWERS", json.dumps({"risk": LOW, "step_done": 1.0}))
     if decider_fails:
 
@@ -79,6 +81,7 @@ async def replay(
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
     ran, asked = [], []
     state = dict(held=[], frontmost_app="FixtureApp", pointer=dict(x=1, y=1))
+    review = VisualApproval(*visual)
     as_brain_host(monkeypatch, platform)
     async with client(decider="fake", platform=platform) as (ws, s):
         if elements:
@@ -93,6 +96,7 @@ async def replay(
                 kind, data = event["type"], event["data"]
                 if kind == "computer.commands":
                     for c in data["cmds"]:
+                        review.validate(c)
                         ran.append(c["line"])
                         ok = not (fail_after_refusal and asked)
                         await send(
@@ -103,9 +107,12 @@ async def replay(
                         if focus_late and len(ran) == 1:
                             await send(ws, "client.state", **state, ax_focus=focus)
                 elif kind == "confirm.request":
-                    asked.append(data["summary"])
-                    await send(ws, "confirm.reply", confirm_id=data["confirm_id"], approved=False)
+                    consent = review.approve(data)
+                    if not consent:
+                        asked.append(data["summary"])
+                    await send(ws, "confirm.reply", confirm_id=data["confirm_id"], approved=consent)
                 elif kind == "task.updated" and data.get("state") in ("done", "failed", "stopped", "cancelled"):
+                    review.finish()
                     return ran, asked, planner
 
 
@@ -196,6 +203,7 @@ def test_return_after_a_click_off_the_table_asks(monkeypatch):
         monkeypatch,
         [SEARCH],
         'click 120 90\npress return\ndone "ok"\n',
+        visual=("click 120 90",),
         focus=dict(role="AXSearchField", title="Search"),
     )
     assert asked == ["press return (the focused element is unknown)"]
@@ -208,6 +216,7 @@ def test_a_report_from_before_the_focus_moved_does_not_count(monkeypatch):
         monkeypatch,
         [SEARCH],
         'click 120 90\nwait 10\npress return\ndone "ok"\n',
+        visual=("click 120 90",),
         focus=dict(role="AXSearchField", title="Search"),
         focus_late=True,
     )
@@ -228,7 +237,7 @@ def test_return_after_typing_into_a_field_runs(monkeypatch):
 
 
 def test_return_after_clicking_a_text_field_runs(monkeypatch):
-    ran, asked, _ = run(monkeypatch, [SEARCH], 'click 10 54\ntype "Jev"\npress return\ndone "ok"\n')
+    ran, asked, _ = run(monkeypatch, [SEARCH], 'click 10 54\ntype "Jev"\npress return\ndone "ok"\n', visual=("click 10 54",))
     assert asked == [] and "press return" in ran
 
 
@@ -240,7 +249,7 @@ def test_hold_mouse_with_no_known_point_is_refused(monkeypatch):
 
 def test_a_refused_release_keeps_the_button_down_if_the_move_back_fails(monkeypatch):
     script = 'move 10 72\nhold mouse\nmove 70 74\nrelease mouse\ndone "deleted"\n'
-    ran, asked, _ = run(monkeypatch, [REPORT, DELETE], script, fail_after_refusal=True)
+    ran, asked, _ = run(monkeypatch, [REPORT, DELETE], script, fail_after_refusal=True, visual=("hold mouse",))
     # The move back is sent but fails, so no release is sent over Delete.
     assert asked == ['release mouse (button "Delete selected") (held: mouse)']
     assert ran == ["move 10 72", "hold mouse", "move 70 74", "move 10 72"]

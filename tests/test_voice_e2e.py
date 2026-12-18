@@ -132,6 +132,7 @@ def test_not_stop_words(text):
 class Client:
     def __init__(self, ws):
         self.ws, self.events, self.lines = ws, [], []
+        self.approved_click = None
         self.hold = asyncio.Event()
         self.hold.set()
         self.reader = asyncio.create_task(self.read())
@@ -144,7 +145,16 @@ class Client:
             if isinstance(raw, str):
                 ev = json.loads(raw)
                 self.events.append(ev)
+                if ev["type"] == "confirm.request":
+                    data = ev["data"]
+                    assert data["summary"] == FIRST and self.approved_click is None
+                    self.approved_click = data["cmd_id"]
+                    await self.send("confirm.reply", confirm_id=data["confirm_id"], approved=True)
                 if ev["type"] == "computer.commands":
+                    for cmd in ev["data"]["cmds"]:
+                        if cmd["line"] == FIRST:
+                            assert cmd["cmd_id"] == self.approved_click
+                            self.approved_click = None
                     asyncio.create_task(self.ack(ev["data"]["cmds"]))
 
     async def ack(self, cmds):
@@ -251,6 +261,7 @@ def test_spoken_request_reaches_the_planner_and_the_fixture(lang, offline, whisp
         assert c.of("task.updated")[0]["title"] == RECORDED[f"{lang}_open_type"]
         assert c.of("task.updated")[0]["origin"] == "user"
         assert planner.calls[0]["messages"][1].content.startswith(f"Task: {RECORDED[f'{lang}_open_type']}")
+        assert [q["summary"] for q in c.of("confirm.request")] == [FIRST]
         assert c.lines == [FIRST, 'type "hello"', 'say "I typed hello"', 'done "typed hello"']
         assert [s["text"] for s in c.of("say")] == ["I typed hello"]
         assert c.of("error") == []

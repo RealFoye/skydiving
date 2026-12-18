@@ -18,6 +18,7 @@ from freefall.providers.fake import FakeProvider
 from test_elements import client, payload
 from test_gate_round3 import DELETE, LOW, REPORT
 from test_server import send
+from visual_approval import VisualApproval
 
 DRAG = ["move 10 72", "hold mouse", "move 70 74"]  # from Report 01 onto Delete selected
 
@@ -36,14 +37,20 @@ async def _recv(ws, wait):
 async def _drive(ws, ran, until, ack):
     """Answer the client's side: run (record) each command, acknowledge it
     unless `ack(line, ran)` says no, until `until()`, then drain."""
+    review = VisualApproval("hold mouse")
     async with asyncio.timeout(10):
         while not until():
             event = await _recv(ws, 0.1)
+            if event and event["type"] == "confirm.request":
+                data = event["data"]
+                await send(ws, "confirm.reply", confirm_id=data["confirm_id"], approved=review.approve(data))
             if event and event["type"] == "computer.commands":
                 for c in event["data"]["cmds"]:
+                    review.validate(c)
                     ran.append(c["line"])
                     if ack(c["line"], ran):
                         await send(ws, "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, ok=True)])
+        review.finish()
         while event := await _recv(ws, 0.3):
             if event["type"] == "computer.commands":
                 ran.extend(c["line"] for c in event["data"]["cmds"])

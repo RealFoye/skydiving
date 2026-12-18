@@ -256,6 +256,7 @@ async def run_workflow(session, brain, task, provider_for_step, action_brain, *,
         operator.cfg.max_turns = remaining
         operator.cfg.native_pen = mode == "drive" and native_drawing(step.text)
         operator.gate.delivery = brain.gate.delivery
+        operator.gate.has_upstream_data = bool(inputs)
         if operator.gate.delivery:
             operator.gate.delivery.begin_step(step.text, inputs)
         operator.cfg.early_done_threshold = None  # require an explicit result for later steps

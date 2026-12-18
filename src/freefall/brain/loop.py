@@ -837,7 +837,13 @@ class Brain:
             self.print(f"  {cmd.raw}: AX focus failed, checking it the normal way")
             self._log("fast_path_fallback", line=cmd.raw)
             context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
-            verdict = await self.gate.finalize(cmd, await self.gate.assess(cmd, frame, context, allow_fast=False))
+            fallback = await self.gate.assess(cmd, frame, context, allow_fast=False)
+            if self.gate.live and fallback.action != "deny":
+                # The second attempt may click the centre of the control.
+                # The original semantic approval never authorizes pointer input.
+                fallback = Verdict("confirm", "visual fallback", fallback.risk, fallback.decision_ms,
+                                   fallback.backend)
+            verdict = await self.gate.finalize(cmd, fallback)
             timing.extra["verdict"] = verdict.action
             timing.extra["risk_backend"] = verdict.backend
             if verdict.risk is not None:

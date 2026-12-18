@@ -82,7 +82,7 @@ struct FloatingBar: View {
         case nil: break
         }
         if state.effectiveMode == .dryRun { return tr("演练 · 不执行", "Preview only") }
-        return state.effectiveMode.title + (state.confirmRisky ? "" : tr(" · 免确认", " · Auto"))
+        return state.effectiveMode.title + (state.confirmRisky ? "" : tr(" · 减少询问", " · Fewer prompts"))
     }
 
     var body: some View {

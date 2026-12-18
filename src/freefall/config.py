@@ -200,9 +200,8 @@ class Config:
     # skips the decider call; pixel lines never do (docs/safety.md layer 4).
     # False: every mutating command waits for the decider.
     risk_fast_path: bool = True
-    # Ask before irreversible, high-risk actions (send, delete, pay,
-    # credentials). False: never ask; deny rules still apply. A client can
-    # turn it off per session (session.create `confirmations: false`).
+    # Optional cautions on low-risk named controls. False never waives
+    # explicit approval for protected operations or changes deny rules.
     confirmations: bool = True
 
     # pointer lane: the planner writes `point "Click the Apply button"` and a

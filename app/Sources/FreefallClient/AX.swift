@@ -12,6 +12,10 @@ public struct AXNode: CustomStringConvertible {
     public static var systemWide: AXNode { AXNode(AXUIElementCreateSystemWide()) }
 
     public func attr(_ name: String) -> CFTypeRef? {
+        // Check at the point of access too. A live field can change its
+        // subrole after enumeration. Role/subrole reads do not recurse.
+        if (name == kAXValueAttribute || name == kAXSelectedTextAttribute || name == kAXSelectedTextRangeAttribute),
+           isSecure { return nil }
         var value: CFTypeRef?
         let err = AXUIElementCopyAttributeValue(element, name as CFString, &value)
         return err == .success ? value : nil
@@ -98,12 +102,12 @@ public struct AXNode: CustomStringConvertible {
 
     @discardableResult
     public func perform(_ action: String) -> Bool {
-        AXUIElementPerformAction(element, action as CFString) == .success
+        !isSecure && AXUIElementPerformAction(element, action as CFString) == .success
     }
 
     @discardableResult
     public func set(_ name: String, _ value: CFTypeRef) -> Bool {
-        AXUIElementSetAttributeValue(element, name as CFString, value) == .success
+        !isSecure && AXUIElementSetAttributeValue(element, name as CFString, value) == .success
     }
 
     /// Hit test. On an application element the app itself answers, so this

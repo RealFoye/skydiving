@@ -23,6 +23,10 @@ from freefall.server.session import Session
 from freefall.types import Frame
 
 
+async def approve_stall_fixture(cmd, verdict):
+    return cmd.verb == "click" and verdict.reason == "visual pointer action"
+
+
 def test_chinese_high_risk_keywords_match_windows_policy_without_false_positives():
     for label in ("群发通知", "清空聊天记录", "立即清空", "注销账号", "卸载程序", "格式化磁盘", "账户充值", "退出登录", "推送消息"):
         assert risky(label), label
@@ -45,7 +49,7 @@ def test_visual_stall_guard_stops_oscillating_actions_when_screen_never_changes(
     ]
     provider = FakeProvider(script=scripts)
     decider = FakeDecider({"risk": 0, "step_done": 0.1})
-    gate = SafetyGate(decider, live=True, confirmations=True, platform="macos")
+    gate = SafetyGate(decider, live=True, confirm=approve_stall_fixture, confirmations=True, platform="macos")
     brain = Brain(
         provider=provider,
         decider=decider,
@@ -85,7 +89,7 @@ def test_visual_stall_guard_resets_when_screen_changes(monkeypatch):
     ]
     provider = FakeProvider(script=scripts)
     decider = FakeDecider({"risk": 0, "step_done": 0.9})
-    gate = SafetyGate(decider, live=True, confirmations=True, platform="macos")
+    gate = SafetyGate(decider, live=True, confirm=approve_stall_fixture, confirmations=True, platform="macos")
     executor = Executor(DryRunBackend(), clock)
     orig_exec = executor.execute
     counter = [0]
@@ -214,7 +218,7 @@ def test_settle_does_not_rewait_stale_dispatch_on_non_mutating_turns(monkeypatch
     ring.push(Frame(b"\xff\xd8same", 640, 400, clock.now()))
     provider = FakeProvider(script=["click 100 100\n", "not a valid command line\n", "still prose only\n"])
     decider = FakeDecider({"risk": 0, "step_done": 0.1})
-    gate = SafetyGate(decider, live=True, confirmations=True, platform="macos")
+    gate = SafetyGate(decider, live=True, confirm=approve_stall_fixture, confirmations=True, platform="macos")
     brain = Brain(
         provider=provider,
         decider=decider,
@@ -277,7 +281,7 @@ def test_stall_guard_resets_when_screen_moves_during_wait_turn_and_covers_native
     ]
     provider = FakeProvider(script=scripts)
     decider = FakeDecider({"risk": 0, "step_done": 0.9})
-    gate = SafetyGate(decider, live=True, confirmations=True, platform="macos")
+    gate = SafetyGate(decider, live=True, confirm=approve_stall_fixture, confirmations=True, platform="macos")
     executor = Executor(DryRunBackend(), clock)
     orig_exec = executor.execute
 
@@ -324,7 +328,7 @@ def test_stall_guard_resets_when_screen_moves_during_wait_turn_and_covers_native
         decider=FakeDecider({"risk": 0, "step_done": 0.1}),
         ring=ring2,
         executor=Executor(DryRunBackend(), clock),
-        gate=SafetyGate(FakeDecider({"risk": 0, "step_done": 0.1}), live=True, confirmations=True, platform="macos"),
+        gate=SafetyGate(FakeDecider({"risk": 0, "step_done": 0.1}), live=True, confirm=approve_stall_fixture, confirmations=True, platform="macos"),
         clock=clock,
         config=BrainConfig(
             dry_run=False,

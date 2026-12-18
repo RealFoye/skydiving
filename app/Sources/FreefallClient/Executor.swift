@@ -202,6 +202,23 @@ public final class Executor {
         let cursor: CGPoint? = cmd.point.flatMap { p in
             mapping.map { m in let g = m.toGlobal(Double(p.x), Double(p.y)); return CGPoint(x: g.x, y: g.y) }
         }
+        // Never fall through from a protected AX field to keyboard events.
+        // Releases remain available even if focus changed mid-gesture.
+        if mode != .dryRun {
+            switch cmd {
+            case .type, .press, .hold:
+                let pid = mode == .drive ? frontmostPID() : targetPID(at: nil)
+                if let pid, AXNode.application(pid: pid).focused?.isSecure == true {
+                    return Self.protectedInput
+                }
+            case .holdMouse, .click, .double, .drag, .inspect, .pointAt:
+                if let point = cursor ?? lastPoint, let pid = targetPID(at: point),
+                   AXNode.application(pid: pid).elementOrDeepest(at: point)?.isSecure == true {
+                    return Self.protectedInput
+                }
+            default: break
+            }
+        }
         if cmd.isShow {  // points and ink: the overlay draws them, in every mode
             return ExecOutcome(ok: true, via: "overlay", postedAt: clock.now(), cursor: cursor)
         }
@@ -338,6 +355,7 @@ public final class Executor {
         var node: AXNode? = hit
         for _ in 0..<4 {
             guard let n = node else { break }
+            guard !n.isSecure else { return Self.protectedInput }
             if n.isText {
                 let t = clock.now()
                 guard n.set(kAXFocusedAttribute, kCFBooleanTrue) else { return nil }
@@ -348,7 +366,7 @@ public final class Executor {
             }
             if AXNode.pressRoles.contains(n.role), n.actions.contains(kAXPressAction) {
                 let t = clock.now()
-                guard n.perform(kAXPressAction) else { return nil }
+                guard n.perform(kAXPressAction) else { return Self.uncertainAction }
                 return ExecOutcome(ok: true, via: "ax-press", postedAt: t, observed: n.summary, planned: planned, cursor: cursor)
             }
             node = n.parent
@@ -498,35 +516,44 @@ public final class Executor {
     }
 
     func axType(_ text: String, field: AXTextField, planned: [OSEvent]) -> ExecOutcome? {
+        guard !field.isSecure else { return Self.protectedInput }
         guard !text.isEmpty else { return nil }
-        let before = field.isSecure ? "" : (field.readValue() ?? "")
+        let before = field.readValue() ?? ""
         let t = clock.now()
         // 1) Replace the selection (inserts at the caret, like typing).
-        if field.isSettable(kAXSelectedTextAttribute), field.set(kAXSelectedTextAttribute, text) {
-            if field.isSecure {
-                return ExecOutcome(ok: true, via: "ax-insert", postedAt: t, observed: field.summary(), planned: planned)
-            }
+        if field.isSettable(kAXSelectedTextAttribute) {
+            guard field.set(kAXSelectedTextAttribute, text) else { return Self.uncertainAction }
             if let after = waitForAXInsert(text, before: before, field: field, requireCountIncrease: false) {
                 var obs = field.summary()
                 obs["value"] = after
                 return ExecOutcome(ok: true, via: "ax-insert", postedAt: t, observed: obs, planned: planned)
             }
+            // An AX timeout is ambiguous. Do not append a second copy via
+            // AXValue or key events even if the first change is still pending.
+            return Self.uncertainAction
         }
         // 2) Set the whole value. Empty Chromium/Electron `contenteditable`
         // fields report `"\n"` as their empty-block sentinel; drop it so we do
         // not prepend a stray leading newline/space before the dictated text.
         let nextValue = (before == "\n" || before == "\r\n") && !text.hasPrefix("\n") ? text : before + text
-        if field.isSettable(kAXValueAttribute), field.set(kAXValueAttribute, nextValue) {
-            if field.isSecure {
-                return ExecOutcome(ok: true, via: "ax-value", postedAt: clock.now(), observed: field.summary(), planned: planned)
-            }
+        if field.isSettable(kAXValueAttribute) {
+            guard field.set(kAXValueAttribute, nextValue) else { return Self.uncertainAction }
             if let after = waitForAXInsert(text, before: before, field: field, requireCountIncrease: true) {
                 var obs = field.summary()
                 obs["value"] = after
                 return ExecOutcome(ok: true, via: "ax-value", postedAt: clock.now(), observed: obs, planned: planned)
             }
+            return Self.uncertainAction
         }
         return nil
+    }
+
+    static var protectedInput: ExecOutcome {
+        ExecOutcome(ok: false, error: "protected_input", via: "none")
+    }
+
+    static var uncertainAction: ExecOutcome {
+        ExecOutcome(ok: false, error: "action_unverified", via: "ax")
     }
 
     /// Return confirms and Escape cancels the focused element when it supports it.
@@ -540,7 +567,8 @@ public final class Executor {
         }
         guard f.actions.contains(action) else { return nil }
         let t = clock.now()
-        guard f.perform(action) else { return nil }
+        guard !f.isSecure else { return Self.protectedInput }
+        guard f.perform(action) else { return Self.uncertainAction }
         return ExecOutcome(ok: true, via: "ax-confirm", postedAt: t, observed: f.summary, planned: planned)
     }
 
@@ -689,6 +717,7 @@ public final class Executor {
         if mode == .guide && !cmd.isGuideSafe { return fail(Self.guideRefusal) }
         guard let name = targetApp, let pid = Apps.find(name)?.processIdentifier else { return fail("no_target_app") }
         guard expected.pid == pid, node.pid == pid else { return fail("off_target_element") }
+        guard !node.isSecure else { return Self.protectedInput }
         let now = ElementReader.snapshot(node)
         if let why = ElementCheck.changed(expected, now) { return fail("stale_target", why) }
         guard let now else { return fail("stale_target", "element gone") }
@@ -732,7 +761,8 @@ public final class Executor {
         case .pressElement:
             if node.isText {
                 if focus() { return ExecOutcome(ok: true, via: "ax-focus", postedAt: t, observed: node.summary, cursor: center) }
-            } else if node.actions.contains(kAXPressAction), node.perform(kAXPressAction) {
+            } else if node.actions.contains(kAXPressAction) {
+                guard node.perform(kAXPressAction) else { return Self.uncertainAction }
                 return ExecOutcome(ok: true, via: "ax-press", postedAt: t, observed: node.summary, cursor: center)
             }
             return atCenter(.click(x: 0, y: 0, button: .left, count: 1))

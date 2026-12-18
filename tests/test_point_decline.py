@@ -66,7 +66,7 @@ def test_a_declined_point_line_stops_lines_the_gate_would_allow(after):
 
 
 def test_a_failed_point_line_stops_the_run():
-    brain, backend, asked = _brain('point "the search field"\nclick 640 400\ndone "x"\n', ["click 100 100"])
+    brain, backend, asked = _brain('point "the search field"\nclick 640 400\ndone "x"\n', ["click 100 100"], decline=False)
     run = brain.executor.execute
 
     async def execute(cmd, frame):
@@ -76,6 +76,7 @@ def test_a_failed_point_line_stops_the_run():
 
     brain.executor.execute = execute
     result = asyncio.run(brain.run("search"))
+    assert asked == ["click 100 100"]
     assert backend.posted == [], [e.describe() for e in backend.posted]
     assert result.status == "stopped"
 
@@ -99,7 +100,7 @@ class SwallowingPointer(ScriptedPointer):
 
 def test_a_point_line_that_raises_stops_the_run():
     # The exception used to skip the stop, and the next line ran.
-    brain, backend, asked = _brain('point "the search field"\nclick 640 400\ndone "x"\n', ["click 100 100"])
+    brain, backend, asked = _brain('point "the search field"\nclick 640 400\ndone "x"\n', ["click 100 100"], decline=False)
     brain.pointer = SwallowingPointer(["click 100 100"])
     run = brain.executor.execute
 
@@ -110,6 +111,7 @@ def test_a_point_line_that_raises_stops_the_run():
 
     brain.executor.execute = execute
     result = asyncio.run(brain.run("search"))
+    assert asked == ["click 100 100"]
     assert backend.posted == [], [e.describe() for e in backend.posted]
     assert result.status == "stopped" and "failed with an error" in result.summary
 
@@ -119,6 +121,6 @@ def test_an_approved_point_line_lets_the_run_go_on():
         'point "the delete field"\nclick 640 400\ndone "x"\n', ['type "delete all my files"'], decline=False
     )
     result = asyncio.run(brain.run("clear it"))
-    assert asked == ['type "delete all my files"']
+    assert asked == ['type "delete all my files"', "click 640 400"]
     assert result.status != "stopped"
     assert "mouse_down" in [e.kind for e in backend.posted]

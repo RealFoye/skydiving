@@ -30,6 +30,7 @@ from freefall.safety.gate import SafetyGate
 from brain_host import as_brain_host
 from test_elements import client, payload
 from test_server import send
+from visual_approval import VisualApproval
 
 LOW = 0.1 * 4
 STATE = dict(held=[], frontmost_app="FixtureApp", pointer=dict(x=1, y=1))
@@ -60,16 +61,18 @@ async def replay(
     fail_after_refusal=False,
     until_ran=None,
     platform="macos",
+    visual=(),
 ):
     """Run a task; the fake planner writes `script` (a list: one entry per
     turn), risk scores 0.1, `focus` is the client's ax_focus before the
     task. `on_cmd(ws, cmd, ran)` runs after each command is acknowledged.
-    Returns (lines run, confirmations); every confirmation is refused. With
+    Returns (lines run, confirmations); only explicitly listed visual actions are approved. With
     `until_ran`, returns as soon as that line ran."""
     monkeypatch.setenv("FREEFALL_FAKE_ANSWERS", json.dumps({"risk": LOW, "step_done": step_done}))
     planner = FakeProvider(script=script, delay_s=delay_s)
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
     ran, asked = [], []
+    review = VisualApproval(*visual)
     as_brain_host(monkeypatch, platform)
     async with client(decider="fake", platform=platform) as (ws, s):
         if elements:
@@ -84,6 +87,7 @@ async def replay(
                 kind, data = event["type"], event["data"]
                 if kind == "computer.commands":
                     for c in data["cmds"]:
+                        review.validate(c)
                         ran.append(c["line"])
                         ok = not (fail_after_refusal and asked)
                         await send(
@@ -94,11 +98,15 @@ async def replay(
                         if on_cmd:
                             await on_cmd(ws, c, ran)
                         if until_ran is not None and c["line"] == until_ran:
+                            review.finish()
                             return ran, asked
                 elif kind == "confirm.request":
-                    asked.append(data["summary"])
-                    await send(ws, "confirm.reply", confirm_id=data["confirm_id"], approved=False)
+                    consent = review.approve(data)
+                    if not consent:
+                        asked.append(data["summary"])
+                    await send(ws, "confirm.reply", confirm_id=data["confirm_id"], approved=consent)
                 elif kind == "task.updated" and data.get("state") in ("done", "failed", "stopped", "cancelled"):
+                    review.finish()
                     return ran, asked
 
 
@@ -140,7 +148,7 @@ def test_a_fresh_report_of_delete_beats_focus_planned_in_an_earlier_turn(monkeyp
 # ------------------------------------------------ F1: release all with the mouse held
 def test_release_all_over_delete_asks_and_lets_go_where_pressed(monkeypatch):
     script = 'move 10 72\nhold mouse\nmove 70 74\nrelease all\ndone "deleted"\n'
-    ran, asked = run(monkeypatch, [REPORT, DELETE], [script])
+    ran, asked = run(monkeypatch, [REPORT, DELETE], [script], visual=("hold mouse",))
     assert asked == ['release all (button "Delete selected") (held: mouse)']
     assert ran == ["move 10 72", "hold mouse", "move 70 74", "move 10 72", "release all"]
 
@@ -229,6 +237,7 @@ def test_a_report_read_before_the_last_focus_move_does_not_count(monkeypatch):
         monkeypatch,
         [SEARCH],
         ['type #3 "x"\nclick 120 90\n', 'press return\ndone "x"\n'],
+        visual=("click 120 90",),
         on_cmd=slow_read,
         step_done=0.0,
         delay_s=0.05,
@@ -248,6 +257,7 @@ def test_a_report_read_after_the_last_focus_move_counts(monkeypatch):
         monkeypatch,
         [SEARCH],
         ['type #3 "x"\nclick 120 90\n', 'press return\ndone "x"\n'],
+        visual=("click 120 90",),
         on_cmd=fresh_read,
         step_done=0.0,
         delay_s=0.05,

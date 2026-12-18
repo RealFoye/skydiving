@@ -23,6 +23,7 @@ from freefall.safety.gate import SafetyGate, fast_name_ok, plain_line
 from brain_host import as_brain_host
 from test_elements import FIELD, SEARCH, SEND, client, payload
 from test_server import send
+from visual_approval import VisualApproval
 
 
 def el(n, role, title, **kw):
@@ -417,7 +418,7 @@ def test_config_default_and_untrusted_cwd_config():
 
 
 # ---------------------------------------------- brain and server, no model
-async def run_task(monkeypatch, script, platform="macos", reply=None, sent=None, risk_score=0):
+async def run_task(monkeypatch, script, platform="macos", reply=None, sent=None, risk_score=0, visual=(), approve_fallback=False):
     """Fake planner writes `script` against FIELD/SEARCH/SEND; returns
     (lines the client ran, first line of each risk question). `reply(cmd)`
     gives the client's result fields for a command (default ok); `sent`
@@ -427,6 +428,7 @@ async def run_task(monkeypatch, script, platform="macos", reply=None, sent=None,
     planner = FakeProvider(script=[script, 'done "stopped"\n'])
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
     ran = []
+    review = VisualApproval(*visual)
     as_brain_host(monkeypatch, platform)
     async with client(decider="fake", platform=platform) as (ws, s):
         await send(ws, "ax.elements", **payload(FIELD, SEARCH, SEND))
@@ -438,6 +440,7 @@ async def run_task(monkeypatch, script, platform="macos", reply=None, sent=None,
                 kind, data = event["type"], event["data"]
                 if kind == "computer.commands":
                     for c in data["cmds"]:
+                        review.validate(c)
                         if sent is not None:
                             sent.append(c)
                         result = dict(cmd_id=c["cmd_id"], at=1, ok=True)
@@ -447,8 +450,13 @@ async def run_task(monkeypatch, script, platform="macos", reply=None, sent=None,
                             ran.append(c["line"])
                         await send(ws, "computer.command.results", results=[result])
                 elif kind == "confirm.request":
-                    await send(ws, "confirm.reply", confirm_id=data["confirm_id"], approved=False)
+                    consent = review.approve(data)
+                    if approve_fallback:
+                        assert "Allow a pointer fallback?" in data["summary"] and 'type #1 "Jev"' in data["summary"]
+                        consent = True
+                    await send(ws, "confirm.reply", confirm_id=data["confirm_id"], approved=consent)
                 elif kind == "task.updated" and data.get("state") in ("done", "failed", "stopped", "cancelled"):
+                    review.finish()
                     break
     risk = [c["text"].split("\n")[0] for c in decider.calls if "risk" in c["questions"]]
     return ran, risk
@@ -463,14 +471,16 @@ def test_a_fast_line_whose_ax_focus_fails_is_checked_again_and_resent(monkeypatc
     def reply(c):
         return dict(ok=False, error="ax_focus_failed") if c.get("ax_only") else {}
 
-    ran, risk = asyncio.run(run_task(monkeypatch, 'type #1 "Jev"\ndone "typed"\n', reply=reply, sent=sent))
+    ran, risk = asyncio.run(run_task(monkeypatch, 'type #1 "Jev"\ndone "typed"\n', reply=reply, sent=sent,
+                                     approve_fallback=True))
     typed = [c for c in sent if c["line"] == 'type #1 "Jev"']
     assert [c.get("ax_only") for c in typed] == [True, None]
     assert risk == ['Proposed action: type #1 "Jev"']
     assert ran[0] == 'type #1 "Jev"'
 
 
-def test_a_fast_line_whose_recheck_asks_is_not_resent_when_declined(monkeypatch):
+@pytest.mark.parametrize("score", [0, 4])
+def test_a_fast_line_whose_recheck_asks_is_not_resent_when_declined(monkeypatch, score):
     # The decider now scores it risky; the test declines the confirmation.
     sent = []
 
@@ -478,7 +488,7 @@ def test_a_fast_line_whose_recheck_asks_is_not_resent_when_declined(monkeypatch)
         return dict(ok=False, error="ax_focus_failed") if c.get("ax_only") else {}
 
     ran, risk = asyncio.run(
-        run_task(monkeypatch, 'type #1 "Jev"\ndone "typed"\n', reply=reply, sent=sent, risk_score=4)
+        run_task(monkeypatch, 'type #1 "Jev"\ndone "typed"\n', reply=reply, sent=sent, risk_score=score)
     )
     typed = [c for c in sent if c["line"] == 'type #1 "Jev"']
     assert [c.get("ax_only") for c in typed] == [True]  # declined: never sent again
@@ -500,7 +510,7 @@ def test_brain_skips_the_decider_only_for_element_typing(monkeypatch):
 
 def test_brain_pixel_lines_all_wait_for_the_decider(monkeypatch):
     # FIELD centre is (44, 18), SEARCH (105, 18) in the 128x96 test frame.
-    ran, risk = asyncio.run(run_task(monkeypatch, 'click 44 18\ntype "Jev"\nclick 105 18\ndone "searched"\n'))
+    ran, risk = asyncio.run(run_task(monkeypatch, 'click 44 18\ntype "Jev"\nclick 105 18\ndone "searched"\n', visual=("click 44 18", "click 105 18")))
     assert ran[:3] == ["click 44 18", 'type "Jev"', "click 105 18"]
     assert len(risk) == 3
 

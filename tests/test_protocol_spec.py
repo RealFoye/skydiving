@@ -208,7 +208,7 @@ async def client_says(s: Session, kind: str, sent: list, **data):
     await s.receive(json.dumps(env))
 
 
-async def drive(s: Session, ws: FakeWS, sent: list, done) -> None:
+async def drive(s: Session, ws: FakeWS, sent: list, done, *, approve=None) -> None:
     """Answer the brain like a dry-run client until `done(event)`."""
     async with asyncio.timeout(15):
         while True:
@@ -221,7 +221,8 @@ async def drive(s: Session, ws: FakeWS, sent: list, done) -> None:
                 ]
                 await client_says(s, "computer.command.results", sent, results=results)
             elif ev["type"] == "confirm.request":
-                await client_says(s, "confirm.reply", sent, confirm_id=d["confirm_id"], approved=False)
+                await client_says(s, "confirm.reply", sent, confirm_id=d["confirm_id"],
+                                  approved=approve is not None and approve(d))
             elif ev["type"] == "ax.query":
                 await client_says(s, "ax.result", sent, query_id=d["query_id"], app=None, elements=[])
             if done(ev):

@@ -275,7 +275,7 @@ def test_delivery_uses_policy_once_across_steps_and_apps(monkeypatch, platform, 
         gate.delivery.typed = "大家好"
         assert (await gate.check(press)).action == "allow"
         assert (await gate.finalize(button, Verdict("allow"))).action == "deny"
-        assert gate.confirm.await_count == (0 if automatic else 1)
+        assert gate.confirm.await_count == 1
         await s.close()
     asyncio.run(run())
 
@@ -304,7 +304,7 @@ def test_order_to_summary_to_outbox_with_simulated_client(monkeypatch, case):
         providers = iter((order, greeting, summary, send))
         monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: next(providers))
         frames = [jpeg(color="white"), jpeg(color="green")]
-        history, commands, confirmations = [], [], []
+        history, commands, confirmations, visual, transfers = [], [], [], [], []
         s.media(HEADER.pack(1, 0.5, 1) + frames[0])
         await client_says(s, "input.text.append", history, text=title)
 
@@ -327,12 +327,20 @@ def test_order_to_summary_to_outbox_with_simulated_client(monkeypatch, case):
                                 reply["error"] = "no acknowledgement"
                             await client_says(s, "computer.command.results", history, results=[reply])
                     if event["type"] == "confirm.request":
-                        confirmations.append(data["summary"])
+                        prompt = data["summary"]
+                        if prompt == "click 10 10":
+                            visual.append(prompt)
+                        elif prompt.startswith("type "):
+                            transfers.append(prompt)
+                        else:
+                            confirmations.append(prompt)
                         await client_says(s, "confirm.reply", history, confirm_id=data["confirm_id"],
-                                          approved=case != "declined")
+                                          approved=case != "declined" or prompt in visual or prompt in transfers)
 
         try:
             await asyncio.wait_for(asyncio.gather(s.job, frames_and_replies()), 4)
+            assert visual == ["click 10 10"]
+            assert transfers == ([] if case == "no_result" else [f'type "{message}"'])
             assert commands[0] == "click 10 10"
             assert json.loads(summary.calls[0]["messages"][-1].content)["inputs"] == {
                 "1": "订单42已出库", "2": "大家好"}
@@ -341,7 +349,7 @@ def test_order_to_summary_to_outbox_with_simulated_client(monkeypatch, case):
                 assert commands == ["click 10 10", 'done "订单42已出库"']
             else:
                 assert '"inputs": {"3": "大家好，订单42已出库"}' in send.calls[0]["messages"][-1].content
-                assert len(confirmations) == int(case not in ("automatic", "changed_body", "draft_only"))
+                assert len(confirmations) == int(case not in ("changed_body", "draft_only"))
                 if confirmations:
                     assert "研发群" in confirmations[0] and "大家好，订单42已出库" in confirmations[0]
                 assert commands.count("press cmd+return") == int(case not in ("declined", "changed_body", "draft_only"))
@@ -362,6 +370,7 @@ def test_search_return_is_not_a_send_and_recipient_search_is_not_a_body(monkeypa
         await s.create(dict(mode="background", modes=["background"], platform="macos", confirmations=False))
         s.cmd_id = "c_1"
         gate = WireGate(s, None)
+        gate.confirm = AsyncMock(return_value=True)
         gate.delivery = Delivery.for_request("在聊天应用给研发群发消息说“周五见”")
         gate.delivery.typed = "研发群"
         enter = parse_line("press return")
@@ -376,6 +385,8 @@ def test_search_return_is_not_a_send_and_recipient_search_is_not_a_body(monkeypa
             result = await gate.finalize(click, verdict)
             assert (result.action == "allow") == (body == "周五见")
         assert gate.delivery.submitted
+        assert gate.confirm.await_count == 1
+        assert gate.confirm.await_args.args[0] is click
         assert (await gate.finalize(parse_line("click 13 12"), Verdict("allow"))).action == "deny"
         await s.close()
 
@@ -412,7 +423,8 @@ def test_native_drawing_is_foreground_only_and_overlay_does_not_count(monkeypatc
         ws.queue.get_nowait()
         try:
             await s.start("在备忘录里用画笔画一只小猪", user=True)
-            await drive(s, ws, [], lambda event: event["data"].get("label") == "Listening")
+            await drive(s, ws, [], lambda event: event["data"].get("label") == "Listening",
+                        approve=lambda d: dragged and d["summary"].startswith("hold mouse left · 笔画 / Stroke (20, 20)"))
             await s.job
             lines = [c["line"] for ev in ws.text if ev["type"] == "computer.commands" for c in ev["data"]["cmds"]]
             assert ("penpath X1" in model.calls[0]["messages"][0].content) == (mode == "drive")
@@ -506,6 +518,9 @@ def test_client_reports_mouse_down_between_moves_and_end_of_task(monkeypatch, in
                 while True:
                     event = await ws.queue.get()
                     data = event["data"]
+                    if event["type"] == "confirm.request":
+                        assert data["summary"].startswith("hold mouse left · 笔画 / Stroke (20, 20)")
+                        await client_says(s, "confirm.reply", sent, confirm_id=data["confirm_id"], approved=True)
                     if event["type"] == "computer.commands":
                         for cmd in data["cmds"]:
                             line = cmd["line"]
@@ -726,6 +741,9 @@ def test_drawing_continues_only_after_verified_progress(monkeypatch, case):
                 while True:
                     ev = await ws.queue.get()
                     d = ev["data"]
+                    if ev["type"] == "confirm.request":
+                        assert d["summary"] == "click 20 20" or d["summary"].startswith("hold mouse left · 笔画 / Stroke ")
+                        await client_says(s, "confirm.reply", sent, confirm_id=d["confirm_id"], approved=True)
                     if ev["type"] == "computer.commands":
                         cmd, = d["cmds"]
                         line = cmd["line"]

@@ -244,15 +244,18 @@ fn private_background_demo_with_the_real_brain_stays_on_the_target() {
         binding: APP,
         name: "FixtureApp".into(),
     };
-    // This client reports no keyboard focus and cannot approve (Deny). The
-    // demo clicks the text field under (640, 360) and types a phrase with
-    // spaces: the click names the focus (a "field"), so nothing asks.
+    // Only the fake backend approves the scripted click. It names the
+    // field, so the following text must not need a separate prompt.
     assert_eq!(cfg.confirm, ConfirmPolicy::Deny);
+    cfg.confirm = ConfirmPolicy::Approve;
     let t = WsTransport::connect(&b.url, Duration::from_secs(5)).unwrap();
     let mut c = Client::new(cfg, t, backends);
     c.start(Duration::from_secs(5)).unwrap();
     run_demo(&mut c);
-    assert!(!c.log.iter().any(|l| l.starts_with("confirm ")), "{:?}", c.log);
+    assert_eq!(
+        c.log.iter().filter(|l| l.starts_with("confirm ")).collect::<Vec<_>>(),
+        ["confirm true: click 640 360"]
+    );
     assert!(c.results.iter().all(|r| r.ok), "{:?}", c.results);
     let posted = h.posted.borrow();
     assert!(!posted.is_empty(), "background input went to the fake target");

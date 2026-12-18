@@ -152,12 +152,22 @@ def test_held_modifier_runs_without_confirmation_but_delete_asks(monkeypatch):
     asyncio.run(run())
 
 
-def test_confirmations_off_never_asks():
+@pytest.mark.parametrize("approved", [True, False])
+def test_confirmations_off_still_binds_deletion(monkeypatch, approved):
+    as_brain_host(monkeypatch, "macos")
+
     async def run():
         async with client("background", confirmations=False) as (ws, s):
             assert s.confirmations is False and s.capture_mode == "screen"
             work = asyncio.create_task(s.call("act", lines=[DELETE]))
+            request = await until(ws, "confirm.request")
+            assert DELETE in request["summary"]
+            await send(ws, "confirm.reply", confirm_id=request["confirm_id"], approved=approved)
+            if not approved:
+                assert "denied" in (await work)[-1] and not s.acted
+                return
             command = (await until(ws, "computer.commands"))["cmds"][0]
+            assert command["cmd_id"] == request["cmd_id"]
             assert command["line"] == DELETE
             await ack(ws, command)
             assert (await work) == [f"{DELETE} (ok)"]

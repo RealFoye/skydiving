@@ -10,7 +10,7 @@ public struct SessionConfig {
     public var targetApp: String?
     /// `screen` (default): stream the whole display. `app`: Private mode.
     public var captureMode: CaptureMode = .defaultMode
-    /// Ask before sending, deleting, paying or entering credentials. Off: never ask.
+    /// Ask for optional low-risk cautions. High-risk confirmations remain mandatory.
     public var confirmations = true
     public var writingDrafts = false
     public var reviewDictation = false
@@ -1040,7 +1040,8 @@ public final class ClientSession {
             o.model.requestConfirm(id: r.confirm_id, summary: r.summary,
                                    countdown: Self.confirmWait(requested: r.countdown_s, limit: confirmCountdown))
         } else {
-            let ok = config.autoConfirm ?? false
+            // A headless test may simulate a choice in dry-run only.
+            let ok = config.mode == .dryRun && config.autoConfirm == true
             events.log("confirmation \(ok ? "approved" : "denied") by --confirm policy")
             replyConfirm(id: r.confirm_id, approved: ok)
         }
@@ -1267,6 +1268,7 @@ public final class ClientSession {
             finish(cmd, ExecOutcome(ok: false, error: "mode_unavailable", via: "none"))
             return
         }
+        let approved = confirmGuard.hasApproval(for: cmd.cmd_id)
         if let staleReason = confirmGuard.verifyAndConsume(cmdID: cmd.cmd_id, current: currentConfirmContext()) {
             finish(cmd, ExecOutcome(ok: false, error: staleReason, via: "none"))
             return
@@ -1280,6 +1282,14 @@ public final class ClientSession {
             finish(cmd, ExecOutcome(ok: false, error: "bad_command: \(reason)", via: "none"))
             return
         }
+        if !approved && backend.mode != .dryRun && backend.mode != .guide {
+            switch command {
+            case .click, .double, .drag, .holdMouse:
+                finish(cmd, ExecOutcome(ok: false, error: "confirmation_required", via: "none"))
+                return
+            default: break
+            }
+        }
         if let model = overlay?.model, model.confirm == nil {
             actionNumber += 1
             let preview = cmd.mode == InputMode.dryRun.rawValue || config.mode == .dryRun
@@ -1287,7 +1297,7 @@ public final class ClientSession {
             model.set(state: .working, text: label)
         }
         if command.element != nil {
-            runElement(cmd, command, backend: backend, ticket: ticket)
+            runElement(cmd, command, backend: backend, ticket: ticket, approved: approved)
             return
         }
         if case .copyRegion = command {
@@ -1350,7 +1360,7 @@ public final class ClientSession {
 
     /// `press #N` and friends: resolve N in the table the brain named, then
     /// re-read and act on the executor's queue (never on the main thread).
-    func runElement(_ cmd: WireCommand, _ command: Command, backend: Executor, ticket: UUID) {
+    func runElement(_ cmd: WireCommand, _ command: Command, backend: Executor, ticket: UUID, approved: Bool) {
         guard let ref = cmd.element, ref.n == command.element, let entry = tables.lookup(table: ref.table, n: ref.n) else {
             // An unknown or dropped table: the brain replans on a newer one.
             finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
@@ -1364,7 +1374,7 @@ public final class ClientSession {
             // Stopped while this waited on the queue: post nothing.
             guard let self, self.generation == ticket else { return }
             let out = backend.executeElement(command, node: entry.ref, expected: entry.snapshot, mapping: mapping,
-                                             axOnly: cmd.ax_only == true)
+                                             axOnly: cmd.ax_only == true || !approved)
             DispatchQueue.main.async {
                 guard self.generation == ticket else { return }
                 if out.ok, case .draw(let d) = command, let area = out.area {

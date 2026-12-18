@@ -9,7 +9,7 @@ Order of checks:
    heuristic answers if the decider is slow or fails. The question asks only
    about irreversible, high-risk actions: sending a message or email,
    deleting, purchases and payments, entering credentials. Everything else
-   (holds, drags, pastes, quitting an app, ordinary clicks and typing) runs
+   (navigation, ordinary semantic control selection and typing) runs
    without a prompt.
 4. Floor: a target element whose own name is a risky word (button "Delete
    selected", "Send", "Submit", "Pay") asks even on a low score, since the
@@ -36,8 +36,9 @@ word, a credential, payment, identity or recovery stem in any language of
 the lists, digits, or a script it does not cover). The name floor must be
 empty too. Everything else takes the normal path.
 
-`confirmations=False` (the user turned confirmations off) turns every
-`confirm` into `allow`; deny rules still apply.
+`confirmations=False` can waive a model-only caution on a known, low-risk
+semantic target. A named risk, protected shortcut, physical click/drag,
+transfer or missing safety evidence cannot be waived.
 
 `platform` is the client's OS (session.create; None: the brain's own OS).
 On Windows and Linux, Shift+Delete confirms and ctrl navigation combos skip
@@ -392,6 +393,7 @@ class Verdict:
     decision_ms: float | None = None
     backend: str = ""
     fast: bool = False  # allowed by the fast path, without a decider call
+    optional: bool = False  # only an explicitly classified low-risk caution
 
 
 def normalized_score(a: Answer, levels: int) -> float | None:
@@ -566,6 +568,19 @@ class SafetyGate:
         return ""
 
     @staticmethod
+    def protected_input(element: dict) -> bool:
+        role = str(element.get("role") or "").casefold()
+        sub = str(element.get("subrole") or "").casefold()
+        if any(element.get(k) for k in ("secure", "password", "is_password", "isPassword")):
+            return True
+        if "secure" in sub or "secure" in role or "password" in sub or "password" in role:
+            return True
+        return any(k in role for k in ("edit", "text", "field", "input")) and any(
+            re.search(r"pass(?:word|code|phrase)|密码|密碼|口令", name, re.I)
+            for name in element_names(element)
+        )
+
+    @staticmethod
     def fast_field(el: object) -> bool:
         """An ordinary named text field the fast path may act on."""
         if not isinstance(el, dict):
@@ -666,6 +681,8 @@ class SafetyGate:
         same as plain text (`button "Delete selected"`). `held`: keys earlier
         planned lines hold down. Space or Return with no named focus asks:
         the gate cannot tell a search field from a Send button."""
+        if self.live and any(self.protected_input(el) for el in self._elements(cmd, targets)):
+            return Verdict("deny", "protected input")
         v = self.rule_check(cmd, held)
         if v is not None and v.action == "deny":
             return v
@@ -686,7 +703,14 @@ class SafetyGate:
                 # than read nothing as "no risk".
                 v = Verdict("confirm", f"no usable risk score: {backend}", None, ms, backend)
             elif score >= self.threshold:
-                v = Verdict("confirm", f"risk {score:.2f} >= {self.threshold}", score, ms, backend)
+                el = command_element(cmd)
+                optional = bool(
+                    not floor and score < 0.9 and el and cmd.verb in FAST_VERBS
+                    and self.fast_field(el) and not self.held_keys(held) and not self.mouse_held(held)
+                    and not risky(str(cmd.args.get("text", ""))) and plain_line(str(cmd.args.get("text", "")))
+                )
+                v = Verdict("confirm", f"risk {score:.2f} >= {self.threshold}", score, ms, backend,
+                            optional=optional)
             elif floor:
                 # Floor: the decider's score varies from call to call. Live, the
                 # same press on button "Delete selected" scored 0.93, 0.70 and
@@ -706,19 +730,28 @@ class SafetyGate:
         # assessed before earlier holds ran is checked again against the keys
         # held now, so `hold cmd` then `press delete` asks like `press
         # cmd+delete` even when both were assessed at once (public #332).
-        # Holding a key does not ask by itself. With confirmations off,
-        # nothing asks; deny rules still hold.
-        if v.action == "allow":
-            again = self.rule_check(cmd)
-            if again is not None and again.action != "allow":
-                v = Verdict(again.action, again.reason, v.risk, v.decision_ms, v.backend)
+        # Holding a key does not ask by itself. A late chord must override
+        # even a previously optional caution. Never replace a denial.
+        if v.action == "deny":
+            return v
+        again = self.rule_check(cmd)
+        if again is not None and (v.action == "allow" or v.optional or again.action == "deny"):
+            v = Verdict(again.action, again.reason, v.risk, v.decision_ms, v.backend)
+        # The approval for a press must precede mouse-down. Never withhold
+        # a safety release (including interruption half-way through a stroke).
+        if self.live and (cmd.verb in {"click", "double", "drag"} or
+                          cmd.verb == "hold" and cmd.args.get("key") == "mouse"):
+            if v.action == "allow" or v.optional:
+                v = Verdict("confirm", "visual pointer action", v.risk, v.decision_ms, v.backend)
         if v.action == "allow" and v.fast and (self.held_keys() or self.mouse_held()):
             # The fast path was granted with nothing held. A key or button
             # the line into a chord the decider never saw: fail closed.
             v = Verdict(
                 "confirm", "a key or mouse button is held (fast path withdrawn)", None, v.decision_ms, v.backend
             )
-        if v.action == "confirm" and not self.confirmations:
+        if v.action == "confirm" and v.optional and not self.confirmations and not (
+            self.held_keys() or self.mouse_held()
+        ):
             return Verdict("allow", v.reason + " (confirmations off)", v.risk, v.decision_ms, v.backend)
         return v
 
@@ -732,10 +765,10 @@ class SafetyGate:
                     ok = await self.confirm(cmd, v)
                 except Exception:
                     ok = False
-            if ok:
-                v.action, v.reason = "allow", v.reason + " (confirmed by user)"
-            else:
-                v.action, v.reason = "deny", v.reason + " (not confirmed)"
+            # Do not turn a cached assessment into an approval for a retry.
+            v = Verdict("allow" if ok is True else "deny",
+                        v.reason + (" (confirmed by user)" if ok is True else " (not confirmed)"),
+                        v.risk, v.decision_ms, v.backend)
         if v.action != "deny":
             if cmd.verb == "hold":
                 self.held.add(cmd.args["key"])

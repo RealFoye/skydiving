@@ -29,6 +29,7 @@ from freefall.safety.gate import SafetyGate
 from brain_host import as_brain_host
 from test_elements import client, payload
 from test_server import send
+from visual_approval import VisualApproval
 
 LOW = 0.1 * 4  # the fake decider's score is out of levels - 1 (4): 0.1
 
@@ -46,14 +47,15 @@ DELETE = el(3, "AXButton", "Delete selected", 60, 70, w=40)
 SEND = el(4, "AXButton", "Send", 100, 2)
 
 
-async def replay(monkeypatch, elements, script, task="Tidy up.", focus=None, mode="background", platform="macos"):
+async def replay(monkeypatch, elements, script, task="Tidy up.", focus=None, mode="background", platform="macos", visual=()):
     """Run `task`; the fake planner writes `script`, every risk question
     scores 0.1, and the client reports `focus` as its ax_focus. Returns the
-    lines the client ran and the confirmation summaries, refusing each one."""
+    lines the client ran and the refused confirmations. Only listed gestures can be approved."""
     monkeypatch.setenv("FREEFALL_FAKE_ANSWERS", json.dumps({"risk": LOW, "step_done": 1.0}))
     planner = FakeProvider(script=[script])
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
     ran, asked = [], []
+    review = VisualApproval(*visual)
     as_brain_host(monkeypatch, platform)
     async with client(decider="fake", mode=mode, platform=platform) as (ws, s):
         await send(ws, "ax.elements", **payload(*elements))
@@ -67,12 +69,16 @@ async def replay(monkeypatch, elements, script, task="Tidy up.", focus=None, mod
                 kind, data = event["type"], event["data"]
                 if kind == "computer.commands":
                     for c in data["cmds"]:
+                        review.validate(c)
                         ran.append(c["line"])
                         await send(ws, "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, ok=True)])
                 elif kind == "confirm.request":
-                    asked.append(data["summary"])
-                    await send(ws, "confirm.reply", confirm_id=data["confirm_id"], approved=False)
+                    consent = review.approve(data)
+                    if not consent:
+                        asked.append(data["summary"])
+                    await send(ws, "confirm.reply", confirm_id=data["confirm_id"], approved=consent)
                 elif kind == "task.updated" and data.get("state") in ("done", "failed", "stopped", "cancelled"):
+                    review.finish()
                     return ran, asked
 
 
@@ -262,7 +268,7 @@ def test_an_id_counts_when_the_title_is_an_icon():
 # ------------------------------------------------ 6. hold mouse, move, release mouse
 def test_release_on_delete_asks_and_lets_go_where_it_was_pressed(monkeypatch):
     script = 'move 10 16\nhold mouse\nmove 70 74\nrelease mouse\ndone "deleted"\n'
-    ran, asked = run(monkeypatch, [REPORT, DELETE], script)
+    ran, asked = run(monkeypatch, [REPORT, DELETE], script, visual=("hold mouse",))
     assert asked == ['release mouse (button "Delete selected") (held: mouse)']
     # Refused: the pointer goes back to where the button went down, then lets go.
     assert ran[:3] == ["move 10 16", "hold mouse", "move 70 74"]

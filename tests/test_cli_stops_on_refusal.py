@@ -67,7 +67,7 @@ def test_a_declined_release_still_lets_go_where_the_mouse_went_down_before_the_r
     # The stop comes after the refused release's own let-go, which it
     # would otherwise skip as interrupted.
     async def decline(cmd, verdict):
-        return False
+        return cmd.raw == "hold mouse" and verdict.reason == "visual pointer action"
 
     script = 'move 10 72\nhold mouse\nmove 70 74\nrelease mouse\npress tab\ndone "x"\n'
     brain, provider, backend, _ = make(script, decider=ReleaseIsRisky(), dry_run=False, app_response_timeout_s=0.01)
@@ -115,7 +115,7 @@ def test_a_declined_line_mid_drag_stops_the_run_and_lets_go_where_the_mouse_went
     # The stop used to come before the let-go, so the executor refused the
     # move back and the button went up where the drag had got to.
     async def decline(cmd, verdict):
-        return False
+        return cmd.raw == "hold mouse" and verdict.reason == "visual pointer action"
 
     brain, provider, backend, _ = make(
         DRAG + 'press a\ndone "x"\n', decider=PressIsRisky(), dry_run=False, app_response_timeout_s=0.01

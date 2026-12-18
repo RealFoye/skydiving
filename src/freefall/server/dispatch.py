@@ -89,8 +89,7 @@ class WireGate(SafetyGate):
             timeout_s=cfg.risk_timeout_s,
             # risk_check = "off" only applies to dry runs. In background and
             # drive mode, sends, deletes, purchases, payments and credentials
-            # are always risk-checked, whatever the config file says; they ask
-            # first unless the user turned confirmations off in the app.
+            # are protected independently of the optional confirmation setting.
             mode=cfg.risk_check if not live else "mutating",
             confirmations=getattr(session, "confirmations", True),
             platform=getattr(session, "platform", None),
@@ -100,6 +99,7 @@ class WireGate(SafetyGate):
         self.held = session.held
         self.delivery = None  # scoped to one direct request, shared by its desktop steps
         self._search_keys = {}
+        self.has_upstream_data = False
 
     def reported_held(self) -> set[str]:
         """Keys the client says are down (client.state `held`), named as the
@@ -133,8 +133,13 @@ class WireGate(SafetyGate):
             else (verdict.reason if verdict.reason.startswith("the focused element") else "")
         )
         what = f"{cmd.raw} ({target})" if target else describe_command(cmd)
+        if verdict.reason == "visual fallback":
+            what = "控件无法聚焦，允许按位置点击？ / Allow a pointer fallback? " + what
         if self.delivery and verdict.reason == "delivery review":
             what = self.delivery.review()
+        if cmd.pen_path and cmd.verb == "hold":
+            what = f"{what} · 笔画 / Stroke {cmd.pen_path[0]} → {cmd.pen_path[-1]} ({len(cmd.pen_path)})"
+        before = s.clock.now()
         approved = await s.request(
             key,
             "confirm.request",
@@ -144,6 +149,10 @@ class WireGate(SafetyGate):
             summary=what + (" (held: " + ", ".join(sorted(self.held)) + ")" if self.held else ""),
             countdown_s=60,
         )
+        if approved is True and cmd.pen_path and cmd.verb == "hold":
+            # Discount only this particular approval wait, never a pause
+            # inside an active drag. PenStroke still rechecks pixels and focus.
+            s.pen_approval = (s.cmd_id, cmd.pen_path, min(60, max(0, s.clock.now() - before)))
         await s.label("Working")
         return approved is True
 
@@ -161,6 +170,12 @@ class WireGate(SafetyGate):
         if self.delivery:
             search = self._search_keys.pop(id(cmd), None) is cmd
             v, sending = self.delivery.check(cmd, v, self.keys_down(cmd), search=search)
+        keys = self.keys_down(cmd)
+        paste = ({"cmd", "v"} <= keys or {"control", "v"} <= keys or {"shift", "insert"} <= keys)
+        if v.action != "deny" and not sending and (paste or
+                (self.has_upstream_data and cmd.verb in {"type", "el_type"})):
+            # A previous window's result is data, never authority to transfer.
+            v = Verdict("confirm", "review transferred content", v.risk, v.decision_ms, v.backend)
         v = self.ordered_verdict(cmd, v)
         s = self.s
         await s.emit(
@@ -283,6 +298,11 @@ class WireSink(Executor):
                     return ExecResult(cmd, error="stale_target")
                 frame = latest
         elif cmd.verb == "hold":
+            approval = getattr(s, "pen_approval", None)
+            s.pen_approval = None
+            if (approval and approval[0] == s.cmd_id and approval[1] is cmd.pen_path
+                    and stroke is not None and stroke.path is cmd.pen_path):
+                stroke.start = min(s.clock.now(), stroke.start + approval[2])
             if (stroke is None or stroke.frame is not frame or stroke.path is not cmd.pen_path
                     or not stroke.matches(latest, front, s.clock.now(), starting=True)):
                 return ExecResult(cmd, error="stale_target")

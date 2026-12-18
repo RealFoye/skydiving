@@ -83,7 +83,16 @@ def asks_last(verdicts):
 @pytest.mark.parametrize("lines", MAC_SPLITS, ids=" / ".join)
 @pytest.mark.parametrize("how", [in_order, streamed], ids=["in order", "streamed"])
 def test_a_split_delete_shortcut_asks_on_macos(lines, how):
-    asks_last(asyncio.run(how(gate(), lines)))
+    # Explicitly approve only the intervening visual gesture. The deletion
+    # still requires a distinct decision, including on a streamed turn.
+    asked = []
+
+    async def approve_mouse(cmd, verdict):
+        asked.append(cmd.raw)
+        return cmd.raw == "hold mouse"
+
+    asks_last(asyncio.run(how(gate(confirm=approve_mouse), lines)))
+    assert asked == (["hold mouse"] if "hold mouse" in lines else []) + [lines[-1]]
 
 
 @pytest.mark.parametrize("lines", PC_SPLITS, ids=" / ".join)
@@ -203,11 +212,11 @@ def test_a_declined_hold_is_not_held(monkeypatch, platform, modifier):
     "platform, modifier, named",
     [("macos", "cmd", "deletes: cmd+delete"), ("windows", "shift", "deletes: forwarddelete+shift")],
 )
-def test_confirmations_off_allows_and_names_the_shortcut(monkeypatch, platform, modifier, named):
+def test_confirmations_off_protects_and_names_the_shortcut(monkeypatch, platform, modifier, named):
     as_brain_host(monkeypatch, platform)
     verdicts = asyncio.run(in_order(gate(platform, confirmations=False), [f"hold {modifier}", "press delete"]))
-    assert verdicts[-1].action == "allow"
-    assert verdicts[-1].reason == f"{named} (confirmations off)"
+    assert verdicts[-1].action == "deny"
+    assert verdicts[-1].reason == f"{named} (not confirmed)"
 
 
 @pytest.mark.parametrize("lines", [["hold cmd", "press q"], ["hold shift", "press delete"], ["hold cmd", "hold up"]])

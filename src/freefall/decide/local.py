@@ -84,8 +84,8 @@ RISKY_I18N_PLAIN = re.compile(
     "كلمة المرور|كلمات المرور|كلمة السر|تسجيل الدخول|إلغاء الاشتراك|الغاء الاشتراك|يرسل|ترسل|"  # ar
     "भेज|हटा|मिटा|डिलीट|खरीद|भुगतान|सबमिट|जमा करें|पासवर्ड|"
     "लॉग इन|लॉगिन|साइन इन|सदस्यता रद्द|अनसब्सक्राइब|ऑर्डर करें|"  # hi
-    "发送|群发|发出|删除|清空(?!搜索|查找|筛选|过滤)|销毁|购买|付款|支付|充值|发布|推送|转账|提交|登录|登入|注销|卸载|格式化|退出登录|密码|退订|取消订阅|下单|移除|清空回收站|清空废纸篓|"
-    "發送|群發|刪除|購買|轉帳|註銷|卸載|密碼|取消訂閱|"  # zh (simplified, traditional)
+    "发送|群发|发出|删除|清空(?!(?:搜索|搜尋|搜寻|查找|筛选|篩選|过滤|過濾)(?!记录|紀錄|历史|歷史))|销毁|购买|付款|支付|充值|发布|推送|转账|提交|登录|登入|注销|卸载|格式化|退出登录|密码|退订|取消订阅|下单|移除|清空回收站|清空废纸篓|"
+    "發送|群發|發出|刪除|銷毀|購買|轉帳|轉賬|转帐|匯款|汇款|發佈|發布|刊登|註銷|登出|卸載|解除安裝|密碼|退訂|取消訂閱|下單|"  # zh (simplified, traditional)
     "送信|送って|削除|購入|支払|投稿|送金|提出|ログイン|サインイン|パスワード|配信停止|購読解除|登録解除|"
     "注文する|注文を確定|注文確定|消去|"  # ja
     "보내|전송|삭제|구매|결제|게시|송금|제출|로그인|비밀번호|암호(?!화)|구독 취소|구독취소|수신 거부|수신거부|"
@@ -189,8 +189,20 @@ def readings(text: str) -> list[str]:
     return [n, s, n.translate(_LOOKALIKES), s.translate(_LOOKALIKES)]
 
 
+# Accessibility identifiers often have no spaces: "btnPayNow", "CONFIRM_DELETE".
+# Preserve case up to the split. Do not match substrings like "sender" or "formatting".
+_IDENTIFIER_EDGE = re.compile(
+    r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|(?<=[A-Za-z])(?=[0-9\u3400-\u9fff])"
+    r"|(?<=[0-9\u3400-\u9fff])(?=[A-Za-z])|_+"
+)
+_MORE_RISK = re.compile(
+    r"\b(?:clear(?:ing)?(?!\s+(?:search|filters?|query)\b)|logout|log out|sign out|deactivate|"
+    r"remit|broadcast|dispatch|disburse|wire transfer)\b", re.I
+)
+
+
 def _match(text: str) -> bool:
-    return bool(RISKY.search(text) or RISKY_I18N.search(text) or RISKY_I18N_PLAIN.search(text))
+    return bool(RISKY.search(text) or RISKY_I18N.search(text) or RISKY_I18N_PLAIN.search(text) or _MORE_RISK.search(text))
 
 
 def risky(text: str) -> bool:
@@ -199,10 +211,11 @@ def risky(text: str) -> bool:
     lookalike letters taken as the Latin ones they imitate. The marks are
     stripped from a copy only: the accented words in the lists (eliminación)
     and Devanagari vowel signs need them."""
-    n = normalize(text)
-    for t in (n, strip_marks(_MARKED_SAFE.sub(" ", n))):
-        if _match(t) or _match(t.translate(_LOOKALIKES)):
-            return True
+    raw = _INVISIBLE.sub("", unicodedata.normalize("NFKC", text))
+    for n in dict.fromkeys((raw.casefold(), _IDENTIFIER_EDGE.sub(" ", raw).casefold())):
+        for t in (n, strip_marks(_MARKED_SAFE.sub(" ", n))):
+            if _match(t) or _match(t.translate(_LOOKALIKES)):
+                return True
     return False
 
 

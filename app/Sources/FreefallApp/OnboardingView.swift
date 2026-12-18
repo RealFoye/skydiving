@@ -683,8 +683,8 @@ struct OnboardingView: View {
                           text: tr("随时连按两次 Esc 停止所有操作。", "Press Esc twice to stop everything, any time."),
                           spoken: tr("随时连按两次 Escape 停止所有操作。", "Press Escape twice to stop everything, any time."))
                 safetyRow(lead: Image(systemName: "hand.raised.fill").font(.system(size: 20, weight: .semibold)).foregroundStyle(OB.ink),
-                          text: !state.confirmRisky ? tr("免确认执行已开启。风险操作可能直接执行。", "Confirmations are off. Risky actions can run immediately.") : tr("发送、删除、购买、付款或输入密码等风险操作前会先请你确认。",
-                                   "Skydiving asks first before sending, deleting, paying or entering a password."))
+                          text: tr("发送、删除、购买、付款和按坐标操作前会请你确认。密码请自行输入。",
+                                   "Skydiving asks before sending, deleting, buying, paying or using pointer coordinates. Enter passwords yourself."))
             }
         }
     }

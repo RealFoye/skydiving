@@ -165,6 +165,7 @@
         "drive_consent": {"type": "boolean"},
         "capture": {"enum": ["screen", "app"]},
         "confirmations": {"type": "boolean"},
+        "full_authority": {"type": "boolean"},
         "platform": {"enum": ["macos", "windows", "linux"], "description": "The keyboard the planner writes for: ctrl shortcuts on windows and linux, cmd on macos. Absent: the brain assumes its own OS."},
         "app_notes": {"type": "boolean"}
       },

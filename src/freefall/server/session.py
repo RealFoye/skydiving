@@ -212,6 +212,9 @@ class Session:
         # display.
         self.capture_mode = "screen"
         self.confirmations = getattr(cfg, "confirmations", True)
+        # Full authority (session.create, opt-in in the app): every action the
+        # gate would ask about runs without a prompt. Denials still deny.
+        self.full_authority = False
         # The client's OS from session.create (macos, windows, linux); None
         # until a client names one: the brain's own OS (platforms.py).
         self.platform = None
@@ -353,6 +356,12 @@ class Session:
         # ("app" without a target app: the client captures nothing.)
         self.capture_mode = capture or ("app" if self.target_app else "screen")
         if data.get("confirmations") is False:
+            self.confirmations = False
+        authority = data.get("full_authority", False)
+        if not isinstance(authority, bool):
+            raise ValueError("invalid full_authority")
+        if authority:
+            self.full_authority = True
             self.confirmations = False
         platform = data.get("platform")
         if platform is not None and platform not in PLATFORMS:

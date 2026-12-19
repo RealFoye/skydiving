@@ -41,6 +41,8 @@ public final class LaneSession {
     private let window: LaneWindow
     private let goal: String
     private let gate: LaneGate
+    /// Full authority: each review is answered yes as soon as it is checked.
+    private let fullAuthority: Bool
     /// Read-only seams for the offline socket tests. Even a synthetic
     /// preflight cannot bypass the executor's real, final window check.
     var readWindow: (() -> Bool) -> LaneWindow.Read?
@@ -70,7 +72,8 @@ public final class LaneSession {
         let remote: Bool
     }
 
-    public init?(lane: LaneIdentity, window: LaneWindow, goal: String, url: URL, gate: LaneGate, countdown: Int) {
+    public init?(lane: LaneIdentity, window: LaneWindow, goal: String, url: URL, gate: LaneGate, countdown: Int,
+                 fullAuthority: Bool = false) {
         guard lane.window == window.identity, LanePlan.validGoal(goal) else { return nil }
         self.lane = lane
         self.window = window
@@ -78,6 +81,7 @@ public final class LaneSession {
         inspectControl = window.check(_:action:)
         self.goal = goal
         self.gate = gate
+        self.fullAuthority = fullAuthority
         var config = SessionConfig()
         config.brainURL = url
         config.mode = .background
@@ -326,6 +330,7 @@ public final class LaneSession {
                 self.progress.review = .init(id: id, control: check.label, operation: operation, detail: request?.summary,
                                              expires: Date().addingTimeInterval(self.deadline - self.now))
                 self.progress.stage = .confirming
+                if self.fullAuthority { self.answer(id: id, approved: true) }
             }
         }
     }

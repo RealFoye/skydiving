@@ -382,6 +382,7 @@ fn prepare(owner: isize, assignment: Assignment, handle: &LaneHandle) -> (Reques
         steer: None,
         lane: Some(handle.clone()),
         auto_actions: false,
+        full_authority: false,
         takeover: false,
         read_after: false,
         baseline: None,
@@ -429,7 +430,8 @@ impl Window {
         let mut workers = Vec::new();
         let mut jobs = Vec::new();
         for (assignment, handle) in assignments.into_iter().zip(&handles) {
-            let (request, job) = prepare(owner, assignment, handle);
+            let (mut request, job) = prepare(owner, assignment, handle);
+            request.full_authority = self.prefs.full_authority_v1;
             workers.push((
                 request,
                 Work::Session {

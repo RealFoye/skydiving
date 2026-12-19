@@ -81,7 +81,7 @@ Keep the source folder in place. The installer creates `.venv` there and updates
 ## Privacy and limits
 
 - **Close sensitive windows first.** A connected session can keep collecting images and UI text between tasks. Stopping actions or hiding the cursor can leave the session connected. Quit Skydiving to end sharing. Live mode may continuously transmit audio and images and incur charges.
-- **Skydiving requires approval for sends, deletions, payments and pointer actions.** Reducing low-risk prompts affects ordinary named fields only. Use disposable examples while evaluating the app.
+- **Skydiving requires approval for sends, deletions, payments and pointer actions.** Reducing low-risk prompts affects ordinary named fields only. To never be asked, turn on Full authority in Settings (off by default): sends, deletions, payments and pointer actions then run at once, and only password fields and dangerous system commands stay off limits. Use disposable examples while evaluating the app.
 - On-device Mandarin dictation requires macOS 26+, a supported device and language assets. Typing works without it. See [Voice that stays on your Mac](docs/AGENT_START.md#local-voice) for local Whisper. A cloud model may still receive the transcript.
 - The Mac app has no notarized installer or automatic in-app updates. The [Windows preview](clients/windows/README.md) uses one selected window and optional local Mandarin voice files. See [privacy and storage](docs/PRIVACY.md).
 

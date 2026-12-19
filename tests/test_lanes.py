@@ -81,7 +81,7 @@ def test_validation_of_all_optional_fields_and_defaults():
                  dict(lane_label="not the app"), dict(lane_label="A\nB", target_app="A\nB"),
                  dict(lane_group="a" * 36), dict(lane_window="path\\x"), dict(lane_window="../a"),
                  dict(lane_paused=True), dict(lane_color=None), dict(lane_window=[]), dict(app_notes=True),
-                 dict(confirmations=0), dict(input_backend="hid"), dict(drive_consent=True), dict(mode="drive"),
+                 dict(confirmations=0), dict(full_authority=True), dict(input_backend="hid"), dict(drive_consent=True), dict(mode="drive"),
                  dict(capture="screen"), dict(capabilities=["ax.elements", "live"]), dict(displays=[{"id": 3}])):
         with pytest.raises(ValueError):
             Lane.parse(create(**spec))

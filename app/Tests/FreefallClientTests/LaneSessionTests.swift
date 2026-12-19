@@ -18,7 +18,7 @@ import Testing
         var owner: String { "s" + route.id }
         var table: String { route.namespace + "e1" }
 
-        init(_ number: Int = 1, shared: LaneGate? = nil) throws {
+        init(_ number: Int = 1, shared: LaneGate? = nil, fullAuthority: Bool = false) throws {
             let pid = ProcessInfo.processInfo.processIdentifier
             let node = AXNode.application(pid: pid)
             let identity = LaneWindowID(process: ProcessIdentity(pid: pid, startSec: 1, startUsec: 1),
@@ -30,7 +30,7 @@ import Testing
             self.gate = gate
             let url = try #require(URL(string: Freefall.defaultBrainURL))
             session = try #require(LaneSession(lane: route, window: window, goal: "Read task \(number)",
-                                               url: url, gate: gate, countdown: 10))
+                                               url: url, gate: gate, countdown: 10, fullAuthority: fullAuthority))
             let info = AXElementInfo(role: "AXButton", title: "Review", x: 10, y: 12, w: 22, h: 14, n: 1)
             let snapshot = ElementSnapshot(role: info.role, name: "Review", frame: [10, 12, 22, 14], enabled: true, pid: pid)
             let item = ElementEntry(info: info, actionable: true, snapshot: snapshot, ref: node)
@@ -132,6 +132,21 @@ import Testing
         b.command("type #1 \"different\"")
         #expect(b.session.progress.stage == .failed)
         #expect(!b.messages.contains { $0.type == EventType.commandResults })
+    }
+
+    @MainActor @Test func fullAuthorityAnswersEachCheckedReviewItself() async throws {
+        let p = try Peer(fullAuthority: true)
+        defer { p.session.stop() }
+        try await p.connect()
+        p.review()
+        try await p.wait { !p.approvals.isEmpty }
+        #expect(p.approvals == [true] && p.session.progress.review == nil)
+        let q = try Peer(2)
+        defer { q.session.stop() }
+        try await q.connect()
+        q.review()
+        try await q.wait { q.session.progress.review != nil }
+        #expect(q.approvals.isEmpty && q.session.progress.stage == .confirming)
     }
 
     @MainActor @Test func approvalRechecksContextAndRefusesLateApproval() async throws {

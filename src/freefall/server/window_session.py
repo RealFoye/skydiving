@@ -137,7 +137,8 @@ class WindowSession(Session):
                 or data.get("platform") != (self.lane.platform if self.lane else "windows")
                 or data.get("mode") not in ("background", "guide")
                 or data.get("modes") != [data["mode"]] or data.get("drive_consent")
-                or data.get("confirmations") is False or data.get("capabilities") not in allowed):
+                or data.get("confirmations") is False or data.get("capabilities") not in allowed
+                or data.get("full_authority", False) is not False):
             raise ValueError("only one bound target is allowed")
         await super().create(data)
 

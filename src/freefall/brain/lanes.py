@@ -54,7 +54,8 @@ class Lane:
                 or data.get("mode") != "background" or data.get("modes") != ["background"]
                 or data.get("capture") != "app" or data.get("displays", []) != []
                 or data.get("app_notes", False) is not False or data.get("drive_consent", False) is not False
-                or data.get("confirmations", True) is not True or data.get("capabilities") != ["ax.elements"]):
+                or data.get("confirmations", True) is not True or data.get("capabilities") != ["ax.elements"]
+                or data.get("full_authority", False) is not False):
             raise ValueError("lane requires one private background window")
         return cls(slot, label, group, platform, window)
 

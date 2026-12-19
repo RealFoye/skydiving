@@ -920,7 +920,7 @@ class Brain:
         if cmd.pen_path:
             self._trace_clean = False
             return
-        if "confirmed by user" in verdict.reason or "confirmations off" in verdict.reason:
+        if any(m in verdict.reason for m in ("confirmed by user", "confirmations off", "full authority")):
             self._trace_clean = False
             return
         if cmd.verb == "open":

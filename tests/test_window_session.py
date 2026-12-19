@@ -62,13 +62,14 @@ def test_framed_transport_and_all_short_reads():
 @pytest.mark.parametrize("override", [
     {"capture": "screen"}, {"target_app": ""}, {"platform": "macos"}, {"modes": ["background", "drive"]},
     {"drive_consent": True}, {"mode": "drive"}, {"capabilities": ["ax.elements", "live"]},
-    {"confirmations": False},
+    {"confirmations": False}, {"full_authority": True}, {"full_authority": "yes"},
 ])
 def test_private_endpoint_cannot_expand_permissions(override):
     async def run():
         pipe = Pipe()
         pipe.put("session.create", {**CREATE, **override})
-        await run_session(lambda: None, False, pipes=pipe)
+        # A refused create closes at once; an accepted one would wait forever.
+        await asyncio.wait_for(run_session(lambda: None, False, pipes=pipe), 10)
         assert pipe.closed and pipe.outbox.empty()
     asyncio.run(run())
 

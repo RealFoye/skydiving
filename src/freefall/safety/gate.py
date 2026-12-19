@@ -40,6 +40,10 @@ empty too. Everything else takes the normal path.
 semantic target. A named risk, protected shortcut, physical click/drag,
 transfer or missing safety evidence cannot be waived.
 
+`full_authority=True` is the user's explicit opt-in to never be asked: every
+`confirm` verdict runs as if approved. Every `deny` still denies (protected
+inputs, dangerous shell text, scope refusals), and the kill switch still stops.
+
 `platform` is the client's OS (session.create; None: the brain's own OS).
 On Windows and Linux, Shift+Delete confirms and ctrl navigation combos skip
 the risk check; the Windows shell deny rules apply to a Windows client.
@@ -439,6 +443,7 @@ class SafetyGate:
         confirmations: bool = True,
         platform: str | None = None,
         fast_path: bool = True,
+        full_authority: bool = False,
     ):
         self.fast_path = fast_path
         # The client's OS (session.create); None: the brain's own OS.
@@ -452,6 +457,7 @@ class SafetyGate:
         self.confirm = confirm
         self.live = live
         self.confirmations = confirmations
+        self.full_authority = full_authority
         self.held: set[str] = set()
         pc = self.platform != "macos"
         self.confirm_combos = CONFIRM_COMBOS + WINDOWS_CONFIRM_COMBOS if pc else CONFIRM_COMBOS
@@ -758,6 +764,8 @@ class SafetyGate:
     async def finalize(self, cmd: Command, v: Verdict) -> Verdict:
         """Ask the user for confirmation in command order."""
         v = self.ordered_verdict(cmd, v)
+        if v.action == "confirm" and self.live and self.full_authority:
+            v = Verdict("allow", v.reason + " (full authority)", v.risk, v.decision_ms, v.backend)
         if v.action == "confirm" and self.live:
             ok = False
             if self.confirm is not None:

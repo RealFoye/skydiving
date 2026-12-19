@@ -41,7 +41,7 @@ Parallel windows use separate bundled sessions. The provider receives each task'
 - 对多步骤请求，所选模型可能多次收到原始指令和所依赖的上一步结果。读取屏幕时还会收到画面。同一画面的独立分析可以并行，可能增加模型用量。确认框可以显示将发送的正文，请留意旁人和屏幕共享。
 - 记忆可将部分近期任务和偏好加入后续请求；开启记忆时，本机可记录脱敏后的语义操作路径（`~/.skydiving/verified-paths.json`，0600 权限，不存坐标、正文、密码或人名），可通过「清空记忆」或 `freefall paths clear` 一键删除。应用备注可能在相关应用处于前台或作为操作对象时发送。用本机模型时，也要单独检查语音、朗读、实时和安全检查的配置。
 - 演练会阻止实际执行。选择云模型演练时仍可能发出请求。想离线检查，请用[隔离自检](AGENT_START.md)。连按两次 Esc 停止操作，退出应用可结束当前共享。另行启动的服务由启动者管理。
-- 减少低风险询问只适用于普通输入框。识别到的高风险操作、跨步骤传值和按坐标点击或拖动仍需确认。密码框不接受自动操作。识别到的名字和窗口可能有误。微信和 QQ 的专用流程要求单独确认对象和正文。起草请求只填草稿。通用接管对其他界面的识别取决于应用提供的信息和模型判断。结果不明时，先检查目标应用。
+- 减少低风险询问只适用于普通输入框。识别到的高风险操作、跨步骤传值和按坐标点击或拖动仍需确认。打开“全权模式”后不再询问任何操作，包括发送消息，看错或点错会直接生效；密码框和危险系统命令仍不碰。密码框不接受自动操作。识别到的名字和窗口可能有误。微信和 QQ 的专用流程要求单独确认对象和正文。起草请求只填草稿。通用接管对其他界面的识别取决于应用提供的信息和模型判断。结果不明时，先检查目标应用。
 
 ## What may be shared?
 
@@ -61,7 +61,7 @@ Multi-step tasks can send the original request and prerequisite outputs to your 
 
 Enabled memory, verified semantic shortcuts (`~/.skydiving/verified-paths.json`, owner-only, storing abstract control names without coordinates, bodies, passwords, or recipients; cleared via Clear memory or `freefall paths clear`), and per-app notes may add context to prompts. Check all service choices even when the main model is local. Rehearsal suppresses actions but may still contact a selected cloud model. Use the [isolated self-test](AGENT_START.md) for an offline check.
 
-Press Esc twice to stop actions. Quit the app to end sharing. A separately started service has its own lifecycle. Reducing optional prompts applies only to ordinary named fields. Detected high-risk actions, transfers between steps and pointer clicks or drags still require approval. Secure inputs are blocked. Supervise execution. The WeChat and QQ shortcuts require a separate recipient and message review. Draft requests only fill a draft. General controls depend on the app and model. Check the destination before retrying.
+Press Esc twice to stop actions. Quit the app to end sharing. A separately started service has its own lifecycle. Reducing optional prompts applies only to ordinary named fields. Detected high-risk actions, transfers between steps and pointer clicks or drags still require approval. With Full authority on, nothing asks, sending messages included, and mistakes take effect at once; password fields and dangerous system commands stay off limits. Secure inputs are blocked. Supervise execution. The WeChat and QQ shortcuts require a separate recipient and message review. Draft requests only fill a draft. General controls depend on the app and model. Check the destination before retrying.
 
 ## Mac 并行任务 · Parallel tasks on Mac
 

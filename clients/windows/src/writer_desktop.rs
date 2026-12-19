@@ -634,6 +634,8 @@ struct Request {
     steer: Option<Arc<steer::Control>>,
     lane: Option<LaneHandle>,
     auto_actions: bool,
+    /// Full authority: the user chose never to be asked. Target checks stay.
+    full_authority: bool,
     takeover: bool,
     read_after: bool,
     baseline: Option<Vec<Row>>,
@@ -682,6 +684,11 @@ impl Request {
     fn confirm(&mut self, description: String) -> Result<(), Issue> {
         self.lane_checkpoint()?;
         self.valid()?;
+        if self.full_authority {
+            // No prompt, no lane preview. The checks above that the target
+            // window is still the one chosen are not skipped.
+            return Ok(());
+        }
         if self.lane.is_some() {
             self.events
                 .send(Event::LanePreview(Instant::now(), description))
@@ -1196,9 +1203,73 @@ impl Window {
         }
     }
 
+    /// A yes/no before a task. Full authority answers yes without asking.
+    fn agree(&self, question: &str) -> bool {
+        self.prefs.full_authority_v1 || ask(self.h, question)
+    }
+
+    pub(super) fn toggle_full_authority(&mut self) {
+        let busy = self.desktop.busy() || self.editor.busy();
+        if self.prefs.full_authority_v1 {
+            self.prefs.full_authority_v1 = false;
+            if busy {
+                self.cancel_current();
+            }
+            let saved = self.persist();
+            unsafe {
+                SendMessageW(self.child(FULL_AUTH), BM_SETCHECK, Some(WPARAM(0)), None);
+            }
+            self.tell(if saved {
+                tr(
+                    "已关闭全权模式，恢复按设置询问。",
+                    "Full authority off. Prompts follow your settings again.",
+                )
+            } else {
+                tr(
+                    "已为本次关闭全权模式，但未能写入配置，下次启动可能恢复。",
+                    "Full authority is off for this run, but saving failed; it may return on restart.",
+                )
+            });
+            return;
+        }
+        if busy {
+            self.tell(tr(
+                "请先停止当前任务，再更改全权模式。",
+                "Stop the active task before changing full authority.",
+            ));
+            return;
+        }
+        let warning = tr(
+            "开启后，Skydiving 执行任务时不再询问你：开始任务前的说明、读取窗口、发送、删除、付款等高风险按钮、跨窗口传值和按位置点击拖动都会直接执行，看错或点错都会直接生效。\n\n密码框和危险系统命令仍然不碰。你可随时取消勾选，或按 Esc/停止。\n\n确认了解风险并开启全权模式？",
+            "Skydiving will no longer ask during tasks: task-start notices, window reads, high-risk buttons (send, delete, pay), transfers between windows and pointer clicks and drags all run at once. Mistakes take effect immediately.\n\nPassword fields and dangerous system commands stay off limits. Uncheck anytime, or press Esc/Stop.\n\nAcknowledge the risks and turn on full authority?",
+        );
+        if ask(self.h, warning) && !(self.desktop.busy() || self.editor.busy()) {
+            self.prefs.full_authority_v1 = true;
+            let saved = self.persist();
+            unsafe {
+                SendMessageW(self.child(FULL_AUTH), BM_SETCHECK, Some(WPARAM(1)), None);
+            }
+            self.tell(if saved {
+                tr(
+                    "已开启全权模式，执行任务时不再询问。",
+                    "Full authority on. Tasks no longer ask.",
+                )
+            } else {
+                tr(
+                    "全权模式仅本次生效，未能保存设置。",
+                    "Full authority is on for this session only. Settings could not be saved.",
+                )
+            });
+        } else {
+            unsafe {
+                SendMessageW(self.child(FULL_AUTH), BM_SETCHECK, Some(WPARAM(0)), None);
+            }
+            self.tell(tr("未开启全权模式。", "Unchanged. Full authority stays off."));
+        }
+    }
+
     fn authorize_read(&self, t: &Target) -> bool {
-        ask(
-            self.h,
+        self.agree(
             &format!(
                 "{}\n\n{}",
                 label(t),
@@ -1719,7 +1790,7 @@ impl Window {
                 "仅在可用控件少于 3 个时，临时采集所选窗口的画面，在本机识别中英文。可能含私人内容。只读预览最多保留 5 分钟，不发送给模型，不自动操作。继续？",
                 "If fewer than 3 controls are available, capture only this window for local Chinese/English OCR? The preview may contain private data and clears within 5 minutes. No model or automated action.",
             );
-            if !ask(self.h, &format!("{}\n\n{disclosure}", label(&t))) {
+            if !self.agree(&format!("{}\n\n{disclosure}", label(&t))) {
                 self.status(tr("已取消，未采集画面。", "Cancelled before capture."));
                 return;
             }
@@ -1926,7 +1997,7 @@ impl Window {
                 ask_text
             };
             let ask_text = format!("{}\n\n{}\n{}", tr("本次任务", "Task"), line, ask_text);
-            if !ask(self.h, &ask_text) {
+            if !self.agree(&ask_text) {
                 self.status(tr("未开始，未获取画面。", "Cancelled before capture."));
                 return;
             }
@@ -1995,6 +2066,7 @@ impl Window {
             steer: steer.clone(),
             lane: None,
             auto_actions: self.prefs.auto_actions_v1,
+            full_authority: self.prefs.full_authority_v1,
             takeover,
             read_after: false,
             baseline: None,

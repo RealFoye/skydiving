@@ -165,7 +165,8 @@ final class LaneBoard: ObservableObject {
         sessions = selection.enumerated().compactMap { index, window in
             guard let lane = LaneIdentity(number: index + 1, group: id, window: window.identity),
                   let session = LaneSession(lane: lane, window: window, goal: goals[index], url: url,
-                                            gate: gate, countdown: state.countdown) else { return nil }
+                                            gate: gate, countdown: state.countdown,
+                                            fullAuthority: state.fullAuthority) else { return nil }
             session.onProgress = { [weak self] status in
                 guard let self, self.group == id, self.statuses.indices.contains(index) else { return }
                 self.statuses[index] = status

@@ -12,6 +12,9 @@ public struct SessionConfig {
     public var captureMode: CaptureMode = .defaultMode
     /// Ask for optional low-risk cautions. High-risk confirmations remain mandatory.
     public var confirmations = true
+    /// Full authority: the user's explicit choice to never be asked during a
+    /// task. The brain runs what it would ask about; denials still deny.
+    public var fullAuthority = false
     public var writingDrafts = false
     public var reviewDictation = false
     /// How long the confirmation pill waits before answering no. The brain's
@@ -356,6 +359,7 @@ public final class ClientSession {
         var data = (try? JSONValue.from(create)) ?? [:]
         if case .object(var o) = data {
             o["drive_consent"] = .bool(config.driveConsent)
+            if config.fullAuthority { o["full_authority"] = .bool(true) }
             data = .object(o)
         }
         connection.send(Envelope(type: EventType.sessionCreate, ts: clock.now(), data: data))
@@ -1166,6 +1170,13 @@ public final class ClientSession {
         }
         confirmGuard.propose(confirmID: r.confirm_id, cmdID: r.cmd_id ?? "", context: currentConfirmContext(),
                              operation: r.operation, table: r.element_table)
+        // A brain that does not know full authority may still ask: answer at
+        // once. The guard still checks that the target has not changed.
+        if config.fullAuthority && steering.restrictedTask == nil {
+            events.log("confirmation approved by full authority")
+            replyConfirm(id: r.confirm_id, approved: true)
+            return
+        }
         if let o = overlay {
             var summary = r.summary
             if steering.restrictedTask != nil, let line = r.operation,

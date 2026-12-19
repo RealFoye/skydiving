@@ -203,6 +203,20 @@ final class AppState: ObservableObject {
             pendingText.isEmpty && TaskBook.activeIndex(session: brainSession, in: tasks) == nil
             && demo != .running && !localBusy
     }
+    /// Full authority: the user's explicit choice to never be asked during a
+    /// task, messages included. Password fields, dangerous commands and Esc
+    /// twice stay as they are. Off until the user accepts the risk dialog.
+    @Published private(set) var fullAuthority = false
+    @discardableResult
+    func setFullAuthority(_ enabled: Bool, acknowledged: Bool = false) -> Bool {
+        guard !enabled || (acknowledged && canChangeConfirmation) else { return false }
+        guard fullAuthority != enabled else { return true }
+        if !enabled && !canChangeConfirmation { stop() }
+        fullAuthority = enabled
+        defaults.set(enabled, forKey: "fullAuthorityV1")
+        if session != nil || status == .connecting { connect() }
+        return true
+    }
     @discardableResult
     func setAutomaticActions(_ enabled: Bool, acknowledged: Bool = false) -> Bool {
         guard !enabled || (acknowledged && canChangeConfirmation) else { return false }
@@ -220,6 +234,9 @@ final class AppState: ObservableObject {
     /// Makes a document request that may run. nil: the real file and app
     /// work. Tests replace it so no file is written and no app is opened.
     var documentRunner: ((DocumentDraft) -> Void)?
+    /// Runs a message under full authority. nil: the real app. Tests replace
+    /// it so nothing is sent.
+    var chatRunner: ((ChatDraft, Bool) -> Void)?
     var localTicket = UUID()
     var writingReview: UUID?
     var writingSent = false
@@ -568,6 +585,7 @@ final class AppState: ObservableObject {
         let d = store
         showFloatingBar = d.object(forKey: "showFloatingBar") as? Bool ?? true
         confirmRisky = d.bool(forKey: "automaticActionsAcknowledgedV1") == false
+        fullAuthority = d.bool(forKey: "fullAuthorityV1")
         // Not ⌃Space on a Mac where macOS switches the input source on it: the
         // default, and a saved ⌃Space once (the popover says so). Sample and
         // self-test settings keep the plain default.
@@ -1004,7 +1022,8 @@ final class AppState: ObservableObject {
         cfg.driveConsent = driveConsent
         cfg.captureMode = captureMode
         cfg.targetApp = captureMode == .app ? sharedApp : nil  // Private mode: input and capture stay in that app
-        cfg.confirmations = confirmRisky
+        cfg.confirmations = confirmRisky && !fullAuthority
+        cfg.fullAuthority = fullAuthority
         cfg.confirmCountdown = Double(countdown)
         cfg.captureEnabled = disclosureAccepted
         cfg.captureOnDemand = captureOnDemand
@@ -1164,9 +1183,10 @@ final class AppState: ObservableObject {
             // Word, TXT and Notes requests run at once; composed text is
             // written as soon as it is drafted (finishWriting).
             if documentDraft?.instruction != nil { startWriting() } else { writeDocumentDirectly() }
-            // Even a literal delivery request only prepares the review.
-            // The separate confirmation button binds the recipient and body.
-            if let chatDraft, matchesDirectDelivery(chatDraft, input: t) {
+            // Without full authority even a literal delivery request only
+            // prepares the review: the button binds the recipient and body.
+            if fullAuthority { runChatDirectly() }
+            if !fullAuthority, let chatDraft, matchesDirectDelivery(chatDraft, input: t) {
                 localFeedback = tr("请核对对象和正文，再点「确认并发送」。", "Review the recipient and text, then choose Confirm and send.")
             }
             return

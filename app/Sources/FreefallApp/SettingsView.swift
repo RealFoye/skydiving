@@ -122,6 +122,34 @@ struct SettingsView: View {
         }
     }
 
+    @ViewState private var askFullAuthority = false
+    var fullAuthorityChoice: some View {
+        Toggle(isOn: Binding(get: { state.fullAuthority }, set: { on in
+            if on { askFullAuthority = true } else { state.setFullAuthority(false) }
+        })) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(tr("全权模式", "Full authority")).font(.headline)
+                Text(state.fullAuthority
+                     ? tr("已开启。执行任务时不再询问，发送、删除、付款和按坐标操作都会直接执行。密码框和危险系统命令仍不碰，连按两次 Esc 随时停止。",
+                          "On. Tasks never ask: sending, deleting, paying and pointer actions run at once. Password fields and dangerous system commands stay off limits. Press Esc twice to stop.")
+                     : (state.canChangeConfirmation
+                        ? tr("默认关闭。开启后执行任务时不再弹出任何确认。", "Off by default. When on, tasks never stop to ask.")
+                        : tr("请先结束当前任务或录音。", "Finish the current task or recording first.")))
+                    .font(T.callout).foregroundStyle(state.fullAuthority ? P.cutaway : OB.ink2).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .disabled(!state.fullAuthority && !state.canChangeConfirmation)
+        .alert(tr("开启全权模式？", "Turn on full authority?"), isPresented: $askFullAuthority) {
+            Button(tr("取消", "Cancel"), role: .cancel) {}
+            Button(tr("了解风险，开启", "Accept risk and enable"), role: .destructive) {
+                state.setFullAuthority(true, acknowledged: true)
+            }
+        } message: {
+            Text(tr("开启后，Skydiving 执行任务时不再询问你，包括发送消息、删除、付款、按坐标点击和跨窗口传值，看错或点错都会直接生效。密码框和危险系统命令仍然不碰。此设置会保留到你主动关闭，连按两次 Esc 随时停止。",
+                    "Skydiving will no longer ask before any action, including sending messages, deleting, paying, pointer clicks and transfers between windows. Mistakes take effect at once. Password fields and dangerous system commands stay off limits. This stays on until you turn it off. Press Esc twice to stop at any time."))
+        }
+    }
+
     var general: some View {
         VStack(alignment: .leading, spacing: 18) {
             PaperGroup(tr("界面", "Interface")) {
@@ -142,6 +170,7 @@ struct SettingsView: View {
                     ModeSegments(mode: $state.mode, driveAllowed: state.driveConsent).frame(width: 328)
                 }
                 confirmationChoice
+                fullAuthorityChoice
             }
             PaperGroup(tr("初次设置", "Setup")) {
                 LabeledContent(tr("新手引导", "Onboarding")) {
@@ -200,6 +229,7 @@ struct SettingsView: View {
     var safetySection: some View {
         PaperGroup(tr("操作确认", "Safety")) {
             confirmationChoice
+            fullAuthorityChoice
             if isStatic {
                 LabeledContent(tr("确认时限", "Countdown")) {
                     Text(tr("\(state.countdown) 秒", "\(state.countdown) s")).font(T.mono.monospacedDigit())
@@ -211,7 +241,7 @@ struct SettingsView: View {
                     Text(tr("超过时限仍未确认，Skydiving 会取消这次操作。", "Without approval, the action is cancelled when time runs out.")).font(T.callout).foregroundStyle(P.ink2)
                 }
             }
-            .disabled(!state.confirmRisky)
+            .disabled(!state.confirmRisky || state.fullAuthority)
             }
             Toggle(isOn: $state.driveConsent) {
                 VStack(alignment: .leading, spacing: 2) {

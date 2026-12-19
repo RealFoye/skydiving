@@ -55,6 +55,36 @@ import Testing
         #expect(s.pendingText.isEmpty)
     }
 
+    @MainActor @Test func fullAuthorityIsAnInformedIdleOptInAndSendsMessagesWithoutAClick() throws {
+        let s = onboardingState()
+        #expect(!s.fullAuthority)
+        #expect(!s.setFullAuthority(true))
+        s.localBusy = true
+        #expect(!s.setFullAuthority(true, acknowledged: true) && !s.fullAuthority)
+        s.localBusy = false
+        s.mode = .background
+        s.status = .connecting
+        var sent: [(ChatDraft, Bool)] = []
+        s.chatRunner = { sent.append(($0, $1)) }
+        s.ask("微信给小林发一条消息说明天见")
+        #expect(s.chatDraft?.recipient == "小林" && sent.isEmpty)
+        s.discardDraft()
+        s.status = .off
+        #expect(s.setFullAuthority(true, acknowledged: true) && s.fullAuthority)
+        #expect(AppState(store: s.defaults).fullAuthority)
+        s.status = .connecting
+        s.ask("微信给小林发一条消息说明天见")
+        #expect(sent.count == 1 && sent.first?.0.recipient == "小林" && sent.first?.0.body == "明天见")
+        #expect(sent.first?.1 == true && s.localFeedback?.contains("确认并发送") != true)
+        s.discardDraft()
+        s.mode = .dryRun
+        s.ask("微信给小林发一条消息说明天见")
+        #expect(sent.count == 1)
+        s.discardDraft()
+        s.status = .off
+        #expect(s.setFullAuthority(false) && !AppState(store: s.defaults).fullAuthority)
+    }
+
     @MainActor @Test func composingNeverWritesOrInterpretsTheReply() throws {
         let s = onboardingState()
         s.mode = .background

@@ -7,16 +7,18 @@
 按作者实测反馈，去掉三处多余的确认，Mac 和 Windows 都改了。
 - 语音识别完直接执行：终稿显示约 1.25 秒后自动发出，期间可按 Esc 或“编辑”。想每次先确认，可在设置里打开“发送前核对语音”。发给相似名称的联系人、中途改口时，仍会先请你核对。
 - 搜索交给 Agent 直接在浏览器里做，不再弹出“公开检索”面板。面板只在点放大镜或“公开检索…”时打开。
-- 后台和接管模式下，新建 Word、新建 TXT、备忘录插图直接完成；要模型起草的正文生成后直接写入。演练模式仍只预览。给别人发消息仍要“确认并发送”。
+- 后台和接管模式下，新建 Word、新建 TXT、备忘录插图直接完成；要模型起草的正文生成后直接写入。演练模式仍只预览。给别人发消息仍要“确认并发送”，开了全权模式就直接发。
 - 修好第 32 版的误锁：“用百度搜索某大学官网”里的“官网”是要搜的对象，不再被当成“只能在官网里搜”，任务不会一步都不执行就结束。真正的“在官网里搜”，现在可以先打开浏览器、输入官网地址、点链接进去；跳百度、用 `site:` 搜、把词打进地址栏或 Safari 智能搜索栏仍会被拦下。
+- 新增“全权模式”（默认关闭，在设置的“操作确认”里打开，开启时要先确认一次风险）。开启后执行任务不再弹任何确认：发送、删除、付款、按坐标点击、跨窗口传值、并行任务的每一步、发消息都直接执行，Windows 开始任务前的说明也不再弹。仍然不碰密码框，不执行危险的系统命令，“只在官网里搜”这类范围限制照旧，连按两次 Esc 随时停止。
 
 ### v37 (English)
 
 Three extra approval steps removed after the author's own testing, on Mac and Windows.
 - Dictation runs at once: the final text shows for about 1.25 seconds, then it is sent. Esc or Edit stops it. Turn on Review dictation before sending to confirm every time. Similar contact names and mid-task corrections still ask first.
 - Searches are done by the agent in your browser. The public-search panel opens only from the magnifier or Public search….
-- In Background and Take over, a new Word document, text file or note is made directly, and drafted text is written as soon as it is ready. Rehearse still only previews. Messages to people still need Confirm and send.
+- In Background and Take over, a new Word document, text file or note is made directly, and drafted text is written as soon as it is ready. Rehearse still only previews. Messages to people still need Confirm and send, unless full authority is on.
 - Fixed a v32 over-lock: in "search Baidu for a university's official site" the site is what to find, not where to search, so the task no longer ends before its first step. A real in-site search may now open the browser, enter the site's own address and follow links. Search engines, `site:` queries and terms typed into the address bar or Safari's Smart Search field are still refused.
+- New Full authority setting (off by default, under Safety; turning it on asks you to accept the risk once). While on, tasks never stop to ask: sends, deletions, payments, pointer clicks, transfers between windows, each parallel-task step and messages run at once, and Windows no longer shows its task-start notice. Password fields, dangerous system commands and scope limits such as "search only this site" still apply. Press Esc twice to stop.
 
 ### v25–v36 · 2026-12-19
 

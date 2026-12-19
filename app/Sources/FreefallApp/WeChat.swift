@@ -211,6 +211,15 @@ enum WeChatSearch {
 }
 
 extension AppState {
+    /// Full authority: a message request runs without the Confirm and send
+    /// click. An unclear or duplicate name still stops for a choice.
+    func runChatDirectly() {
+        guard fullAuthority, let chat = chatDraft, chat.valid, !requiresNameChoice, !writeLocked, !localBusy,
+              localDenial(for: chat.channel.bundle) == nil else { return }
+        if let chatRunner { chatRunner(chat, deliveryRequested); return }
+        prepareChat(chat, send: deliveryRequested)
+    }
+
     func prepareChat(_ chat: ChatDraft, send: Bool = false) {
         let bundle = chat.channel.bundle
         let confirmation = confirmRisky

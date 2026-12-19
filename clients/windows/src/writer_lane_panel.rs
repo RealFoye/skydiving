@@ -472,14 +472,11 @@ impl Window {
             "每个窗口分别发送本路任务、应用名、可见控件名称和位置及本路步骤记录。可能含私人信息。不录音、不发画面、不读剪贴板、不跨窗口传值。\n\n每步需你核对。只用后台控件，填写也可能触发提交。暂停不延长核对时间。保持本窗口在前台，按 Esc 或「全部停止」中止。已提交的操作无法撤销。\n\n开始这些独立任务？",
             "Each task shares its own instruction, app name, visible control labels and positions, and step history. These may include private data. No audio, images, clipboard access or transfers between windows.\n\nReview every step. Background controls only. Filling a field may submit it. Pausing does not extend review deadlines. Keep this panel active. Esc or Stop all cancels pending work. Submitted actions cannot be undone.\n\nStart these separate tasks?",
         );
-        if !ask(
-            self.h,
-            &format!(
-                "{} · {}\n{destination}\n\n{titles}\n\n{disclosure}",
-                name(provider),
-                self.prefs.model
-            ),
-        ) {
+        if !self.agree(&format!(
+            "{} · {}\n{destination}\n\n{titles}\n\n{disclosure}",
+            name(provider),
+            self.prefs.model
+        )) {
             self.status(tr("未开始，未读取目标控件。", "Cancelled before reading controls."));
             return;
         }

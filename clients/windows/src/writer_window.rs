@@ -66,6 +66,7 @@ const TRANSFER: usize = 158;
 const FORGET_TEXT: usize = 159;
 const SUMMARIZE: usize = 160;
 const AUTO_ACT: usize = 161;
+const FULL_AUTH: usize = 162;
 const DESK_IDS: &[usize] = &[
     READ_TEXT,
     RESULTS,
@@ -87,7 +88,7 @@ const WRITING_IDS: &[usize] = &[
 ];
 const CONFIG_IDS: &[usize] = &[
     6, 7, 8, 9, PROVIDER, MODEL, KEY, REMEMBER, FORGET, SERVICE, GUIDE, NOTICE, BIND, DISABLE, KEYS, 11, VBIND,
-    VDISABLE, VKEYS, AUTO_ACT,
+    VDISABLE, VKEYS, AUTO_ACT, FULL_AUTH,
 ];
 fn problem(err: Problem) -> &'static str {
     match err {
@@ -669,6 +670,22 @@ impl Window {
                 Some(WPARAM(usize::from(win.prefs.auto_actions_v1))),
                 None,
             );
+            control(
+                FULL_AUTH,
+                w!("BUTTON"),
+                tr(
+                    "全权模式：执行任务时不再询问（密码框和危险系统命令仍不碰）",
+                    "Full authority: never ask during a task (password fields and dangerous commands stay off limits)",
+                ),
+                WS_TABSTOP.0 | BS_CHECKBOX as u32,
+                0,
+            )?;
+            SendMessageW(
+                win.child(FULL_AUTH),
+                BM_SETCHECK,
+                Some(WPARAM(usize::from(win.prefs.full_authority_v1))),
+                None,
+            );
             label(3, tr("写作要求（可选）", "Writing request (optional)"), 1)?;
             control(REQUEST, w!("EDIT"), "", field | ES_AUTOHSCROLL as u32, 3)?;
             button(GENERATE, tr("AI 起草", "Draft with AI"))?;
@@ -1007,7 +1024,8 @@ impl Window {
             place(VBIND, w - p - px(218), px(369), px(127), px(35));
             place(VDISABLE, w - p - px(83), px(369), px(83), px(35));
             place(AUTO_ACT, p, px(412), w - 2 * p, px(28));
-            place(NOTICE, p, px(446), w - 2 * p, bottom - px(452));
+            place(FULL_AUTH, p, px(444), w - 2 * p, px(28));
+            place(NOTICE, p, px(478), w - 2 * p, bottom - px(484));
             place(3, p, px(68), w - 2 * p, px(24));
             place(REQUEST, p, px(96), w - 2 * p - px(144), px(34));
             place(GENERATE, w - p - px(134), px(95), px(134), px(36));
@@ -1743,6 +1761,7 @@ impl Window {
                 self.bind(None);
             }
             AUTO_ACT => self.toggle_auto_actions(),
+            FULL_AUTH => self.toggle_full_authority(),
             SETTINGS if self.desktop.open => {
                 let launched = std::env::current_exe().and_then(|path| Command::new(path).arg("--practice").spawn());
                 self.status(if launched.is_ok() {
@@ -2132,6 +2151,7 @@ pub fn check_controls(dir: &Path) -> Result<(), ()> {
     if !win.settings
         || win.worker.is_some()
         || unsafe { SendMessageW(win.child(AUTO_ACT), BM_GETCHECK, None, None).0 != 0 }
+        || unsafe { SendMessageW(win.child(FULL_AUTH), BM_GETCHECK, None, None).0 != 0 }
     {
         return Err(());
     }

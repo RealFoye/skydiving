@@ -93,8 +93,12 @@ import Testing
         #expect(p.messages.last?.data["lane_paused"]?.bool == true)
         p.session.togglePause()
         try await p.wait { p.session.progress.stage == .running }
-        #expect(p.messages.last?.data["lane_paused"]?.bool == false)
-        #expect(p.messages.contains { $0.type == EventType.axElements && $0.data["unchanged"]?.bool == true })
+        // The 0.8 s refresh timer may already have appended another table on a
+        // slow machine, so find the latest pause state instead of the last
+        // message: it must say resumed, sent after the republished table.
+        let resumed = try #require(p.messages.lastIndex { $0.data["lane_paused"] != nil })
+        #expect(p.messages[resumed].data["lane_paused"]?.bool == false)
+        #expect(p.messages[..<resumed].contains { $0.type == EventType.axElements && $0.data["unchanged"]?.bool == true })
         #expect(p.messages.filter { $0.type == EventType.inputTextAppend }.count == 1)
         #expect(p.socket.sentFrames == 0)
     }

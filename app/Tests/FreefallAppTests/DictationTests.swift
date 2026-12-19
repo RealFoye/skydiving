@@ -9,7 +9,6 @@ import Testing
 private func dictationState() -> AppState {
     let state = onboardingState()
     state.macMandarin = true
-    state.reviewSpeech = false // exercise the opt-in release-to-submit mode
     state.status = .connecting // queue text; don't start a session
     state.micPermission = { .authorized }
     state.startMicrophone = {}
@@ -43,6 +42,45 @@ private func dictationState() -> AppState {
     #expect(s.pendingText.map(\.text) == ["明天开会"])
     #expect(s.draft == "保留草稿")
     #expect(s.audioSeq == 0 && s.session == nil)
+}
+
+/// The user asked for this: the recognized text is shown, then sent with no
+/// click. Removing the default (or the auto-send) must fail here.
+@MainActor
+@Test func aFreshInstallSendsDictationWithoutAClick() async {
+    let s = dictationState()
+    #expect(!s.reviewSpeech && s.releaseLabel == tr("松开发送", "Release to send"))
+    s.recognizeMandarin = { _ in "用浏览器搜索今天的天气" }
+    s.startListening()
+    s.mic.onChunk?(Data([1, 2]))
+    s.stopListening()
+    for _ in 0..<1_000 {
+        if s.transcriptIsFinal { break }
+        await Task.yield()
+    }
+    #expect(s.transcriptIsFinal && !s.transcriptAwaitsReview && s.pendingText.isEmpty)
+    await s.recognition?.value
+    #expect(s.pendingText.map(\.text) == ["用浏览器搜索今天的天气"])
+    #expect(s.speechCaption == nil && s.dictationID == nil && !s.transcribing)
+}
+
+/// Turning the setting on holds every final transcript for an explicit Confirm.
+@MainActor
+@Test func theReviewSettingHoldsDictationUntilConfirmed() async throws {
+    let s = dictationState()
+    s.reviewSpeech = true
+    #expect(s.releaseLabel == tr("松开核对", "Release to review"))
+    s.recognizeMandarin = { _ in "打开计算器" }
+    s.startListening()
+    let id = try #require(s.dictationID)
+    s.mic.onChunk?(Data([1, 2]))
+    s.stopListening()
+    await s.recognition?.value
+    #expect(s.transcriptAwaitsReview && s.pendingText.isEmpty)
+    s.confirmCaption(id: id, explicit: false)
+    #expect(s.pendingText.isEmpty)
+    s.confirmCaption(id: id)
+    #expect(s.pendingText.map(\.text) == ["打开计算器"])
 }
 
 @MainActor
@@ -234,6 +272,7 @@ func mandarinAudioReachesLocalDraftReview() async throws {
 @MainActor
 @Test func onlyTheCurrentFinalServerClipCanPrepareOneDraft() async throws {
     let state = onboardingState()
+    state.reviewSpeech = true // hold the final so the clip checks can be observed
     state.mode = .background
     state.status = .connecting
     state.macMandarin = false

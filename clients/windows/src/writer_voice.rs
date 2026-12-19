@@ -311,7 +311,7 @@ pub(super) fn line(stage: Stage) -> &'static str {
         Stage::Opening => tr("正在打开麦克风…", "Opening mic…"),
         Stage::Listening => tr("正在听 · 松开结束", "Listening · release"),
         Stage::Decoding => tr("正在本机识别…", "Transcribing…"),
-        Stage::Review => tr("请校对 · Esc 取消", "Review · Esc cancels"),
+        Stage::Review => tr("即将执行 · Esc 取消", "Sending · Esc cancels"),
     }
 }
 impl Window {
@@ -447,12 +447,31 @@ impl Window {
                     self.caption.update(Stage::Review, Some(words));
                     self.update_float();
                 }
-                Notice::Done(r) => self.finish_voice(r),
+                Notice::Done(r) => {
+                    // The user's rule: the recognized request runs at once,
+                    // through the same checks as its button. Esc cancels
+                    // during the short preview; corrections are not run here.
+                    if self.finish_voice(r) {
+                        self.run_dictation();
+                    }
+                }
             }
         }
     }
 
-    pub(super) fn finish_voice(&mut self, mut result: Result<String, Failure>) {
+    /// Act on a dictated request as if its button were pressed: the desktop
+    /// task on the desktop page, a draft on the writing page.
+    fn run_dictation(&mut self) {
+        self.float_note = None;
+        self.action(if self.desktop.open { REVIEW } else { GENERATE });
+        if self.folded && !self.desktop.busy() && !self.editor.busy() {
+            self.float_note = Some(tr("请打开查看", "Open for details"));
+            self.refresh();
+        }
+    }
+
+    /// True when a request (not a correction) was placed in its field.
+    pub(super) fn finish_voice(&mut self, mut result: Result<String, Failure>) -> bool {
         unsafe {
             let _ = KillTimer(Some(self.h), 2);
         }
@@ -472,6 +491,7 @@ impl Window {
         {
             result = Err(Failure::Changed);
         }
+        let placed = result.is_ok() && ticket.is_none();
         let (msg, short) = match result {
             Ok(s) => {
                 let buf = wide(&s);
@@ -489,10 +509,10 @@ impl Window {
                 }
                 (
                     tr(
-                        "已填入中文，请校对后再操作。Ctrl+Z 可撤销。",
-                        "Review the request before acting. Ctrl+Z undoes dictation.",
+                        "已填入识别结果。Ctrl+Z 可撤销。",
+                        "Dictation entered. Ctrl+Z undoes it.",
                     ),
-                    tr("请打开校对", "Open to review"),
+                    tr("请打开查看", "Open for details"),
                 )
             }
             Err(f) => {
@@ -532,5 +552,6 @@ impl Window {
         }
         self.status(msg);
         self.refresh();
+        placed
     }
 }

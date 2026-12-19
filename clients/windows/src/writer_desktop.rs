@@ -1520,10 +1520,10 @@ impl Window {
             })
             .cloned()
     }
+    /// A search is an ordinary desktop task: the agent drives the real
+    /// browser, then Word or Notepad. The public-search panel opens only from
+    /// its own button.
     pub(super) fn start_desktop(&mut self, command: usize) {
-        if command == REVIEW && self.offer_scope(&text(self.child(REQUEST))) {
-            return;
-        }
         self.begin_request(command, None);
     }
 

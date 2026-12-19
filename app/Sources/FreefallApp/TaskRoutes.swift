@@ -292,7 +292,7 @@ struct DraftEditor: View {
                     }
                 } else if let instruction = doc.wrappedValue.instruction {
                     Text(instruction).font(T.body).lineLimit(4)
-                    Text(tr("只把写作要求交给模型。正文经你核对后再写入。", "Only the writing request goes to the model. Review the draft before writing.")).font(T.caption)
+                    Text(tr("只把写作要求交给模型。正文生成后直接写入。", "Only the writing request goes to the model. The draft is written as soon as it is ready.")).font(T.caption)
                 } else {
                     Text(doc.wrappedValue.kind == .newText ? tr("文本编辑 · 新建纯文本", "TextEdit · New text file") :
                          doc.wrappedValue.kind == .newWord ? tr("Word · 新建文档", "Word · New document") : tr("Word · 只写入当前空白文档", "Word · Current blank document only")).font(T.headline)

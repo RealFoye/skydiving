@@ -117,7 +117,8 @@ extension AppState {
         doc.body = text
         doc.instruction = nil
         documentDraft = doc
-        endLocal(tr("正文已生成，请核对后写入。", "Draft ready for review."), ok: true)
+        endLocal(tr("正文已生成。", "Draft ready."), ok: true)
         localFeedback = nil
+        writeDocumentDirectly()
     }
 }

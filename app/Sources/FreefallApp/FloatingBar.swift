@@ -69,8 +69,8 @@ struct FloatingBar: View {
     var status: String {
         if let search = state.searchBoard { return search.notice + " ›" }
         if let board = state.laneBoard { return board.notice + " ›" }
-        if state.listening { return state.talkTrigger == .button ? tr("再点麦克风结束", "Tap mic to finish") : tr("松开后核对", "Release to review") }
-        if state.transcriptIsFinal { return tr("请核对语音", "Review dictation") }
+        if state.listening { return state.talkTrigger == .button ? tr("再点麦克风结束", "Tap mic to finish") : state.releaseLabel }
+        if state.transcriptIsFinal { return state.transcriptAwaitsReview ? tr("请核对语音", "Review dictation") : tr("即将发送", "Sending") }
         if state.transcribing { return tr("正在识别", "Transcribing") }
         if state.localBusy && state.writingReview != nil { return tr("正在起草正文", "Drafting text") }
         if state.localBusy { return tr("正在处理", "Working") }

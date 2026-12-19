@@ -226,7 +226,7 @@ extension AppState {
             cancelDictation(notify: false)
             return
         }
-        overlay.model.set(state: .paused, text: tr("请核对语音", "Review dictation"))
+        overlay.model.set(state: .paused, text: review ? tr("请核对语音", "Review dictation") : tr("即将发送", "Sending"))
         if review {
             scheduleSpeechTimeout(id: id, seconds: VoiceClip.maximumSeconds)
             return
@@ -350,7 +350,7 @@ extension AppState {
             voiceError(tr("语音识别超时，已取消。请重试。", "Speech recognition timed out. Please try again."))
             return
         }
-        voiceError(recording ? tr("录音超时，已取消。请按住说话，松开核对。", "Recording timed out. Hold to talk and release to review.")
+        voiceError(recording ? tr("录音超时，已取消。请按住说话，说完松开。", "Recording timed out. Hold to talk, then release.")
                              : tr("本机识别超时，已取消。", "Local transcription timed out."))
     }
 

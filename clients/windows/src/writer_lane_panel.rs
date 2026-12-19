@@ -569,9 +569,6 @@ impl Window {
             return;
         }
         if id == TOGGLE && !self.desktop.busy() {
-            if !self.desktop.parallel() && self.offer_scope(&text(self.child(REQUEST))) {
-                return;
-            }
             self.toggle_lanes();
             return;
         }
@@ -582,18 +579,7 @@ impl Window {
             if id == START {
                 self.start_lanes();
             } else if id == SPLIT {
-                let line = text(self.child(SENTENCE));
-                if freefall_windows::research::suggest(&line).is_some() {
-                    if (0..MAX).any(|i| !text(self.child(GOAL + i)).is_empty()) {
-                        self.status(tr("检索后写同一份文档需要顺序处理。请保留本页任务，再从单窗口页使用公开检索。",
-                            "One document needs an ordered search. Preserve your tasks and use Public search from One window."));
-                    } else {
-                        self.toggle_lanes();
-                        self.offer_scope(&line);
-                    }
-                } else {
-                    self.split_sentence();
-                }
+                self.split_sentence();
             } else if id == RELOAD {
                 self.refresh_targets();
                 self.fill_lane_choices();

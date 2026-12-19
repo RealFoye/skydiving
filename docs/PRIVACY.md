@@ -4,11 +4,11 @@
 
 ## 公开检索与单份草稿 · Public search and one draft
 
-检索面板会先在本机列出关键词和来源。确认后，所选公开网站或搜索引擎会收到关键词、网络地址和常规连接信息，可能留存或转交。站内检索先请求公开页，再检查是否有唯一、同源的只读搜索表单。域名解析依赖本机网络设置，网页请求直接连接核对后的公网 IPv4 地址，不使用浏览器代理、登录、Cookie 或模型。Mac 使用系统 `/usr/bin/curl`，请求网址只经进程私有管道传递，Windows 使用 WinHTTP。依赖代理才能访问的网络请勿使用。请勿填写私人、保密或敏感内容。
+普通的搜索请求由 Agent 在你的浏览器里直接操作，搜索引擎会像你亲自搜索一样收到关键词。检索面板只在你点放大镜或“公开检索…”时打开。检索面板会先在本机列出关键词和来源。确认后，所选公开网站或搜索引擎会收到关键词、网络地址和常规连接信息，可能留存或转交。站内检索先请求公开页，再检查是否有唯一、同源的只读搜索表单。域名解析依赖本机网络设置，网页请求直接连接核对后的公网 IPv4 地址，不使用浏览器代理、登录、Cookie 或模型。Mac 使用系统 `/usr/bin/curl`，请求网址只经进程私有管道传递，Windows 使用 WinHTTP。依赖代理才能访问的网络请勿使用。请勿填写私人、保密或敏感内容。
 
 用户可以选择从浏览器窗口读取公开地址。切换到内置检索须先核对来源，指定原浏览器或登录状态时需明确同意更换方式。不跟随重定向、结果链接或页面脚本。网络请求停止后，已发出的查询无法撤回。静态标题和摘要可能不完整或有误。核对草稿并单独批准才生成新文件，导出的文本可能包含关键词、网页摘录和来源网址。
 
-The panel proposes a local plan first. Once approved, each selected site or engine receives the terms, IP address and connection metadata and may retain or forward them. Site search first checks a public page for one same-origin GET search form. The system resolves the host. Requests connect directly to a checked public IPv4 address without browser proxy settings, credentials, cookies or model calls. On Mac the system curl receives the URL over a private pipe. Windows uses WinHTTP. Avoid this mode on proxy-only networks and never enter sensitive data.
+Ordinary search requests are carried out by the agent in your browser, so the search engine receives the terms as if you searched yourself. The panel opens only from the magnifier or Public search…. The panel proposes a local plan first. Once approved, each selected site or engine receives the terms, IP address and connection metadata and may retain or forward them. Site search first checks a public page for one same-origin GET search form. The system resolves the host. Requests connect directly to a checked public IPv4 address without browser proxy settings, credentials, cookies or model calls. On Mac the system curl receives the URL over a private pipe. Windows uses WinHTTP. Avoid this mode on proxy-only networks and never enter sensitive data.
 
 Importing a public address from a selected browser window is optional. Review the source and explicitly accept switching away from a named browser or signed-in view. Search does not follow redirects or result links or run page scripts. Stopping cannot retract a sent request. Static excerpts can be incomplete or misleading. Check the draft before separately approving a new file. It may contain terms, excerpts and source URLs.
 
@@ -33,7 +33,7 @@ Parallel windows use separate bundled sessions. The provider receives each task'
 ## macOS · 什么会离开电脑？
 
 - 连接后，应用默认仅在任务或实时会话期间按需采集屏幕（可在「设置 → 隐私」关闭按需模式恢复常开采集），空闲约 2 秒后自动暂停。按所选范围和模型，屏幕图像、窗口信息与辅助功能文字会交给本机服务处理，部分可能随请求发给模型提供方。当目标应用无障碍控件过少时，Mac 端可使用系统内置离线 Vision OCR 识别目标应用可见窗口内的文字，并自动屏蔽密码框区域。优先选择单个应用，先关掉敏感内容。
-- 本机普通话的临时字幕不进入任务、历史或模型。默认核对终稿后才提交。关闭“发送前核对语音”时，终稿显示 1.25 秒后提交，可用 Esc 撤销。相似名称仍需核对。若允许共享本应用，字幕显示期间会阻止相关画面送出。其他软件或外接相机仍可能看到屏幕。
+- 本机普通话的临时字幕不进入任务、历史或模型。默认终稿显示 1.25 秒后提交，可用 Esc 撤销。打开“发送前核对语音”后，需点确认才提交。相似名称和中途改口仍需核对。若允许共享本应用，字幕显示期间会阻止相关画面送出。其他软件或外接相机仍可能看到屏幕。
 - 麦克风用于语音。普通话本机听写或本地 Whisper 可在本机转写，文字仍可能发给云模型。云端听写会发送音频，云端朗读会发送回复文字。实时模式可能持续传输声音和画面。安全检查和模型路由也可能涉及其他服务，请阅读共享说明中的接收方。
 - “常用人名和群名”保存在这台 Mac 的应用设置里，可随时清空。应用用它提示本机普通话识别并在本地推荐近似名称。专用流程不扫描通讯录。选定的名称会用于微信或 QQ 搜索，正文会写入对应应用，相关内容仍可能出现在共享画面中。
 - Word 和文本编辑专用写作流程会把本次写作要求交给所选模型，可能产生用量。这个请求不附加屏幕图像、历史或记忆。直接指定正文时不调用写作模型。正常会话的屏幕共享设置仍然有效，草稿也可能出现在画面里。生成的正文需要核对后才能写入。新文件保存在下方的 Drafts 目录。
@@ -47,7 +47,7 @@ Parallel windows use separate bundled sessions. The provider receives each task'
 
 A running session defaults to task-scoped on-demand screen capture (pausing automatically while idle; configurable in Settings → Privacy). During tasks or Live sessions, screen images, window details and accessible UI text are processed by the local service and may be sent to your chosen provider. When an app exposes too few accessibility elements, macOS uses offline system Vision OCR scoped to the target app's visible windows while excluding password fields. Limit capture to one app when possible and close sensitive windows before connecting.
 
-Tentative Mandarin captions stay out of tasks, history and model requests. Final text requires review by default. Turning review off submits the result after a 1.25-second preview. Esc cancels and similar names still require review. When sharing this app, frames are withheld while the caption is visible. Other recording tools or cameras may still see it.
+Tentative Mandarin captions stay out of tasks, history and model requests. By default the final text is submitted after a 1.25-second preview. Esc cancels. Turning on Review dictation before sending requires Confirm. Similar names and mid-task corrections still require review. When sharing this app, frames are withheld while the caption is visible. Other recording tools or cameras may still see it.
 
 Local speech recognition can keep audio on the Mac while sending transcripts to your selected model. Cloud transcription receives audio. Cloud speech output receives reply text. Live mode may continuously stream audio and screen content. Routing and safety checks can involve additional providers. Review the recipients shown in the disclosure.
 

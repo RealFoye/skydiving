@@ -20,14 +20,14 @@ struct SpeechCaptionView: View {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 9) {
                     Image(systemName: c.isFinal ? "checkmark.circle.fill" : "waveform")
-                    Text(c.isFinal ? tr("核对语音", "Review") : tr("语音字幕", "Dictation"))
+                    Text(!c.isFinal ? tr("语音字幕", "Dictation") : c.requiresReview ? tr("核对语音", "Review") : tr("即将发送", "Sending"))
                         .fontWeight(.semibold)
                     Spacer()
                     if c.isFinal {
                         if c.phase != .editing {
                             Button(tr("编辑", "Edit")) { state.editCaption(id: c.id) }
                         }
-                        Button(state.dictationIsCorrection ? tr("下一步", "Next") : tr("确认", "Confirm")) { state.confirmCaption(id: c.id) }
+                        Button(state.dictationIsCorrection ? tr("下一步", "Next") : c.requiresReview ? tr("确认", "Confirm") : tr("立即发送", "Send now")) { state.confirmCaption(id: c.id) }
                             .disabled(c.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                             .fontWeight(.semibold)
                     }

@@ -256,6 +256,23 @@ extension AppState {
         }
     }
 
+    /// The user's rule: in Background and Take over a new Word, TXT or note is
+    /// made with no extra click, and the current blank Word document is
+    /// checked, then written. Rehearse, or anything else that blocks a local
+    /// action, leaves the card for the user. Messages to people are not
+    /// documents and still wait for Confirm and send.
+    func writeDocumentDirectly() {
+        guard let doc = documentDraft, doc.instruction == nil, !writeLocked, !localBusy,
+              doc.kind != .existingBlankWord || !doc.body.isEmpty,
+              localDenial(for: doc.bundle) == nil else { return }
+        if let documentRunner { documentRunner(doc); return }
+        if doc.kind == .existingBlankWord && wordTarget == nil {
+            reviewBlankWord()
+            guard wordTarget != nil, documentDraft == doc else { return }
+        }
+        createDocument(doc)
+    }
+
     func createDocument(_ doc: DocumentDraft) {
         let app = doc.bundle
         guard doc == documentDraft, doc.instruction == nil, !writeLocked, !localBusy else { return }

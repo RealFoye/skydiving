@@ -23,6 +23,38 @@ import Testing
         }
     }
 
+    /// The user's rule: Word, TXT and Notes requests are made with no extra
+    /// click in Background and Take over, and composed text is written once
+    /// drafted. Messages to people and Rehearse still wait for the user.
+    @MainActor @Test func documentsRunWithoutAClickButMessagesAndRehearsalWait() throws {
+        let s = onboardingState()
+        s.mode = .background
+        s.status = .connecting
+        var ran: [DocumentDraft] = []
+        s.documentRunner = { ran.append($0) }
+        s.ask("新建一个 Word 文档，输入明天上午九点开会")
+        #expect(ran == [DocumentDraft(kind: .newWord, body: "明天上午九点开会")])
+        s.discardDraft()
+        s.submitTranscript("用文本编辑新建文档，然后输入“第一行。”")
+        #expect(ran.last == DocumentDraft(kind: .newText, body: "第一行。") && ran.count == 2)
+        s.discardDraft()
+        s.ask("新建Word文档，然后写一篇通知")
+        #expect(ran.count == 2 && s.localBusy)
+        s.finishWriting(.init(request_id: s.localTicket.uuidString, text: "通知正文"))
+        #expect(ran.last == DocumentDraft(kind: .newWord, body: "通知正文") && ran.count == 3)
+        s.discardDraft()
+        s.ask("在 Word 文档里输入")
+        #expect(s.documentDraft?.kind == .existingBlankWord && ran.count == 3)
+        s.discardDraft()
+        s.ask("微信给小林发一条消息说明天见")
+        #expect(s.chatDraft?.recipient == "小林" && ran.count == 3)
+        s.discardDraft()
+        s.mode = .dryRun
+        s.ask("新建一个 Word 文档，输入明天上午九点开会")
+        #expect(s.documentDraft?.kind == .newWord && ran.count == 3)
+        #expect(s.pendingText.isEmpty)
+    }
+
     @MainActor @Test func composingNeverWritesOrInterpretsTheReply() throws {
         let s = onboardingState()
         s.mode = .background

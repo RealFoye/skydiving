@@ -1763,11 +1763,7 @@ impl Window {
             }
             FORGET => self.forget(),
             SERVICE => self.launch(),
-            GENERATE if !self.desktop.open => {
-                if self.editor.busy() || !self.offer_scope(&text(self.child(REQUEST))) {
-                    self.generate();
-                }
-            }
+            GENERATE if !self.desktop.open => self.generate(),
             SAVE | OPEN | WORD => self.save(id == OPEN, id == WORD),
             CLEAR if !self.editor.busy() && self.can_discard() => {
                 self.editor = Editor::default();
@@ -2022,9 +2018,12 @@ pub fn check_controls(dir: &Path) -> Result<(), ()> {
         win.collect_voice();
         std::thread::sleep(Duration::from_millis(4));
     }
-    if text(win.child(REQUEST)) != "点击搜索按钮" || win.worker.is_some() {
+    // The finished request ran at once, as if Generate were pressed: with no
+    // service that only opens the service settings. Nothing is started.
+    if text(win.child(REQUEST)) != "点击搜索按钮" || win.worker.is_some() || !win.settings {
         return Err(());
     }
+    win.page(false);
     win.voice = Some(fake()?);
     set(win.child(REQUEST), "自己的修改");
     win.finish_voice(Ok("晚到的结果".into()));

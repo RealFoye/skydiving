@@ -158,9 +158,9 @@ cmake -S clients/windows/speech -B .tools/speech-build -A x64 "-DWHISPER_DIR=$PW
 cmake --build .tools/speech-build --config Release --target Speech
 ```
 
-把 `.tools\speech-build\Release\Speech.exe` 和 `ggml-small-q5_1.bin` 放到 `skydiving.exe` 同一目录。按住 Ctrl + Alt + R 或悬浮窗麦克风，看到正在听再说话。新版语音助手支持实时字幕。松开后终稿在本机停留约 1.25 秒，可点“编辑”或按 Esc 取消。之后只填入输入框，不自动执行。旧版语音助手仍可在松手后整段识别。识别在本机运行，主动提交给模型的转写文字可能发往云端。
+把 `.tools\speech-build\Release\Speech.exe` 和 `ggml-small-q5_1.bin` 放到 `skydiving.exe` 同一目录。按住 Ctrl + Alt + R 或悬浮窗麦克风，看到正在听再说话。新版语音助手支持实时字幕。松开后终稿在本机停留约 1.25 秒，可点“编辑”或按 Esc 取消。之后填入输入框并立即执行，和点按钮一样。旧版语音助手仍可在松手后整段识别。识别在本机运行，主动提交给模型的转写文字可能发往云端。
 
-Place the helper and model beside `skydiving.exe`. Hold Ctrl + Alt + R or the floating mic. Wait for Listening, then speak Mandarin. The new helper shows tentative captions. Release to preview the final text for about 1.25 seconds. Choose Edit or press Esc to cancel. Dictation only fills the request field. Older helpers still transcribe after release. Audio stays local. Submitted transcripts may go to a cloud provider.
+Place the helper and model beside `skydiving.exe`. Hold Ctrl + Alt + R or the floating mic. Wait for Listening, then speak Mandarin. The new helper shows tentative captions. Release to preview the final text for about 1.25 seconds. Choose Edit or press Esc to cancel. Then it fills the request field and runs, as if you pressed the button. Older helpers still transcribe after release. Audio stays local. Submitted transcripts may go to a cloud provider.
 
 ### 本地语音回归 / Offline speech regression
 

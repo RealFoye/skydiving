@@ -75,7 +75,7 @@ struct PopoverView: View {
 
     var statusText: (String, Color) {
         if state.localBusy { return (tr("正在处理", "Working"), OB.accentText) }
-        if state.transcriptIsFinal { return (tr("请核对语音", "Review dictation"), OB.accentText) }
+        if state.transcriptIsFinal { return (state.transcriptAwaitsReview ? tr("请核对语音", "Review dictation") : tr("即将发送", "Sending"), OB.accentText) }
         if state.transcribing { return (tr("正在识别", "Transcribing"), OB.accentText) }
         if state.listening { return (BuddyState.listening.word, OB.accentText) }
         switch state.status {
@@ -336,7 +336,7 @@ struct PopoverView: View {
             Circle().fill(statusText.1).frame(width: 6, height: 6)
             Text(statusText.0).font(T.caption)
             if state.listening {
-                Text(state.talkTrigger == .button ? tr("再点麦克风结束", "Click mic again to finish") : tr("松开核对", "Release to review"))
+                Text(state.talkTrigger == .button ? tr("再点麦克风结束", "Click mic again to finish") : state.releaseLabel)
                     .font(T.caption)
             } else if !state.transcribing {
                 Text(tr("按住 \(state.companion.talk.display) 说话", "Hold \(state.companion.talk.display) to talk")).font(T.caption)

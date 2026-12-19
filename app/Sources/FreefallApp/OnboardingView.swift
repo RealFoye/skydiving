@@ -292,7 +292,7 @@ struct OnboardingView: View {
             return Copy(title: tr("让它看得见，\n也点得到。", "Let it see,\nand let it click."),
                         subtitle: tr("权限只授予 Skydiving，无需授予终端。你可以稍后开启，也可以随时在系统设置中关闭。", "Grant access to Skydiving only. You can continue now and change these permissions later in System Settings."))
         case .voice:
-            return Copy(title: tr("按住说话，松开核对", "Hold to talk, release to review"), subtitle: tr("回复会显示在屏幕上，你也可以让它读出来。", "Replies appear on screen. You can also hear them aloud."))
+            return Copy(title: tr("按住说话，松开发送", "Hold to talk, release to send"), subtitle: tr("回复会显示在屏幕上，你也可以让它读出来。", "Replies appear on screen. You can also hear them aloud."))
         case .modes:
             return Copy(title: tr("四种工作方式", "How it works with you"), subtitle: tr("默认在后台工作。演练和接管可以在输入框中选择。", "Background is the default. Rehearse and Take over are in the command bar."))
         case .firstTry:

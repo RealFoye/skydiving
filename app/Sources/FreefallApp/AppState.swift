@@ -217,6 +217,9 @@ final class AppState: ObservableObject {
     @Published var localFeedback: String?
     @Published var lastDocument: URL?
     var localJob: Task<Void, Never>?
+    /// Makes a document request that may run. nil: the real file and app
+    /// work. Tests replace it so no file is written and no app is opened.
+    var documentRunner: ((DocumentDraft) -> Void)?
     var localTicket = UUID()
     var writingReview: UUID?
     var writingSent = false
@@ -462,9 +465,14 @@ final class AppState: ObservableObject {
     var captionChanged: (() -> Void)?
     var liveTranscript: String { speechCaption?.text ?? "" }
     var transcriptIsFinal: Bool { speechCaption?.isFinal == true }
+    /// A final transcript waiting for the user, not one about to be sent.
+    var transcriptAwaitsReview: Bool { transcriptIsFinal && speechCaption?.requiresReview == true }
+    var releaseLabel: String { reviewSpeech ? tr("松开核对", "Release to review") : tr("松开发送", "Release to send") }
     var streamedSpeech: Task<String, Error>?
     var captionPointer: ClientState.Point?
-    @Published var reviewSpeech = true {
+    /// Off by default: the final text is shown briefly, then sent. Esc or
+    /// Cancel stops it. Similar names and corrections are always held.
+    @Published var reviewSpeech = false {
         didSet {
             defaults.set(reviewSpeech, forKey: "reviewSpeech")
             if oldValue != reviewSpeech { cancelDictation() }
@@ -599,7 +607,7 @@ final class AppState: ObservableObject {
         voiceLanguage = d.string(forKey: "voiceLanguage") ?? ""
         // Preserve deliberately configured local engines. Otherwise prefer the
         // Mac's Mandarin recognizer for spoken Chinese, independently of later UI changes.
-        reviewSpeech = d.object(forKey: "reviewSpeech") as? Bool ?? true
+        reviewSpeech = d.object(forKey: "reviewSpeech") as? Bool ?? false
         let savedVocabulary = d.string(forKey: "localSpeechVocabulary") ?? ""
         speechVocabulary = savedVocabulary
         savedNames = RecipientHint.parse(savedVocabulary)
@@ -1141,17 +1149,10 @@ final class AppState: ObservableObject {
         floatingNotice = nil
         lastDocument = nil
         if !preserveDraft { voiceFeedback = nil }
-        // Route an explicit search scope before either a literal document
-        // shortcut or the independent-lane splitter can claim part of it.
-        // A search cue with neither terms nor a site ("一边在 Safari 查天气，
-        // 一边…") is not such a scope when the request splits into lanes.
+        // A search is an ordinary task: the agent drives the real browser,
+        // then Word or TextEdit, itself. The public-search panel opens only
+        // from its own button, never in place of a request.
         let lanes = !replay && forcedMode == nil && !live && effectiveMode == .background ? LanePlan.allocation(t) : nil
-        if !replay, let intent = SearchIntent.parse(t),
-           lanes == nil || !intent.needsTerms || intent.fixedSite || !intent.plan.site.isEmpty {
-            openSearch(intent)
-            if searchBoard != nil, !preserveDraft { draft = "" }
-            return
-        }
         if let goals = lanes {
             openLanes(goals: goals)
             if laneBoard != nil, !preserveDraft { draft = "" }
@@ -1160,7 +1161,9 @@ final class AppState: ObservableObject {
         if !replay && forcedMode == nil && routeDraft(t) {
             reviewInput = preserveDraft ? t : nil
             if !preserveDraft { draft = "" }
-            if documentDraft?.instruction != nil { startWriting() }
+            // Word, TXT and Notes requests run at once; composed text is
+            // written as soon as it is drafted (finishWriting).
+            if documentDraft?.instruction != nil { startWriting() } else { writeDocumentDirectly() }
             // Even a literal delivery request only prepares the review.
             // The separate confirmation button binds the recipient and body.
             if let chatDraft, matchesDirectDelivery(chatDraft, input: t) {

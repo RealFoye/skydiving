@@ -8,8 +8,12 @@
 - 语音识别完直接执行：终稿显示约 1.25 秒后自动发出，期间可按 Esc 或“编辑”。想每次先确认，可在设置里打开“发送前核对语音”。发给相似名称的联系人、中途改口时，仍会先请你核对。
 - 搜索交给 Agent 直接在浏览器里做，不再弹出“公开检索”面板。面板只在点放大镜或“公开检索…”时打开。
 - 后台和接管模式下，新建 Word、新建 TXT、备忘录插图直接完成；要模型起草的正文生成后直接写入。演练模式仍只预览。给别人发消息仍要“确认并发送”，开了全权模式就直接发。
-- 修好第 32 版的误锁：“用百度搜索某大学官网”里的“官网”是要搜的对象，不再被当成“只能在官网里搜”，任务不会一步都不执行就结束。真正的“在官网里搜”，现在可以先打开浏览器、输入官网地址、点链接进去；跳百度、用 `site:` 搜、把词打进地址栏或 Safari 智能搜索栏仍会被拦下。
-- 新增“全权模式”（默认关闭，在设置的“操作确认”里打开，开启时要先确认一次风险）。开启后执行任务不再弹任何确认：发送、删除、付款、按坐标点击、跨窗口传值、并行任务的每一步、发消息都直接执行，Windows 开始任务前的说明也不再弹。仍然不碰密码框，不执行危险的系统命令，“只在官网里搜”这类范围限制照旧，连按两次 Esc 随时停止。
+- 修好第 32 版的误锁：“用百度搜索某大学官网”里的“官网”是要搜的对象，不再被当成“只能在官网里搜”，任务不会一步都不执行就结束。真正的“在官网里搜”，现在可以先打开浏览器、输入官网地址、点链接进去。
+- 新增“全权模式”（默认关闭，在设置的“操作确认”里打开，开启时要先确认一次风险）。开启后执行任务不再弹任何确认：发送、删除、付款、按坐标点击、跨窗口传值、并行任务的每一步、发消息都直接执行，Windows 开始任务前的说明也不再弹。仍然不碰密码框，不执行危险的系统命令，连按两次 Esc 随时停止。Mac 上按坐标点击也不再被客户端单独拦下。
+- “在哪里搜”只作提示，不再拦操作。之前句子里同时有“搜”和“官网 / 那个页面”，就只许在网站自带的搜索框里打字，猜错时任务一步不走就结束。现在模型仍被提醒优先用网站自己的搜索框，但换别的办法也能做完；代价是说“在官网里搜某人”时，它偶尔可能还是去用百度。
+- 发送把关只管真的发消息：“如果、等我、先写、预览、定时”这类词单独出现时，不再把一句话当成“写消息先别发”；在浏览器地址栏、搜索引擎页面里按回车，永远不算发消息。微信、QQ、网页聊天和“发送”按钮的保护不变。
+- 作者 12-18 成功和 12-19 失败的 9 句原话做成了固定测试：每句都要在真实的大脑规则下走完“打开浏览器、百度搜索、点进官网”。
+- 安装说明：README 增加 Windows 的“复制给你的 Agent”安装提示词和手动安装步骤；新增 [Windows 安装与自检](docs/AGENT_START_WINDOWS.md) 和一键构建自检脚本 `clients/windows/scripts/verify_setup.ps1`。GitHub 自动测试在 Windows 上跑这个脚本，并把构建好的 `skydiving.exe` 保留 30 天，登录 GitHub 即可下载试用（未签名）。
 
 ### v37 (English)
 
@@ -17,8 +21,12 @@ Three extra approval steps removed after the author's own testing, on Mac and Wi
 - Dictation runs at once: the final text shows for about 1.25 seconds, then it is sent. Esc or Edit stops it. Turn on Review dictation before sending to confirm every time. Similar contact names and mid-task corrections still ask first.
 - Searches are done by the agent in your browser. The public-search panel opens only from the magnifier or Public search….
 - In Background and Take over, a new Word document, text file or note is made directly, and drafted text is written as soon as it is ready. Rehearse still only previews. Messages to people still need Confirm and send, unless full authority is on.
-- Fixed a v32 over-lock: in "search Baidu for a university's official site" the site is what to find, not where to search, so the task no longer ends before its first step. A real in-site search may now open the browser, enter the site's own address and follow links. Search engines, `site:` queries and terms typed into the address bar or Safari's Smart Search field are still refused.
-- New Full authority setting (off by default, under Safety; turning it on asks you to accept the risk once). While on, tasks never stop to ask: sends, deletions, payments, pointer clicks, transfers between windows, each parallel-task step and messages run at once, and Windows no longer shows its task-start notice. Password fields, dangerous system commands and scope limits such as "search only this site" still apply. Press Esc twice to stop.
+- Fixed a v32 over-lock: in "search Baidu for a university's official site" the site is what to find, not where to search, so the task no longer ends before its first step. A real in-site search may now open the browser, enter the site's own address and follow links.
+- New Full authority setting (off by default, under Safety; turning it on asks you to accept the risk once). While on, tasks never stop to ask: sends, deletions, payments, pointer clicks, transfers between windows, each parallel-task step and messages run at once, and Windows no longer shows its task-start notice. Password fields and dangerous system commands are still off limits. Press Esc twice to stop. The Mac client no longer refuses pointer clicks on its own under full authority.
+- Where to search is advice, not a lock. A request that said both "search" and "official site" or "that page" used to allow typing only into the site's own search field, and a wrong guess ended the task before its first step. The model is still told to prefer the site's own search field, but another way can finish the task. The cost: "search the official site for someone" may sometimes still go through Baidu.
+- The delivery check covers real sends only. "If", "wait for me", "write first", "preview" or "scheduled" alone no longer turn a request into holding back a message, and Return in the browser's address bar or on a search engine's page is never a send. Chat apps, web chats and Send buttons keep their protection.
+- The author's nine sentences, the one that worked on 12-18 and the eight that failed on 12-19, are now fixed tests: each must run open the browser, search Baidu, click into the official site under the real brain rules.
+- Setup: the READMEs gain a copy-to-your-agent prompt and manual steps for Windows, with a new [Windows setup guide](docs/AGENT_START_WINDOWS.md) and a one-step build and self-check script, `clients/windows/scripts/verify_setup.ps1`. GitHub's automatic checks run it on Windows and keep the built `skydiving.exe` for 30 days for signed-in users to download (unsigned).
 
 ### v25–v36 · 2026-12-19
 

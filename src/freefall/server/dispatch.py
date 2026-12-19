@@ -16,7 +16,7 @@ from ..brain.loop import Brain
 from ..clock import ActionTiming
 from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Command, describe_command, parse_line
 from ..elements import _clean_text
-from ..safety.delivery import BUTTON_REASON, search_field, send_target
+from ..safety.delivery import BUTTON_REASON, address_field, search_field, send_target, text_field
 from ..safety.gate import MODIFIER_KEYS, SafetyGate, Verdict
 
 
@@ -104,6 +104,7 @@ class WireGate(SafetyGate):
         self.intent = None  # user scope only, never inferred from provider or page text
         self.delivery = None  # scoped to one direct request, shared by its desktop steps
         self._search_keys = {}
+        self._field_clicks = {}
         self.has_upstream_data = False
 
     def reported_held(self) -> set[str]:
@@ -168,8 +169,11 @@ class WireGate(SafetyGate):
             return Verdict("deny", "parallel tasks require named controls")
         v = await super().assess(cmd, *args, **kwargs)
         targets = kwargs.get("targets", ())
-        if self.delivery and cmd.verb == "press" and targets and all(search_field(el) for el in targets):
+        if self.delivery and cmd.verb == "press" and targets and all(
+                search_field(el) or address_field(el) for el in targets):
             self._search_keys[id(cmd)] = cmd
+        if self.delivery and cmd.verb in ("click", "double") and targets and all(text_field(el) for el in targets):
+            self._field_clicks[id(cmd)] = cmd
         if self.delivery and v.action != "deny" and send_target(cmd, targets):
             return Verdict("confirm", BUTTON_REASON, v.risk, v.decision_ms, v.backend)
         return v
@@ -208,14 +212,19 @@ class WireGate(SafetyGate):
             reason=v.reason,
         )
         verdict = await super().finalize(cmd, v)
+        field = self._field_clicks.pop(id(cmd), None) is cmd
         if self.delivery and verdict.action == "allow":
             if sending:
                 self.delivery.submitted = True  # even if client acknowledgement is lost
             if cmd.verb in ("type", "el_type"):
-                self.delivery.typed = "" if search_field(cmd.args.get("element")) else cmd.args["text"]
+                # Address bar and search engine text is never a message body.
+                navigates = search_field(cmd.args.get("element")) or self.delivery.navigates(cmd)
+                self.delivery.typed = "" if navigates else cmd.args["text"]
             elif not sending and cmd.verb in ("press", "hold") and self.delivery.typed:
                 # A keystroke may have edited or moved away from the body.
                 self.delivery.typed = ""
+            app = getattr(self.s, "target_app", None) or self.s.state.get("frontmost_app")
+            self.delivery.track(cmd, keys, app=app if isinstance(app, str) else None, field=field)
         return verdict
 
 
@@ -526,10 +535,10 @@ class SessionBrain(Brain):
             self._not_run(cmd)
             self.killswitch.trigger("corrections cannot operate a pointer")
             return
-        if cmd.verb == "point" and self.gate.intent and (self.gate.intent.scope.read_only or self.gate.intent.search):
+        if cmd.verb == "point" and self.gate.intent and self.gate.intent.scope.read_only:
             if assessment:
                 assessment.cancel()
-            self.gate.intent.blocked = "read_only" if self.gate.intent.scope.read_only else "search_scope"
+            self.gate.intent.blocked = "read_only"
             self._not_run(cmd)
             self.killswitch.trigger("pointer outside request scope")
             return
@@ -693,7 +702,7 @@ class SessionBrain(Brain):
                 self.gate.intent = intent
                 self.cfg.early_done_threshold = None
                 self.hints.append(intent.hint())
-                if intent.scope.read_only or intent.search:
+                if intent.scope.read_only:
                     self.pointer = None
         result = await super().run(task)
         if intent and (intent.blocked or (result.status == "done" and not intent.satisfied())):
@@ -703,7 +712,6 @@ class SessionBrain(Brain):
                 "missing_effect": "No matching operation was acknowledged. Check the target before retrying.",
                 "duplicate_destination": "An output was already created. Check it before continuing.",
                 "read_only": "The request is read-only. No conflicting action was allowed.",
-                "search_scope": "No verified search control within the requested source. Check the page.",
             }[result.failure_code]
         await self.report_updates()
         if result.status == "stopped" and self._pen_interrupted:

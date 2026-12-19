@@ -22,21 +22,24 @@ def cmd(verb, role="field", title="Search", value="admissions", **other):
     "先在本站检索报名表，再写入同一份文档",
     "在学校官网找一下课程安排", "帮我在这所大学的网站查一查新生报到时间", "请在这个站点查下医保报销",
 ])
-def test_user_scope_limits_even_downstream_search(request_text):
+def test_an_in_site_search_is_advice_never_a_refusal(request_text):
+    # The author chose this on 2026-12-19: telling a site to search inside
+    # from a site to find by wording alone kept ending tasks before the first
+    # step, so where to search guides the model and blocks nothing.
     scope = RequestScope.from_text(request_text)
     assert scope.site and scope.within
     intent = StepIntent.for_step("搜索下一个", scope)
+    assert intent.search and intent.constrained
     for title in ("地址栏", "输入网址", "Search or type URL", "百度搜索", "Google search", "Web search", "New tab", ""):
-        assert intent.refusal(cmd("el_type", title=title), set()) == "search_scope"
-    for verb in ("open", "move", "point", "type", "click"):
-        assert intent.refusal(cmd(verb), set()) == "search_scope"
-    assert intent.refusal(cmd("press"), {"cmd", "f"}) == "search_scope"
-    assert intent.refusal(cmd("el_type", enabled=False), set())
-    assert intent.refusal(cmd("el_type", value="https://example.edu"), set())
-    assert intent.refusal(cmd("el_type", value="text\nnext"), set())
+        assert not intent.refusal(cmd("el_type", title=title), set())
+    for verb in ("open", "move", "point", "type", "click", "scroll"):
+        assert not intent.refusal(cmd(verb), set())
+    assert not intent.refusal(cmd("press"), {"cmd", "f"})
+    assert not intent.refusal(cmd("el_type", value="https://example.edu"), set())
     assert not intent.refusal(cmd("el_type", title="站内搜索"), set())
-    assert not intent.refusal(cmd("el_press", role="AXButton", title="搜索"), set())
-    assert not intent.refusal(cmd("scroll"), set())
+    hint = intent.hint()
+    assert "prefer that site's own search field" in hint and "finish the task" in hint
+    assert "stop" not in hint.casefold() and "never" not in hint.casefold()
 
 
 def press(*keys):
@@ -73,34 +76,31 @@ def test_a_site_being_searched_for_does_not_lock_the_request(request_text):
     "帮我打开浏览器登录南京邮电大学的官网 ，帮我搜索一下方根坤这个人看看能不能搜索到他的。相关信息",
     "打开学校官网，搜索校历", "搜一下官网里的招生信息", "Search the official site for admissions",
 ])
-def test_a_site_search_may_reach_the_site_but_never_an_engine(request_text):
+def test_an_in_site_search_still_lets_the_agent_use_an_engine(request_text):
     intent = StepIntent.for_step(request_text)
     assert intent.scope.site and intent.search
     bar = dict(role="AXTextField", title="地址和搜索栏")
-    allowed = [
+    commands = [
         (opened("Safari"), set()), (opened("Google Chrome"), set()), (opened("https://www.njupt.edu.cn"), set()),
         (press("cmd", "l"), {"cmd", "l"}), (press("control", "l"), {"control", "l"}), (press("return"), {"return"}),
         (typed("https://www.njupt.edu.cn"), set()), (typed("njupt.edu.cn"), set()),
         (cmd("el_type", value="www.njupt.edu.cn", **bar), set()), (cmd("el_focus", **bar), set()),
         (cmd("el_press", "AXLink", "学校概况"), set()), (cmd("el_type", "AXTextField", "站内搜索", "方根坤"), set()),
     ]
-    for command, keys in allowed:
-        assert not intent.refusal(command, keys), command
     # What the v24 agent actually did on the author's Mac: jump to Baidu.
-    refused = [
+    # The hint advises against it; nothing refuses it.
+    commands += [(command, set(command.args["keys"]) if command.verb == "press" else set()) for command in [
         typed("https://www.baidu.com/s?wd=site%3Anjupt.edu.cn%20%E6%96%B9%E6%A0%B9%E5%9D%A4"),
         typed("https://www.baidu.com/s?wd=方根坤"), typed("https://www.baidu.com"), typed("bing.com/search?q=x"),
         typed("njupt.edu.cn site:x"), typed("方根坤"), opened("https://www.baidu.com/s?wd=x"), opened("百度"),
         cmd("el_type", value="方根坤", **bar), cmd("el_type", value="https://www.baidu.com/s?wd=x", **bar),
         cmd("el_type", "AXTextField", "智能搜索栏", "方根坤"), cmd("el_type", "AXTextField", "Smart Search Field", "x"),
         cmd("el_press", "AXButton", "百度一下"), cmd("el_type", "AXTextField", "站内搜索", "https://x.cn"),
-        cmd("click"), cmd("move"), cmd("drag"), press("cmd", "v"),
-    ]
-    for command in refused:
-        keys = set(command.args["keys"]) if command.verb == "press" else set()
-        assert intent.refusal(command, keys) == "search_scope", command
-    assert intent.refusal(press("cmd", "f"), {"cmd", "f"}) == "search_scope"
-    assert "site's own address" in intent.hint()
+        cmd("click"), cmd("move"), cmd("drag"), press("cmd", "v"), press("cmd", "f"),
+    ]]
+    for command, keys in commands:
+        assert not intent.refusal(command, keys), command
+    assert "over a search engine or a site: query" in intent.hint()
 
 
 def test_finding_the_site_with_an_engine_then_searching_inside_it():
@@ -112,11 +112,12 @@ def test_finding_the_site_with_an_engine_then_searching_inside_it():
 
 
 @pytest.mark.parametrize("source", ["当前表格", "这个工作簿", "文件夹中", "此窗口", "this project", "selected document", "本页", "当前页", "本頁"])
-def test_local_find_shortcut_is_limited_to_non_site_scope(source):
+def test_a_search_in_the_current_surface_is_advice_too(source):
     intent = StepIntent.for_step("find 2024 in " + source)
     assert intent.search and not intent.scope.site
     assert not intent.refusal(cmd("press"), {"control", "f"})
-    assert intent.refusal(cmd("press"), {"control", "l"}) == "search_scope"
+    assert not intent.refusal(cmd("press"), {"control", "l"})
+    assert "inside the current page, document or app" in intent.hint()
 
 
 @pytest.mark.parametrize("request_text", [
@@ -185,9 +186,6 @@ def test_merge_an_eligible_read_with_its_text_transform(text):
 
 @pytest.mark.parametrize("request_text,field,reply,expected", [
     ("输入内容", "Search", 'done "done"\n', "missing_effect"),
-    ("在学校官网搜索招生", "Search or type URL", 'type #1 "招生"\n', "search_scope"),
-    ("在学校官网搜索招生", "Search or type URL", 'type #1 "https://www.baidu.com/s?wd=site%3Aschool.edu.cn"\n',
-     "search_scope"),
     ("只读当前窗口", "Search", 'type #1 "data"\n', "read_only"),
     ("先读取当前页面，然后总结", "Search", '{"ok":true,"value":"摘要"}', "摘要"),
 ])
@@ -219,6 +217,9 @@ def test_real_control_only_wire_never_sends_unrequested_input(monkeypatch, reque
 @pytest.mark.parametrize("request_text,line", [
     ("用百度搜索成都信息工程大学官网", 'type #1 "https://www.baidu.com/s?wd=成都信息工程大学官网"'),
     ("在学校官网搜索招生", 'type #1 "https://www.school.edu.cn"'),
+    # An in-site search no longer ends the task when the agent picks another way.
+    ("在学校官网搜索招生", 'type #1 "招生"'),
+    ("在学校官网搜索招生", 'type #1 "https://www.baidu.com/s?wd=site%3Aschool.edu.cn"'),
 ])
 def test_wire_lets_the_agent_reach_the_requested_site(monkeypatch, request_text, line):
     as_brain_host(monkeypatch, "windows")

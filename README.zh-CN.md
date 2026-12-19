@@ -1,8 +1,8 @@
-[English](README.md) · **简体中文**　　[安装指南](docs/AGENT_START.md) · [隐私](docs/PRIVACY.md) · [更新记录](CHANGELOG.md)　　[![macOS 和 Windows 源码检查](https://github.com/RealFoye/skydiving/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/RealFoye/skydiving/actions/workflows/check.yml)
+[English](README.md) · **简体中文**　　[Mac 安装](docs/AGENT_START.md) · [Windows 安装](docs/AGENT_START_WINDOWS.md) · [隐私](docs/PRIVACY.md) · [更新记录](CHANGELOG.md)　　[![macOS 和 Windows 源码检查](https://github.com/RealFoye/skydiving/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/RealFoye/skydiving/actions/workflows/check.yml)
 
 # Skydiving · 类似 OpenAI Skydive 的开源桌面助手
 
-**用中文说出你想做的事，或在悬浮窗里打字。** [安装 Mac 版](docs/AGENT_START.md) 或试用 [Windows 11 x64 源码预览版](clients/windows/README.md)。在 Mac 上可以选择下列方式。
+**用中文说出你想做的事，或在悬浮窗里打字。** [安装 Mac 版](docs/AGENT_START.md) 或 [Windows 11 x64 预览版](docs/AGENT_START_WINDOWS.md)。在 Mac 上可以选择下列方式。
 
 | 替你做 | 带你做 | 先演练 |
 | --- | --- | --- |
@@ -10,22 +10,29 @@
 
 **macOS 14+ · v0.1.0-alpha · 源码安装 · MIT** · 中英文界面，支持云端模型或本机 Ollama。
 
-**Windows 预览版** · 可以在练习窗口里连做三步，也可以起草文字、新建 Word 文档。是否附上选定窗口的画面由你决定。[构建与自检](clients/windows/README.md)
+**Windows 预览版** · 可以在练习窗口里连做三步，也可以起草文字、新建 Word 文档。是否附上选定窗口的画面由你决定。可以直接下载 GitHub 自动构建好的程序，也可以从源码构建。[安装与自检](docs/AGENT_START_WINDOWS.md) · [功能说明](clients/windows/README.md)
 
 由 **RealFoye** 维护，基于 [Freefall](https://github.com/walidboulanouar/freefall) v0.2.0（MIT）。本项目独立开发，与 OpenAI 及 Freefall 团队无隶属关系。[第三方许可声明](THIRD_PARTY_NOTICES.md)
 
 ![Skydiving 的桌面悬浮窗，带有键盘、设置和麦克风入口](docs/media/skydiving.png)
 
-## 交给你的 Agent 安装 Mac 版
+## 交给你的 Agent 安装
 
 <details>
-<summary>展开安装提示词，复制给 Mac 上的 Codex、Claude Code 或其他编程助手</summary>
+<summary><b>Mac</b>：展开安装提示词，复制给 Mac 上的 Codex、Claude Code 或其他编程助手</summary>
 
 > 在这台 Mac 上安装 Skydiving，仓库地址 https://github.com/RealFoye/skydiving。先问我要克隆到哪个文件夹，克隆后读里面的 AGENTS.md 和 docs/AGENT_START.md，按步骤做。先检查 macOS、Swift、Python 版本，用 ./scripts/install.sh --isolated 构建，再用 ./scripts/check.sh 自检。任何会改我设置的操作，先说明方案，等我同意再做。不要申请系统权限、读取密钥、截屏、录音、操控其他应用或发布任何东西。请告诉我自检结果、应用位置、打开方式和第一件可以试的事。
 
 </details>
 
-也可以按[安装指南](docs/AGENT_START.md)逐步操作。下方有手动安装命令。
+<details>
+<summary><b>Windows</b>：展开安装提示词，复制给 Windows 上的 Codex、Claude Code 或其他编程助手</summary>
+
+> 在这台 Windows 电脑上安装 Skydiving，仓库地址 https://github.com/RealFoye/skydiving。先读 https://github.com/RealFoye/skydiving/blob/main/docs/AGENT_START_WINDOWS.md 和仓库根目录的 AGENTS.md，按步骤做。先问我想直接下载自动构建好的程序，还是从源码构建；需要安装 Rust 或 Visual Studio 生成工具时，先说明要装什么、大概多大，等我同意。从源码构建的，用 clients\windows\scripts\verify_setup.ps1 构建并自检。不要关闭杀毒软件或 SmartScreen，不要读取密钥、截屏、录音、操控其他应用或发布任何东西。最后告诉我自检结果、程序位置、打开方式和第一件可以试的事。
+
+</details>
+
+也可以按 [Mac 安装指南](docs/AGENT_START.md) 或 [Windows 安装指南](docs/AGENT_START_WINDOWS.md) 逐步操作。下方有手动安装命令。
 
 ## 它怎么知道下一步做什么？
 
@@ -77,6 +84,20 @@ open app/build/Skydiving.app
 2. **选模型。** 需要看懂屏幕时选支持视觉和工具调用的模型。设置里提供 OpenRouter、OpenAI、Anthropic、Gemini、DeepSeek、本机 Ollama 和 ChatGPT 订阅。选择「登录 ChatGPT」，在官方网页完成授权后可使用 Codex 额度。首次可能需要下载并校验官方组件。Windows 需带有内置服务的版本。具体能力和费用取决于所选模型与账户。只支持文本的模型不能直接看图。
 3. **说话或打字。** 点麦克风开始，再点一次结束。也可以按住说话键。本机普通话支持实时字幕。松开后终稿显示约 1.25 秒就直接发出，期间可点“编辑”或按 Esc 取消。想每次先确认，可在设置里打开“发送前核对语音”。键盘图标打开输入框。可在“设置 → 快捷键”修改组合键。空闲时只显示悬浮窗。
 4. **选执行方式。** “指引”只标出位置，“后台”尽量不打断当前工作，“接管”会移动鼠标和操作键盘。连续按两次 Esc 可以叫停操作。
+
+## 自己动手安装 Windows 版
+
+**不装开发工具：** 登录 GitHub 后打开[自动构建页](https://github.com/RealFoye/skydiving/actions/workflows/check.yml)，点最新一次 `main` 分支上通过的运行，在页面底部下载 `skydiving-windows-x64`，解压后双击 `skydiving.exe`。程序没有发行签名，出现“Windows 已保护你的电脑”时，由你决定是否“仍要运行”。每次构建保留 30 天。
+
+**从源码构建：** 准备 Windows 11 x64、Rust（MSVC 工具链）和带“使用 C++ 的桌面开发”的 Visual Studio 2022 生成工具，然后在 PowerShell 里运行：
+
+```powershell
+git clone https://github.com/RealFoye/skydiving.git
+cd skydiving
+powershell -NoProfile -ExecutionPolicy Bypass -File clients\windows\scripts\verify_setup.ps1
+```
+
+最后一行是 `Windows build verified.` 就成功了，程序在 `clients\target\release\skydiving.exe`。第一次先试[练习窗口](docs/AGENT_START_WINDOWS.md#step-7)，不需要模型和密钥。
 
 ## 隐私与限制
 

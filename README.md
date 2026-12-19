@@ -1,8 +1,8 @@
-**English** · [简体中文](README.zh-CN.md)　　[Setup](docs/AGENT_START.md) · [Privacy](docs/PRIVACY.md) · [Changelog](CHANGELOG.md)　　[![macOS and Windows source checks](https://github.com/RealFoye/skydiving/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/RealFoye/skydiving/actions/workflows/check.yml)
+**English** · [简体中文](README.zh-CN.md)　　[Mac setup](docs/AGENT_START.md) · [Windows setup](docs/AGENT_START_WINDOWS.md) · [Privacy](docs/PRIVACY.md) · [Changelog](CHANGELOG.md)　　[![macOS and Windows source checks](https://github.com/RealFoye/skydiving/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/RealFoye/skydiving/actions/workflows/check.yml)
 
 # Skydiving · An open-source alternative to OpenAI Skydive
 
-**Speak or type a request in a floating window.** [Build for Mac](docs/AGENT_START.md) or try the [Windows 11 x64 source preview](clients/windows/README.md). On Mac, choose how much help you want.
+**Speak or type a request in a floating window.** [Build for Mac](docs/AGENT_START.md) or try the [Windows 11 x64 preview](docs/AGENT_START_WINDOWS.md). On Mac, choose how much help you want.
 
 | Let it act | Follow along | Preview first |
 | --- | --- | --- |
@@ -10,22 +10,29 @@
 
 **macOS 14+ · v0.1.0-alpha · Build from source · MIT** · Chinese and English interface, cloud models or local Ollama.
 
-**Windows preview** · Try a three-step task in the practice window, draft text or save a new Word document. Window images are optional. [Build and test on Windows](clients/windows/README.md).
+**Windows preview** · Try a three-step task in the practice window, draft text or save a new Word document. Window images are optional. Download the automatic build from GitHub or build from source. [Setup and self-check](docs/AGENT_START_WINDOWS.md) · [Client notes](clients/windows/README.md)
 
 Maintained by **RealFoye**. Built on [Freefall](https://github.com/walidboulanouar/freefall) v0.2.0 (MIT). This project is independent of OpenAI and Freefall. [Third-party notices](THIRD_PARTY_NOTICES.md)
 
 ![Skydiving floating bar with keyboard, settings and microphone controls](docs/media/skydiving.png)
 
-## Install on Mac with your coding agent
+## Install with your coding agent
 
 <details>
-<summary>Expand to copy a setup prompt for Codex, Claude Code or another coding agent on your Mac</summary>
+<summary><b>Mac</b>: expand to copy a setup prompt for Codex, Claude Code or another coding agent on your Mac</summary>
 
 > Install Skydiving from https://github.com/RealFoye/skydiving on this Mac. Ask me which folder to clone it into, then read AGENTS.md and docs/AGENT_START.md in the clone and follow them step by step. Check the macOS, Swift and Python versions first. Build with ./scripts/install.sh --isolated and verify with ./scripts/check.sh. Before anything that changes my settings, explain the plan and wait for my OK. Do not grant permissions, read keys, record the screen or microphone, operate other apps or publish anything. When done, tell me whether the check passed, where the app is, how to open it and the first thing to try.
 
 </details>
 
-Prefer to build it yourself? Follow the [setup guide](docs/AGENT_START.md) or use the commands below.
+<details>
+<summary><b>Windows</b>: expand to copy a setup prompt for Codex, Claude Code or another coding agent on your Windows PC</summary>
+
+> Install Skydiving from https://github.com/RealFoye/skydiving on this Windows PC. Read https://github.com/RealFoye/skydiving/blob/main/docs/AGENT_START_WINDOWS.md and AGENTS.md at the repository root, then follow them step by step. First ask whether I want the prebuilt app from the automatic build or a build from source. Before installing Rust or the Visual Studio Build Tools, say what and roughly how large, and wait for my OK. For a source build, build and verify with clients\windows\scripts\verify_setup.ps1. Do not turn off antivirus or SmartScreen, read keys, record the screen or microphone, operate other apps or publish anything. When done, tell me whether the check passed, where the app is, how to open it and the first thing to try.
+
+</details>
+
+Prefer to do it yourself? Follow the [Mac setup guide](docs/AGENT_START.md) or the [Windows setup guide](docs/AGENT_START_WINDOWS.md), or use the commands below.
 
 ## How does the Mac client choose the next step?
 
@@ -77,6 +84,20 @@ Keep the source folder in place. The installer creates `.venv` there and updates
 2. **Pick a model.** For screen tasks, choose one that accepts images and tool calls. Settings include OpenRouter, OpenAI, Anthropic, Gemini, DeepSeek, local Ollama and ChatGPT. Choose **Sign in to ChatGPT** and authorize in your browser to use your Codex allowance. The app can download and verify the official helper on first use. Windows requires the optional bundled runtime. Features and costs vary by model and account.
 3. **Talk or type.** Click the mic to start and again to finish, or hold your talk shortcut. Local Mandarin shows live captions. On release the final text shows for about 1.25 seconds, then it is sent. Choose Edit or press Esc to stop it. To confirm every time, turn on Review dictation before sending in Settings. The keyboard icon opens the command box. Change shortcuts in Settings → Shortcuts.
 4. **Choose a mode.** Show me points to controls. Background tries to preserve focus. Take over uses your mouse and keyboard. Press Esc twice to stop actions.
+
+## Install on Windows
+
+**No developer tools:** signed in to GitHub, open the [automatic builds](https://github.com/RealFoye/skydiving/actions/workflows/check.yml), pick the newest passing run on `main`, download `skydiving-windows-x64` at the bottom of the page, unzip it and double-click `skydiving.exe`. The app is unsigned, so when Windows says it protected your PC, you decide whether to run it anyway. Each build is kept for 30 days.
+
+**From source:** with Windows 11 x64, Rust (MSVC toolchain) and the Visual Studio 2022 Build Tools with “Desktop development with C++”, run in PowerShell:
+
+```powershell
+git clone https://github.com/RealFoye/skydiving.git
+cd skydiving
+powershell -NoProfile -ExecutionPolicy Bypass -File clients\windows\scripts\verify_setup.ps1
+```
+
+It succeeded when the last line is `Windows build verified.`; the app is `clients\target\release\skydiving.exe`. Start with the [practice window](docs/AGENT_START_WINDOWS.md#step-7), which needs no model or key.
 
 ## Privacy and limits
 

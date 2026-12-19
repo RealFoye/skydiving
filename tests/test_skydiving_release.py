@@ -107,9 +107,17 @@ def test_windows_source_preview_keeps_both_platforms_buildable():
         workflow = ROOT / ".github/workflows/check.yml"
     text = workflow.read_text()
     assert "runs-on: macos-latest" in text and "runs-on: windows-latest" in text
-    assert "cargo build --locked" in text and "--bin skydiving" in text
+    # Windows builds through the same setup check people run, in Windows
+    # PowerShell 5.1, and keeps that exe for testers.
+    assert "powershell -NoProfile -ExecutionPolicy Bypass -File clients/windows/scripts/verify_setup.ps1" in text
+    setup = (ROOT / "clients/windows/scripts/verify_setup.ps1").read_text()
+    assert "cargo build --release --locked" in setup and "--bin skydiving" in setup
+    assert "--test writer_preview" in setup and 'Write-Host "Windows build verified."' in setup
+    assert "path: clients/target/release/skydiving.exe" in text
     assert "cargo test --locked" in text and "--test writer_preview" in text
     assert "FREEFALL_WINDOWS_E2E" not in text
+    for name in ("README.md", "README.zh-CN.md", "docs/AGENT_START_WINDOWS.md"):
+        assert "clients\\windows\\scripts\\verify_setup.ps1" in (ROOT / name).read_text(), name
 
 
 def test_windows_source_includes_bundled_planner_and_readiness(tmp_path):

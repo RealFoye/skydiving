@@ -1,4 +1,8 @@
-# Skydiving for Windows · Windows 11 x64 源码预览
+# Skydiving for Windows · Windows 11 x64 预览版
+
+**安装 · Install**：按 [Windows 安装与自检](../../docs/AGENT_START_WINDOWS.md) 做，可以直接下载 GitHub 自动构建好的 `skydiving.exe`，也可以从源码构建：在仓库根目录运行 `powershell -NoProfile -ExecutionPolicy Bypass -File clients\windows\scripts\verify_setup.ps1`，最后一行是 `Windows build verified.` 即成功。下面是各项功能的说明。
+
+Follow the [Windows setup guide](../../docs/AGENT_START_WINDOWS.md): download the prebuilt `skydiving.exe` from GitHub's automatic build, or build from source with `clients\windows\scripts\verify_setup.ps1` (success ends with `Windows build verified.`). The sections below describe each feature.
 
 ## 内置大脑与单窗口会话 · Private window sessions
 
@@ -102,7 +106,7 @@ cargo test --locked --manifest-path clients/Cargo.toml -p freefall-windows --tes
 cargo build --release --locked --manifest-path clients/Cargo.toml -p freefall-windows --bin skydiving
 ```
 
-两条命令都成功后，双击 `clients\target\release\skydiving.exe`。本地编译的程序没有发行签名，遇到系统拦截请保留提示，勿关闭防护。After both commands succeed, open `clients\target\release\skydiving.exe`. Locally built binaries are unsigned. Leave system protections enabled.
+也可以用 `clients\windows\scripts\verify_setup.ps1` 一次做完构建和自检。两条命令都成功后，双击 `clients\target\release\skydiving.exe`。本地编译的程序没有发行签名，遇到系统拦截请保留提示，勿关闭防护。After both commands succeed, open `clients\target\release\skydiving.exe`. Locally built binaries are unsigned. Leave system protections enabled.
 
 ## 先试一次 · Try the local exercise
 

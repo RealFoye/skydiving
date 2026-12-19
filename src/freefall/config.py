@@ -186,8 +186,8 @@ class Config:
     # brain. Long enough for a real job (a document, a search across sites,
     # a drawing): the open-source desktop agents allow 40-100 turns. A run
     # still stops early when it is stuck (stall and repeat guards).
-    max_turns: int = 40
-    max_seconds: float = 600.0
+    max_turns: int = 60
+    max_seconds: float = 900.0
     max_tokens: int = 4096
     frames_per_turn: int = 1
     app_response_timeout_s: float = 1.5

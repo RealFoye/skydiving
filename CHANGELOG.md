@@ -2,6 +2,20 @@
 
 ## Unreleased · 未发布
 
+### v39 · 2026-12-19
+
+作者用 v38 实测：画图能画了，但画不完，停在“连续 6 轮失败”。
+- 修好画图画不完：Mac 客户端会丢掉“画面已经变了”的命令，可它把自己刚画出的墨迹也当成了画面变化，于是每轮画完一两笔，下一笔就被跳过。现在自己画的笔画范围内的变化不算；范围外的变化（比如画布上弹出窗口）照样拦。
+- 失败计数按开源项目的做法：只算一条都没成功的轮，有进展的轮不算。连续 10 个这样的轮才停（原来是任何一轮有失败就算，6 轮就停）。
+- 普通任务默认最多 60 轮（原 40，画图和多步任务本来就是 60），每个任务最长 15 分钟（原 10 分钟）。
+
+### v39 (English)
+
+From the author's test of v38: drawings started but never finished, stopping after "6 turns in a row" of failures.
+- Drawings finish: the Mac client drops commands written for a screen that has since changed, and it counted its own fresh ink as such a change, so after the first stroke or two of each turn the next one was skipped. Changes inside the strokes it drew no longer count; changes beyond them (a popover over the canvas) still do.
+- Failures are counted like the open-source agents: only turns in which nothing worked count, and a turn with any progress resets the count. Ten such turns in a row stop the task (before: any turn with a failure counted, and six stopped it).
+- Normal tasks get up to 60 turns by default (was 40; drawings and multi-step tasks already had 60), and up to 15 minutes (was 10).
+
 ### v38 · 2026-12-19
 
 参照开源项目（Mars-CRM-Agent/OpenSkydive 等）放宽限制，能一次做完的不再拆成很多来回。

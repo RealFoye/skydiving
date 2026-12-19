@@ -396,10 +396,12 @@ RECOVERY_HINTS = {
     "canvas and draw only the missing strokes.",
     "protected_input": "that is a password or other protected field. Never type into it; ask the user with say.",
 }
-# Turns in a row with a refused or failed line before the task stops. Like
-# the open-source agents, a refusal or an error goes back to the planner,
-# which tries another way on the next turn; a turn with no refusal resets it.
-MAX_RECOVERIES = 5
+# Turns in a row in which nothing ran (every line tried was refused or
+# failed) before the task stops. Like the open-source agents, a refusal or an
+# error goes back to the planner, which tries another way on the next turn,
+# and a turn that got anything done resets the count: a drawing that lands
+# one stroke a turn is still progress.
+MAX_RECOVERIES = 9
 # The client stopped answering: another try would not reach it either.
 LOST_CLIENT = ("no acknowledgement",)
 FOCUS_REPORT_LAG_S = 1.2  # a client.state this long after a focus move reflects it
@@ -435,7 +437,8 @@ def client_to_session(at, frame):
 
 
 class SessionBrain(Brain):
-    _recoveries = 0  # turns in a row with a refused or failed line
+    _recoveries = 0  # turns in a row in which nothing ran
+    _turn_progress = False  # a line of this turn ran
     _pen_dragged = False
     _pen_released = False  # at least one pen stroke was drawn
     _pen_interrupted = False
@@ -557,6 +560,8 @@ class SessionBrain(Brain):
         error = timing.extra.get("error")
         if self.gate.intent and not error and timing.extra.get("verdict") == "allow":
             self.gate.intent.record(cmd, self.gate.keys_down(cmd))
+        if not error and timing.extra.get("verdict") != "deny" and cmd.verb in MUTATING:
+            self._turn_progress = True
         if error and cmd.verb in draw.ALL_DRAW_VERBS:
             # A drawing the client could not show (over a password field, too
             # many on screen, drawing paused): the model gets the feedback
@@ -586,8 +591,8 @@ class SessionBrain(Brain):
                 # The user's own scope (read only, or a done with nothing
                 # acknowledged after one reminder): another try would not help.
                 self.killswitch.trigger("command failed or denied")
-            elif self._recoveries >= MAX_RECOVERIES:
-                self.killswitch.trigger(f"command failed or denied ({MAX_RECOVERIES + 1} turns in a row)")
+            elif self._recoveries >= MAX_RECOVERIES and not self._turn_progress:
+                self.killswitch.trigger(f"nothing worked for {MAX_RECOVERIES + 1} turns in a row")
             elif error and not (hint := recoverable(error, s.mode)):
                 self.killswitch.trigger("command failed or denied")
             else:
@@ -651,9 +656,10 @@ class SessionBrain(Brain):
         self._pen_continue = self._pen_question = False
         before = len(self.said)
         refusals = self._recoveries
+        self._turn_progress = False
         result = await super()._turn(turn)
-        if self._recoveries == refusals:
-            self._recoveries = 0  # a turn with no refused or failed line
+        if self._recoveries == refusals or self._turn_progress:
+            self._recoveries = 0  # no refused or failed line, or something ran
         elif self._recoveries > refusals + 1:
             self._recoveries = refusals + 1  # one count per turn, however many lines
         if self.cfg.native_pen and not self.killswitch.stopped:

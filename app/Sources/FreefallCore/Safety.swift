@@ -200,6 +200,13 @@ public struct FrameHistory: Sendable {
     public var staleMs: Double
     public var capacity: Int
     public private(set) var entries: [Entry] = []
+    /// Pen strokes this client drew, in frame pixels [x, y, w, h], with the
+    /// time each one ended. The ink they leave is an expected change: without
+    /// this, each stroke made the next one near it stale, and a drawing never
+    /// got past its second stroke.
+    public private(set) var ink: [(ts: Double, rect: [Int])] = []
+    /// Slack around a stroke for the pen's width, smoothing and the pointer.
+    public static let inkMargin = 24
 
     public init(staleMs: Double = 1500, capacity: Int = 64) {
         self.staleMs = staleMs
@@ -213,6 +220,23 @@ public struct FrameHistory: Sendable {
 
     public var latest: Entry? { entries.last }
 
+    /// Remember a stroke this client drew (its points in frame pixels).
+    public mutating func recordInk(ts: Double, points: [(x: Int, y: Int)]) {
+        guard let x0 = points.map(\.x).min(), let x1 = points.map(\.x).max(),
+              let y0 = points.map(\.y).min(), let y1 = points.map(\.y).max() else { return }
+        ink.append((ts, [x0, y0, x1 - x0, y1 - y0]))
+        if ink.count > capacity { ink.removeFirst(ink.count - capacity) }
+    }
+
+    /// The box around all strokes drawn after `ts`, with the margin, or nil.
+    func ownInk(after ts: Double) -> [Int]? {
+        let rects = ink.filter { $0.ts >= ts }.map(\.rect)
+        guard let x0 = rects.map({ $0[0] }).min(), let y0 = rects.map({ $0[1] }).min(),
+              let x1 = rects.map({ $0[0] + $0[2] }).max(), let y1 = rects.map({ $0[1] + $0[3] }).max() else { return nil }
+        let m = Self.inkMargin
+        return [x0 - m, y0 - m, x1 - x0 + 2 * m, y1 - y0 + 2 * m]
+    }
+
     /// True when the command written against `seq` should be dropped. `point`
     /// is the command's target in frame pixels; when given, only changes that
     /// touch a small box around it count.
@@ -222,10 +246,16 @@ public struct FrameHistory: Sendable {
         let later = entries.filter { $0.seq > seq }
         guard !later.isEmpty else { return false }
         guard let p = point else { return true }
+        let own = ownInk(after: base.ts)
         for e in later {
             guard let r = e.changedRect else { return true }  // unknown region: assume it changed
             if r.isEmpty { continue }  // heartbeat: nothing changed since the previous frame
             guard r.count == 4 else { return true }
+            // Only this client's own strokes changed here: not a new screen.
+            // A change that reaches past them (a sheet, a popover) still counts.
+            if let o = own, r[0] >= o[0], r[1] >= o[1], r[0] + r[2] <= o[0] + o[2], r[1] + r[3] <= o[1] + o[3] {
+                continue
+            }
             let hit = p.x + radius >= r[0] && p.x - radius <= r[0] + r[2] && p.y + radius >= r[1] && p.y - radius <= r[1] + r[3]
             if hit { return true }
         }

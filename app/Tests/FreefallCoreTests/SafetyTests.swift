@@ -135,6 +135,37 @@ import Testing
         #expect(!h.isStale(seq: nil, now: 9.0))
     }
 
+    /// The author's pig in Freeform (2026-12-19 19:56): both ears were
+    /// drawn, then the head stroke starting at (615, 220) was dropped as
+    /// stale, because the frame after the ears changed in one box spanning
+    /// both of them. Every turn lost all strokes after its first one or two.
+    @Test func ownInkDoesNotMakeTheNextStrokeStale() {
+        let leftEar: [(x: Int, y: Int)] = [(470, 270), (444, 244), (438, 207), (458, 200), (496, 237)]
+        let rightEar: [(x: Int, y: Int)] = [(760, 270), (786, 244), (792, 207), (772, 200), (734, 237)]
+        var h = FrameHistory(staleMs: 1500)
+        h.record(seq: 1, ts: 0.0, changedRect: [])  // the frame the strokes were written for
+        h.record(seq: 2, ts: 2.6, changedRect: [437, 195, 357, 77])  // both ears' ink
+        #expect(h.isStale(seq: 1, now: 3.0, point: (615, 220)))  // before: dropped
+        h.recordInk(ts: 2.0, points: leftEar)
+        h.recordInk(ts: 2.5, points: rightEar)
+        #expect(!h.isStale(seq: 1, now: 3.0, point: (615, 220)))
+        #expect(!h.isStale(seq: 1, now: 3.0, point: (470, 270)))  // even on the ink itself
+
+        // A change that reaches past the strokes (a popover over the canvas) still counts.
+        var popover = h
+        popover.record(seq: 3, ts: 2.8, changedRect: [400, 150, 500, 300])
+        #expect(popover.isStale(seq: 1, now: 3.0, point: (615, 220)))
+
+        // Ink drawn before the frame the command was written for is in that
+        // frame already: it does not excuse a later change.
+        var earlier = FrameHistory(staleMs: 1500)
+        earlier.recordInk(ts: -1.0, points: leftEar)
+        earlier.recordInk(ts: -0.5, points: rightEar)
+        earlier.record(seq: 1, ts: 0.0, changedRect: [])
+        earlier.record(seq: 2, ts: 2.6, changedRect: [437, 195, 357, 77])
+        #expect(earlier.isStale(seq: 1, now: 3.0, point: (615, 220)))
+    }
+
     @Test func heartbeatsNeverMakeACommandStale() {
         var h = FrameHistory(staleMs: 1500)
         h.record(seq: 1, ts: 0.0, changedRect: [0, 0, 872, 576])

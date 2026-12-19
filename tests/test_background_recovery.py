@@ -126,12 +126,12 @@ def test_refusals_in_a_row_are_capped(monkeypatch):
     seen = []
     # A different line each turn: the same line three times in a row is the
     # repeat guard's to stop (#107), not the refusal cap's.
-    planner(monkeypatch, [[f"press cmd+{k}"] for k in "lkjhg"], seen)
+    planner(monkeypatch, [[f"press cmd+{k}"] for k in "lkjhgfdsaqwe"], seen)
 
     async def run():
         async with client("background", platform="macos") as (ws, s):
             s.cfg.provider = "openrouter:test/planner"
-            s.cfg.max_turns = 10
+            s.cfg.max_turns = 20
             await send(ws, "input.text.append", text="open Safari and search for kites")
             for _ in range(MAX_RECOVERIES + 1):
                 c = (await until(ws, "computer.commands"))["cmds"][0]
@@ -396,3 +396,28 @@ def test_a_take_over_request_with_several_steps_runs_in_one_planner(monkeypatch)
     system, user = seen[0]
     assert "Execute ONLY this step" not in system + user and text in user
     assert f"of {turns}." in user
+
+
+def test_turns_that_get_something_done_never_count_as_failed(monkeypatch):
+    # The author's pig (2026-12-19 19:56): every turn drew a stroke or two,
+    # then one line was refused, and the task stopped after 6 such turns.
+    # Progress resets the count; only turns in which nothing ran add up.
+    as_brain_host(monkeypatch, "macos")
+    seen = []
+    rounds = MAX_RECOVERIES + 3
+    turns = [["press down", f'open "Missing {n}"'] for n in range(rounds)] + [['done "x"']]
+    planner(monkeypatch, turns, seen)
+
+    async def run():
+        async with client("background", platform="macos") as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
+            s.cfg.max_turns = rounds + 5
+            await send(ws, "input.text.append", text="open Safari and search for kites")
+            for _ in range(rounds):
+                await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])
+                await refuse(ws, (await until(ws, "computer.commands"))["cmds"][0], "open_not_found")
+            await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])
+            await until(ws, "task.updated", state="done")
+
+    asyncio.run(run())
+    assert len(seen) == rounds + 1

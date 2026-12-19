@@ -1535,9 +1535,17 @@ public final class ClientSession {
             let out = backend.execute(command, mapping: mapping)
             DispatchQueue.main.async {
                 guard self.generation == ticket else { return }
+                self.noteInk(command, out)
                 self.finish(cmd, out)
             }
         }
+    }
+
+    /// A pen stroke that posted events leaves ink: the next stroke next to
+    /// it is not acting on a changed screen.
+    func noteInk(_ command: Command, _ out: ExecOutcome) {
+        guard case .stroke(let points) = command, out.via != "none", out.via != "dry-run" else { return }
+        history.recordInk(ts: clock.now(), points: points.map { ($0.x, $0.y) })
     }
 
     private func refuseSteeredInput(_ cmd: WireCommand) {

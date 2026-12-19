@@ -509,7 +509,8 @@ def test_drawing_budget_keeps_explicit_limits_even_if_default(tmp_path, monkeypa
     monkeypatch.delenv("FREEFALL_MAX_TURNS", raising=False)
     path = tmp_path / "config.toml"
     path.write_text("", encoding="utf-8")
-    assert load_config(path).max_turns == 40
+    assert load_config(path).max_turns == 60
+    assert load_config(path).max_seconds == 900.0
     assert load_config(path).drawing_turns == 60
     assert load_config(path).workflow_turns == 60
     assert load_config(path, {"max_turns": 4}).drawing_turns == 4

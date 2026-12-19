@@ -75,10 +75,13 @@ extension AppState {
             let clip = VoiceClip(streaming: recognizeMandarin == nil && MandarinSpeech.supported)
             if let chunks = clip.chunks {
                 let names = vocabulary
-                streamedSpeech = Task { [weak self] in
-                    try await MandarinSpeech.transcribe(chunks, vocabulary: names) { [weak self] stable, tentative in
+                // Previews arrive off the main thread. Only the main queue
+                // reads the weak reference, so the box may cross threads.
+                let owner = MainQueueOwner(self)
+                streamedSpeech = Task {
+                    try await MandarinSpeech.transcribe(chunks, vocabulary: names) { stable, tentative in
                         DispatchQueue.main.async {
-                            self?.receivePreview(id: id, stable: stable, tentative: tentative)
+                            owner.state?.receivePreview(id: id, stable: stable, tentative: tentative)
                         }
                     }
                 }
@@ -374,4 +377,10 @@ extension AppState {
         }
         return message
     }
+}
+
+/// A weak reference to the app state that is only read on the main queue.
+private final class MainQueueOwner: @unchecked Sendable {
+    weak var state: AppState?
+    init(_ state: AppState) { self.state = state }
 }

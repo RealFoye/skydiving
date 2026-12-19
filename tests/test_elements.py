@@ -324,6 +324,39 @@ def test_planner_gets_the_table_and_acts_by_id(monkeypatch):
 
 
 def test_stale_element_result_replans_on_a_newer_frame(monkeypatch):
+    # The failed press proves nothing, so the replanned turn presses again on
+    # the newer frame before it reports done (a bare "done" after a failure is
+    # refused as missing evidence: test_stale_failure_alone_is_not_success).
+    planner = FakeProvider(script=["press #2\n", "press #2\n", 'done "new"'])
+    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
+
+    async def run():
+        async with client(decider="fake") as (ws, s):
+            await send(ws, "ax.elements", **payload(FIELD, SEARCH))
+            await asyncio.sleep(0.05)
+            await send(ws, "input.text.append", text="press search")
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            assert c["seq"] == 17
+            await ws.send(frame(18, "red"))
+            await send(
+                ws, "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, ok=False, error="stale_target")]
+            )
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            assert c["line"] == "press #2" and c["seq"] == 18
+            await send(ws, "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, ok=True)])
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            assert c["line"] == 'done "new"' and c["seq"] == 18
+            await send(ws, "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, ok=True)])
+            await until(ws, "task.updated", state="done")
+            # The replanned turn saw the stale_target feedback.
+            assert "stale_target" in planner.calls[1]["messages"][1].content
+
+    asyncio.run(run())
+
+
+def test_stale_failure_alone_is_not_success(monkeypatch):
+    # After the only press failed, a "done" without a new action is a false
+    # success: nothing is acknowledged as done and the task ends unverified.
     planner = FakeProvider(script=["press #2\n", 'done "new"'])
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
 
@@ -337,12 +370,8 @@ def test_stale_element_result_replans_on_a_newer_frame(monkeypatch):
             await send(
                 ws, "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, ok=False, error="stale_target")]
             )
-            c = (await until(ws, "computer.commands"))["cmds"][0]
-            assert c["line"] == 'done "new"' and c["seq"] == 18
-            await send(ws, "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, ok=True)])
-            await until(ws, "task.updated", state="done")
-            # The replanned turn saw the stale_target feedback.
-            assert "stale_target" in planner.calls[1]["messages"][1].content
+            assert (await until(ws, "computer.safety.finished", outcome="block"))["reason"] == "missing_effect"
+            assert (await until(ws, "error"))["code"] == "missing_effect"
 
     asyncio.run(run())
 

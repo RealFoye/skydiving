@@ -78,10 +78,10 @@ let expectedLabels: [OnboardingStep: [String]] = [
     .share: ["Step 3 of 7 · Where data goes", "What is sent, and to whom", "Skydiving sends your screen",
              "Share: Whole screen", "Share: Private mode: one app", "Back", "I understand"],
     .permissions: ["Let it see, and let it click.", "Accessibility: ", "Screen Recording: ", "Microphone: ", "Back", "Keep descending"],
-    .voice: ["On-device Mandarin", "Talk to it", "to talk, in any app", "Speech to text: On this Mac", "Speech to text: Cloud",
+    .voice: ["On-device Mandarin", "Hold to talk, release to review", "to talk, in any app", "Speech to text: On this Mac", "Speech to text: Cloud",
              "Also speak replies", "Reply voice: On this Mac", "Reply voice: OpenAI", "Play a test reply", "Skip", "Continue"],
     .modes: ["How it works with you", "Background", "Show me", "Rehearse", "Take over", "Private mode", "Press Escape twice to stop everything",
-             "asks first", "Skip", "Continue"],
+             "asks before sending, deleting, buying, paying or using pointer coordinates", "Enter passwords yourself", "Skip", "Continue"],
     .firstTry: ["Try it safely", "Show me", "Practice: ", "on your screen", "to open Skydiving from any app", "Open Skydiving at login",
                 "Remember my recent tasks", "Back", "Done"],
 ]
@@ -92,9 +92,9 @@ let expectedChinese: [OnboardingStep: [String]] = [
              "模型名称", "先试试演示模型", "上一步", "跳过", "继续"],
     .share: ["哪些数据会发给谁", "Skydiving 运行时", "共享范围: 整个屏幕", "共享范围: 私密模式 · 单个应用", "上一步", "我已了解并同意"],
     .permissions: ["让它看得见", "辅助功能: 已开启", "屏幕录制: 未开启", "麦克风: 未开启", "在系统设置中开启屏幕录制", "上一步", "继续下降"],
-    .voice: ["本机普通话识别", "按住说话", "在任意应用里按住", "语音转文字: 在本机", "语音转文字: 云端", "朗读回复", "回复使用的声音: 在本机",
+    .voice: ["本机普通话识别", "按住说话，松开核对", "在任意应用里按住", "语音转文字: 在本机", "语音转文字: 云端", "朗读回复", "回复使用的声音: 在本机",
              "回复使用的声音: OpenAI", "试听回复", "跳过", "继续"],
-    .modes: ["四种工作方式", "后台", "指引", "演练", "接管", "私密模式", "连按两次 Escape", "请你确认", "跳过", "继续"],
+    .modes: ["四种工作方式", "后台", "指引", "演练", "接管", "私密模式", "连按两次 Escape", "按坐标操作前会请你确认", "密码请自行输入", "跳过", "继续"],
     .firstTry: ["着陆，试一次", "看演示", "练习：", "在你的屏幕上演练", "打开 Skydiving", "登录时打开 Skydiving", "记住我最近的任务", "上一步", "完成"],
 ]
 

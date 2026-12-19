@@ -203,13 +203,14 @@ async def send(ws, kind, **data):
     await ws.send(json.dumps(dict(type=kind, data=data)))
 
 
-async def until(ws, kind, **fields):
+async def until(ws, kind, forbid=None, **fields):
     async with asyncio.timeout(3):
         while True:
             event = json.loads(await ws.recv())
             data = event["data"]
             if event["type"] == kind and fields.items() <= data.items():
                 return data
+            assert event["type"] != forbid, event
 
 
 class NoNetwork:
@@ -377,6 +378,23 @@ def test_instant_runs_through_gate_and_mode(monkeypatch):
     asyncio.run(run())
 
 
+def test_a_declined_click_at_the_pointer_clicks_nothing(monkeypatch):
+    NoNetwork(monkeypatch)
+
+    async def run():
+        async with client("drive") as (ws, s):
+            await send(ws, "input.text.append", text="click", pointer=dict(x=110, y=60))
+            q = await until(ws, "confirm.request", forbid="computer.commands")
+            assert q["operation"] == "click 20 20"
+            await send(ws, "confirm.reply", confirm_id=q["confirm_id"], approved=False)
+            await asyncio.wait_for(s.job, 2)
+            with pytest.raises(TimeoutError):
+                async with asyncio.timeout(0.3):
+                    await until(ws, "computer.commands")
+
+    asyncio.run(run())
+
+
 def test_again_repeats_the_last_scroll_and_click_uses_the_pointer(monkeypatch):
     NoNetwork(monkeypatch)
 
@@ -397,7 +415,12 @@ def test_again_repeats_the_last_scroll_and_click_uses_the_pointer(monkeypatch):
             await send(ws, "input.text.append", text="click")
             assert "pointer" in (await until(ws, "error", code="instant"))["message"]
             await asyncio.wait_for(s.job, 1)
+            # A click at the pointer is a visual pointer action: it is asked
+            # about first and only goes out once approved.
             await send(ws, "input.text.append", text="click", pointer=dict(x=110, y=60))
+            q = await until(ws, "confirm.request", forbid="computer.commands")
+            assert q["operation"] == "click 20 20"
+            await send(ws, "confirm.reply", confirm_id=q["confirm_id"], approved=True)
             c = (await until(ws, "computer.commands"))["cmds"][0]
             assert c["line"] == "click 20 20" and c["target"] == dict(x=20, y=20, display=7)
             await ack(ws, c)

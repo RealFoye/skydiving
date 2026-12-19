@@ -25,14 +25,27 @@ public enum LanePlan {
     /// Preserve the whole request for editing when a split is ambiguous,
     /// dependent or too long. Never submit such a batch as an ordinary task.
     public static func allocation(_ request: String) -> [String]? {
-        guard let parts = clauses(request), parts.count > 1 else { return nil }
+        guard !ordered(request), let parts = clauses(request), parts.count > 1 else { return nil }
         return split(request) ?? [request, ""]
     }
 
     public static func split(_ request: String) -> [String]? {
-        guard let parts = clauses(request), (2...colours.count).contains(parts.count),
+        guard !ordered(request), let parts = clauses(request), (2...colours.count).contains(parts.count),
               parts.allSatisfy(validGoal) else { return nil }
         return parts
+    }
+
+    /// "先算总价，同时拟标题，再把两者写进 Word" is one ordered workflow: it
+    /// opens with "first" and a later step follows the others, so "同时" there
+    /// is not a request for independent windows. Quoted text never counts.
+    public static func ordered(_ request: String) -> Bool {
+        let text = request.replacingOccurrences(of: #"“[^”]*”|「[^」]*」|『[^』]*』|"[^"]*""#, with: "\u{FFFC}",
+                                                options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let first = #"^(?:请|帮我|麻烦)?\s*(?:先|首先)|^(?:please\s+)?first\b"#
+        let next = #"[，,；;。]\s*(?:再|然后|接着|随后|之后|最后)|(?:,|;)\s*(?:then|after that|finally)\b"#
+        return text.range(of: first, options: [.regularExpression, .caseInsensitive]) != nil &&
+            text.range(of: next, options: [.regularExpression, .caseInsensitive]) != nil
     }
 
     /// Split only explicit parallel clauses, never quoted literal text.

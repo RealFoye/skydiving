@@ -28,6 +28,20 @@ import Testing
         #expect(LanePlan.allocation("输入“一边阅读，一边等待”") == nil)
     }
 
+    @Test func orderedWorkflowsAreNotParallelLanes() {
+        for text in ["先算总价，同时拟标题，再把两者写进 Word", "首先查价格，同时整理表格，然后把结果写进文档",
+                     "帮我先打开地图，同时打开备忘录，最后把路线记下来", "First check prices, while drafting a title, then put both in a note"] {
+            #expect(LanePlan.ordered(text), "\(text)")
+            #expect(LanePlan.allocation(text) == nil && LanePlan.split(text) == nil, "\(text)")
+        }
+        // Independent clauses, a lone "first" and quoted wording still split.
+        #expect(LanePlan.split("一边在浏览器查竞品价格，一边在 Excel 整理数据，同时在文档里起草摘要")?.count == 3)
+        #expect(LanePlan.split("先看邮件，同时读表格") == ["先看邮件", "读表格"])
+        #expect(LanePlan.split("一边输入“先吃饭，然后看电影”，一边看表格") == ["输入“先吃饭，然后看电影”", "看表格"])
+        let needsEdit = "一边查价格，一边把查到的价格填入文档"
+        #expect(!LanePlan.ordered(needsEdit) && LanePlan.allocation(needsEdit) == [needsEdit, ""])
+    }
+
     @Test func enforceDistinctWindowsAndProcessesAndMaximumThree() {
         let a = window(11), b = window(12, number: 82), c = window(13, number: 83)
         #expect(LanePlan.valid(windows: [a, b, c], goals: ["a", "b", "c"]))

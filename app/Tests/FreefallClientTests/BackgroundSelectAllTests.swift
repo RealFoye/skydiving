@@ -120,7 +120,9 @@ import Testing
         var secure = input.field()
         secure.isSecure = true
         #expect(!ex.selectAll(field: secure, pid: 42, planned: []) { _ in true }.ok)
-        #expect(ex.axType("example", field: secure, planned: [])?.ok == true)
-        #expect(input.reads == 0)
+        // A password field is never typed into either: the user enters it.
+        let typed = ex.axType("example", field: secure, planned: [])
+        #expect(typed?.ok == false && typed?.error == "protected_input")
+        #expect(input.writes.isEmpty && input.reads == 0 && ex.postedCount == 0)
     }
 }

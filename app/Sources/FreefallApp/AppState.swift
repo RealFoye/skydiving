@@ -1143,12 +1143,16 @@ final class AppState: ObservableObject {
         if !preserveDraft { voiceFeedback = nil }
         // Route an explicit search scope before either a literal document
         // shortcut or the independent-lane splitter can claim part of it.
-        if !replay, let intent = SearchIntent.parse(t) {
+        // A search cue with neither terms nor a site ("一边在 Safari 查天气，
+        // 一边…") is not such a scope when the request splits into lanes.
+        let lanes = !replay && forcedMode == nil && !live && effectiveMode == .background ? LanePlan.allocation(t) : nil
+        if !replay, let intent = SearchIntent.parse(t),
+           lanes == nil || !intent.needsTerms || intent.fixedSite || !intent.plan.site.isEmpty {
             openSearch(intent)
             if searchBoard != nil, !preserveDraft { draft = "" }
             return
         }
-        if !replay, forcedMode == nil, !live, effectiveMode == .background, let goals = LanePlan.allocation(t) {
+        if let goals = lanes {
             openLanes(goals: goals)
             if laneBoard != nil, !preserveDraft { draft = "" }
             return

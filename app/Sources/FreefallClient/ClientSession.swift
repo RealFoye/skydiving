@@ -1396,6 +1396,14 @@ public final class ClientSession {
         return tr("第 \(step) 步", "Step \(step)") + " · " + action
     }
 
+    /// A pointer click or drag, or a control's fallback to a click at its
+    /// centre, needs the user's yes to this command, or full authority: the
+    /// brain then asks no one, so no yes ever arrives. Stale-frame and
+    /// target checks still apply.
+    func approvedToAct(_ cmd: WireCommand) -> Bool {
+        confirmGuard.hasApproval(for: cmd.cmd_id) || (config.fullAuthority && steering.restrictedTask == nil)
+    }
+
     /// Run queued commands one at a time; acknowledge each.
     func pump() {
         guard inFlight == nil, !queue.isEmpty else { return }
@@ -1416,7 +1424,7 @@ public final class ClientSession {
             finish(cmd, ExecOutcome(ok: false, error: "mode_unavailable", via: "none"))
             return
         }
-        let approved = confirmGuard.hasApproval(for: cmd.cmd_id)
+        let approved = approvedToAct(cmd)
         if let staleReason = confirmGuard.verifyAndConsume(cmdID: cmd.cmd_id, current: currentConfirmContext(),
                                                              operation: cmd.line, table: cmd.element?.table) {
             finish(cmd, ExecOutcome(ok: false, error: staleReason, via: "none"))

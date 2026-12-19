@@ -9,9 +9,10 @@ import Testing
         let client: ClientSession
         var sent: [Envelope] = []
 
-        init(fullAuthority: Bool) {
+        init(fullAuthority: Bool, mode: InputMode = .background) {
             var config = SessionConfig()
-            config.mode = .background
+            config.mode = mode
+            config.driveConsent = mode == .drive
             config.captureEnabled = false
             config.inputTap = false
             config.fullAuthority = fullAuthority
@@ -26,6 +27,10 @@ import Testing
         }
 
         var create: Envelope? { sent.first { $0.type == EventType.sessionCreate } }
+        var errors: [String] {
+            sent.filter { $0.type == EventType.commandResults }
+                .flatMap { $0.data["results"]?.array ?? [] }.map { $0["error"]?.string ?? "ok" }
+        }
         var replies: [Bool] { sent.filter { $0.type == EventType.confirmReply }.compactMap { $0.data["approved"]?.bool } }
     }
 
@@ -46,5 +51,34 @@ import Testing
                                            "summary": "Send", "countdown_s": 5])
         // Without an overlay and outside dry-run the headless answer is no.
         #expect(w.replies == [on])
+    }
+
+    /// The author's task (2026-12-19 15:15): Baidu results, then `click 217
+    /// 189` on the official site. The brain asked no one, so without this the
+    /// client refused the click with confirmation_required.
+    @Test(arguments: [true, false]) func aPointerClickRunsUnderFullAuthorityWithoutAPrompt(_ on: Bool) {
+        let w = Wire(fullAuthority: on)
+        defer { w.client.close() }
+        let click = WireCommand(cmdID: "c2", line: "click 217 189 left", mode: "drive")
+        #expect(w.client.approvedToAct(click) == on)
+        // Without full authority only the user's yes to that command counts.
+        w.event(EventType.sessionCreated, ["session": "s"])
+        w.event(EventType.confirmRequest, ["confirm_id": "c9", "cmd_id": "c3", "operation": "click 1 1",
+                                           "summary": "Click", "countdown_s": 5])
+        let other = WireCommand(cmdID: "c3", line: "click 1 1 left", mode: "drive")
+        #expect(w.client.approvedToAct(other) == on)
+    }
+
+    /// Through the real command path. No frame was sent, so a click that gets
+    /// past the approval check stops at planning (no_frame_mapping): nothing
+    /// is ever posted, in either case.
+    @Test(arguments: [true, false]) func theClientRunsAnUnaskedClickOnlyUnderFullAuthority(_ on: Bool) async throws {
+        let w = Wire(fullAuthority: on, mode: .drive)
+        defer { w.client.close() }
+        w.event(EventType.sessionCreated, ["session": "s"])
+        w.event(EventType.commands, ["cmds": [["cmd_id": "c1", "line": "click 217 189 left", "mode": "drive"]]])
+        for _ in 0..<200 where w.errors.isEmpty { try await Task.sleep(nanoseconds: 5_000_000) }
+        #expect(w.errors == [on ? "no_frame_mapping" : "confirmation_required"])
+        #expect(w.client.executor.postedCount == 0)
     }
 }

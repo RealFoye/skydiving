@@ -39,6 +39,78 @@ def test_user_scope_limits_even_downstream_search(request_text):
     assert not intent.refusal(cmd("scroll"), set())
 
 
+def press(*keys):
+    return Command("press", {"keys": list(keys)}, "")
+
+
+def typed(text):
+    return Command("type", {"text": text}, "")
+
+
+def opened(text):
+    return Command("open", {"text": text}, "")
+
+
+# The author's own request (2026-12-19). 官网 is what Baidu looks for, not
+# where to search, so nothing locks the browser.
+@pytest.mark.parametrize("request_text", [
+    "打开浏览器 ，然后用百度搜索一下成都信息工程大学官网 ，然后点进成都信息工程大学官网 ，然后看一下那个页面。中 ，如果我要去教务处应该点哪里。",
+    "用百度搜索成都信息工程大学官网", "帮我在必应上查一下南京邮电大学的官方网站",
+    "Search Google for the official site of Chengdu University",
+])
+def test_a_site_being_searched_for_does_not_lock_the_request(request_text):
+    scope = RequestScope.from_text(request_text)
+    intent = StepIntent.for_step(request_text)
+    assert not scope.site and not intent.search
+    for command, keys in ((opened("Safari"), set()), (press("cmd", "l"), {"cmd", "l"}),
+                          (typed("https://www.baidu.com/s?wd=成都信息工程大学官网"), set()),
+                          (press("return"), {"return"}), (cmd("el_press", "link", "成都信息工程大学"), set())):
+        assert not intent.refusal(command, keys)
+
+
+@pytest.mark.parametrize("request_text", [
+    "在南京邮电大学官网搜索方根坤",
+    "帮我打开浏览器登录南京邮电大学的官网 ，帮我搜索一下方根坤这个人看看能不能搜索到他的。相关信息",
+    "打开学校官网，搜索校历", "搜一下官网里的招生信息", "Search the official site for admissions",
+])
+def test_a_site_search_may_reach_the_site_but_never_an_engine(request_text):
+    intent = StepIntent.for_step(request_text)
+    assert intent.scope.site and intent.search
+    bar = dict(role="AXTextField", title="地址和搜索栏")
+    allowed = [
+        (opened("Safari"), set()), (opened("Google Chrome"), set()), (opened("https://www.njupt.edu.cn"), set()),
+        (press("cmd", "l"), {"cmd", "l"}), (press("control", "l"), {"control", "l"}), (press("return"), {"return"}),
+        (typed("https://www.njupt.edu.cn"), set()), (typed("njupt.edu.cn"), set()),
+        (cmd("el_type", value="www.njupt.edu.cn", **bar), set()), (cmd("el_focus", **bar), set()),
+        (cmd("el_press", "AXLink", "学校概况"), set()), (cmd("el_type", "AXTextField", "站内搜索", "方根坤"), set()),
+    ]
+    for command, keys in allowed:
+        assert not intent.refusal(command, keys), command
+    # What the v24 agent actually did on the author's Mac: jump to Baidu.
+    refused = [
+        typed("https://www.baidu.com/s?wd=site%3Anjupt.edu.cn%20%E6%96%B9%E6%A0%B9%E5%9D%A4"),
+        typed("https://www.baidu.com/s?wd=方根坤"), typed("https://www.baidu.com"), typed("bing.com/search?q=x"),
+        typed("njupt.edu.cn site:x"), typed("方根坤"), opened("https://www.baidu.com/s?wd=x"), opened("百度"),
+        cmd("el_type", value="方根坤", **bar), cmd("el_type", value="https://www.baidu.com/s?wd=x", **bar),
+        cmd("el_type", "AXTextField", "智能搜索栏", "方根坤"), cmd("el_type", "AXTextField", "Smart Search Field", "x"),
+        cmd("el_press", "AXButton", "百度一下"), cmd("el_type", "AXTextField", "站内搜索", "https://x.cn"),
+        cmd("click"), cmd("move"), cmd("drag"), press("cmd", "v"),
+    ]
+    for command in refused:
+        keys = set(command.args["keys"]) if command.verb == "press" else set()
+        assert intent.refusal(command, keys) == "search_scope", command
+    assert intent.refusal(press("cmd", "f"), {"cmd", "f"}) == "search_scope"
+    assert "site's own address" in intent.hint()
+
+
+def test_finding_the_site_with_an_engine_then_searching_inside_it():
+    scope = RequestScope.from_text("用百度搜成都信息工程大学官网，点进去，然后在官网里搜教务处")
+    assert scope.site
+    assert not StepIntent.for_step("用百度搜成都信息工程大学官网", scope).search
+    assert StepIntent.for_step("然后在官网里搜教务处", scope).search
+    assert StepIntent.for_step("在官网里用百度搜教务处", scope).search
+
+
 @pytest.mark.parametrize("source", ["当前表格", "这个工作簿", "文件夹中", "此窗口", "this project", "selected document", "本页", "当前页", "本頁"])
 def test_local_find_shortcut_is_limited_to_non_site_scope(source):
     intent = StepIntent.for_step("find 2024 in " + source)
@@ -114,6 +186,8 @@ def test_merge_an_eligible_read_with_its_text_transform(text):
 @pytest.mark.parametrize("request_text,field,reply,expected", [
     ("输入内容", "Search", 'done "done"\n', "missing_effect"),
     ("在学校官网搜索招生", "Search or type URL", 'type #1 "招生"\n', "search_scope"),
+    ("在学校官网搜索招生", "Search or type URL", 'type #1 "https://www.baidu.com/s?wd=site%3Aschool.edu.cn"\n',
+     "search_scope"),
     ("只读当前窗口", "Search", 'type #1 "data"\n', "read_only"),
     ("先读取当前页面，然后总结", "Search", '{"ok":true,"value":"摘要"}', "摘要"),
 ])
@@ -136,6 +210,30 @@ def test_real_control_only_wire_never_sends_unrequested_input(monkeypatch, reque
             else:
                 assert (await pipe.next("error"))["code"] == expected
                 assert len(model.calls) <= 2
+        finally:
+            pipe.inbox.put_nowait(None)
+            await job
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("request_text,line", [
+    ("用百度搜索成都信息工程大学官网", 'type #1 "https://www.baidu.com/s?wd=成都信息工程大学官网"'),
+    ("在学校官网搜索招生", 'type #1 "https://www.school.edu.cn"'),
+])
+def test_wire_lets_the_agent_reach_the_requested_site(monkeypatch, request_text, line):
+    as_brain_host(monkeypatch, "windows")
+
+    async def run():
+        pipe = Pipe()
+        model = FakeProvider(script=[line + "\n"] * 3)
+        job = asyncio.create_task(run_session(lambda: model, False, pipes=pipe))
+        try:
+            pipe.put("session.create", CREATE)
+            pipe.sid = (await pipe.next("session.created"))["session"]
+            pipe.put("ax.elements", dict(TABLE, elements=[dict(FIELD, title="Search or type URL")]))
+            pipe.put("input.text.append", {"text": request_text})
+            sent, = (await pipe.next("computer.commands"))["cmds"]
+            assert sent["line"] == line
         finally:
             pipe.inbox.put_nowait(None)
             await job

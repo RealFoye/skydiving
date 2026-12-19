@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from dataclasses import dataclass, field
+from urllib.parse import unquote, urlsplit
 
 from ..commands import MUTATING, element_name
 
@@ -50,6 +51,7 @@ _CHANGE = re.compile(
 _QUESTION = re.compile(r"怎么办|怎么|如何|怎样|哪(?:里|個|个)|是否|步骤|教程|示例|\b(?:how (?:can|do|to)|where is|whether|explain|tutorial)\b")
 _NAVIGATION = re.compile(
     r"地址栏|地址及搜索|地址和搜索|位置栏|位置列|地址列|網址列|网址栏|网址或|输入网址|搜尋網路|搜索网页|搜索网络|搜索或输入|新标签|新分頁"
+    r"|智能搜索|智慧型搜尋|smart search"
     r"|address ?bar|location ?bar|url ?bar|omnibox|urlfield|addressandsearch|address and search"
     r"|search or (?:enter|type)|search the web|new tab|quick access|web search"
 )
@@ -57,6 +59,65 @@ _ENGINE = re.compile(r"百度|必应|必應|谷歌|搜狗|\b(?:baidu|bing|google
 _PLACEHOLDER = re.compile(r"^(?:搜索|搜尋|查找|搜尋|搜一搜|查询|查詢|检索|檢索|search|find|go|查询按钮|搜索按钮|搜尋按鈕)(?:…|\.\.\.)?$")
 _CREATE = re.compile(r"^(?:新建|新增|创建|建立|新規|new|create)(?:空白|新|blank|new)?(?:文档|文件|文稿|工作簿|表格|笔记|筆記|document|file|workbook|note)?$")
 _SEARCH_ACTION = re.compile(r"搜索|检索|檢索|查找|搜尋|查询|查詢|\b(?:find|search|query)\b")
+# 官网 can be where to search ("在学校官网搜…", "官网里搜…") or what to look
+# for ("用百度搜索某大学官网"). Only the first limits the request.
+_CLAUSE = re.compile(r"[，,。；;！!？?\n]|然后|接着|随后|之后|\bthen\b")
+_OFFICIAL = re.compile(r"官网|官網|官方网站|官方網站|official (?:web)?site")
+_INSIDE = re.compile(r"\s*(?:里面|裡面|里|裡|上|内|內|中)|\s+for\b")
+_TO_SITE = re.compile(r"在|从|從|于|於|进|進|到|去|打开|打開|登录|登錄|登入|访问|訪問|\b(?:open|go to|visit|on|in|within|inside)\b")
+# Getting to the named site is allowed; searching anywhere else is not.
+_ADDRESS = re.compile(r"(?:https?://)?(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d{1,5})?(?:[/?#]\S*)?")
+_ENGINE_HOST = re.compile(r"(?:^|\.)(?:baidu|bing|google|sogou|so|sm|duckduckgo|yahoo|yandex|haosou)\.")
+_BROWSER = re.compile(r"(?:google )?chrome|safari|(?:microsoft )?edge|firefox|arc|brave|opera|浏览器|瀏覽器")
+_GO_KEYS = ({"return"}, {"tab"}, {"escape"}, {"cmd", "l"}, {"control", "l"}, {"option", "d"}, {"f6"},
+            {"cmd", "t"}, {"control", "t"}, {"cmd", "["}, {"cmd", "]"}, {"option", "left"}, {"option", "right"})
+
+
+def _located(text):
+    """True when a site is where the search happens, not what it looks for."""
+    clauses = [c for c in _CLAUSE.split(text) if c.strip()]
+    for i, clause in enumerate(clauses):
+        verb = _SEARCH.search(clause)
+        for cue in _SITE.finditer(clause):
+            if not _OFFICIAL.fullmatch(cue.group()):
+                if verb or any(_SEARCH.search(c) for c in clauses[i + 1:]):
+                    return True
+            elif verb and (cue.start() <= verb.start() or _INSIDE.match(clause, cue.end())):
+                return True
+            elif not verb and _TO_SITE.search(clause, 0, cue.start()) and any(
+                    _SEARCH.search(c) and not _ENGINE.search(c) for c in clauses[i + 1:]):
+                # "打开学校官网，搜索校历": go there, then search it.
+                return True
+    return False
+
+
+def _site_address(text):
+    """The site's own address, never a search engine or a site: query."""
+    t = unquote(str(text).strip()).casefold()
+    if not _ADDRESS.fullmatch(t) or "site:" in t:
+        return False
+    return not _ENGINE_HOST.search(urlsplit(t if "://" in t else "//" + t).hostname or "")
+
+
+def _reaches_site(cmd, keys):
+    """Open the browser and go to the site by its address. No engine, no
+    terms in the address bar, no pointer guesses."""
+    verb, args = cmd.verb, cmd.args
+    if verb == "open":
+        target = str(args.get("text", "")).strip().casefold()
+        return bool(_BROWSER.fullmatch(target)) or _site_address(target)
+    if verb == "press":
+        return keys in _GO_KEYS
+    if verb == "type":
+        return _site_address(args.get("text", ""))
+    element = args.get("element") or {}
+    if verb == "el_type":
+        return bool(_NAVIGATION.search(_control(element))) and _site_address(args.get("text", ""))
+    if verb == "el_focus":
+        return True
+    if verb == "el_press":
+        return not _ENGINE.search(_control(element) + " " + _normal(element_name(element)))
+    return False
 
 
 def quoted_ranges(text: str) -> list[tuple[int, int]]:
@@ -156,7 +217,7 @@ class RequestScope:
     def from_text(cls, request):
         text = _normal(plain_request(request))
         search = bool(_SEARCH.search(text))
-        site = search and bool(_SITE.search(text))
+        site = search and _located(text)
         within = search and (site or bool(_SURFACE.search(text)))
         compact = text.replace(" ", "")
         single = bool(_ONE_DOCUMENT.search(compact) or _ONE_DOCUMENT.search(text)) and not _MANY.search(text)
@@ -176,8 +237,12 @@ class StepIntent:
     def for_step(cls, request, scope=None):
         scope = scope or RequestScope.from_text(request)
         text = _normal(plain_request(request))
-        return cls(scope, scope.within and bool(_SEARCH.search(text)),
-                   "" if scope.read_only else _effect(text))
+        search = scope.within and bool(_SEARCH.search(text))
+        # A step that searches with a named engine and names no site of its
+        # own is finding the site ("用百度搜某大学官网"), not searching inside it.
+        if search and scope.site and _ENGINE.search(text) and not _located(text):
+            search = False
+        return cls(scope, search, "" if scope.read_only else _effect(text))
 
     @property
     def constrained(self):
@@ -189,9 +254,14 @@ class StepIntent:
             parts.append("Read only. Answer from the current view. No input or clipboard actions.")
         if self.search:
             parts.append(
-                "Search inside the selected site or surface. Never substitute web search, an address bar, "
-                "a browser shortcut, a new tab or a different application. Use the unique named search "
-                "field in the content. If unavailable, ask the user for the correct source and stop."
+                "Search inside the selected site or surface. Never substitute web search, a search engine, "
+                "a site: query, search terms in the address bar or a different application. Use the unique "
+                "named search field in the content. To reach a site, you may open the browser and enter "
+                "the site's own address. If no such field exists, ask the user for the correct source and stop."
+                if self.scope.site else
+                "Search inside the selected surface. Never substitute web search, an address bar, a browser "
+                "shortcut, a new tab or a different application. Use the unique named search field in the "
+                "content. If unavailable, ask the user for the correct source and stop."
             )
         if self.scope.single_output:
             parts.append("One output only. Keep source order and provenance. Reuse the same destination. "
@@ -238,6 +308,8 @@ class StepIntent:
                     return ""
         # Find-in-document is local. It is not a site search.
         if not self.scope.site and cmd.verb == "press" and keys in ({"cmd", "f"}, {"control", "f"}):
+            return ""
+        if self.scope.site and _reaches_site(cmd, keys):
             return ""
         return "search_scope"
 

@@ -8,6 +8,7 @@
 - 语音识别完直接执行：终稿显示约 1.25 秒后自动发出，期间可按 Esc 或“编辑”。想每次先确认，可在设置里打开“发送前核对语音”。发给相似名称的联系人、中途改口时，仍会先请你核对。
 - 搜索交给 Agent 直接在浏览器里做，不再弹出“公开检索”面板。面板只在点放大镜或“公开检索…”时打开。
 - 后台和接管模式下，新建 Word、新建 TXT、备忘录插图直接完成；要模型起草的正文生成后直接写入。演练模式仍只预览。给别人发消息仍要“确认并发送”。
+- 修好第 32 版的误锁：“用百度搜索某大学官网”里的“官网”是要搜的对象，不再被当成“只能在官网里搜”，任务不会一步都不执行就结束。真正的“在官网里搜”，现在可以先打开浏览器、输入官网地址、点链接进去；跳百度、用 `site:` 搜、把词打进地址栏或 Safari 智能搜索栏仍会被拦下。
 
 ### v37 (English)
 
@@ -15,6 +16,7 @@ Three extra approval steps removed after the author's own testing, on Mac and Wi
 - Dictation runs at once: the final text shows for about 1.25 seconds, then it is sent. Esc or Edit stops it. Turn on Review dictation before sending to confirm every time. Similar contact names and mid-task corrections still ask first.
 - Searches are done by the agent in your browser. The public-search panel opens only from the magnifier or Public search….
 - In Background and Take over, a new Word document, text file or note is made directly, and drafted text is written as soon as it is ready. Rehearse still only previews. Messages to people still need Confirm and send.
+- Fixed a v32 over-lock: in "search Baidu for a university's official site" the site is what to find, not where to search, so the task no longer ends before its first step. A real in-site search may now open the browser, enter the site's own address and follow links. Search engines, `site:` queries and terms typed into the address bar or Safari's Smart Search field are still refused.
 
 ### v25–v36 · 2026-12-19
 

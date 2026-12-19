@@ -2,6 +2,36 @@
 
 ## Unreleased · 未发布
 
+### v25–v36 · 2026-12-19
+
+- v25：Mac 和 Windows 说话时都能实时看到本机识别的字幕，松开后先核对终稿，可以取消。
+- v26：发送、删除这类受保护的操作，每次都要单独批准，批准只能用一次。接管模式下按指针位置点击、拖动，也要先确认。不再往密码框里自动输入。
+- v27–v29：Windows 的窗口任务接入私有会话，执行的就是核对过的那一步操作。加入经用户同意的本机中英文离线识字。启动应用前核对它的身份，启动批准只对这一次请求有效。
+- v30–v31：互不相关的 2–3 个任务，可以分别在各自的窗口里并行做，每个任务一个颜色的光标，两端都支持。会抢键盘鼠标的任务不会同时执行。
+- v32：执行时一直遵守你说的范围限制。没有新证据就不报“完成”，避免假成功。减少不必要的多轮规划。
+- v33：可以在指定网站内搜索，也可以一次搜多个主题，结果按顺序汇入一份草稿。目前只支持公开的静态网页，要先核对来源。
+- v34：第一步操作开始前，可以改口一次。Windows 增加控件指引。
+- v35：能听懂“找一下”“分别搜”这类口语，也能识别否定和列举；会区分“在本页查找”和“在整个网站搜索”。两端共用同一份 61 条对照表。
+- v36：在 Mac 上原生编译并跑完全部测试，修好 6 项只有 Mac 才会出现的失败。
+  - “先……同时……再把两者写进 Word”这类有先后顺序的指令，不会被拆成并行任务。
+  - 没有具体搜索内容的“查”字，不会抢走并行任务。
+  - 测试按更严的规则更新：指针点击要先确认，不往密码框输入，没有证据不能报完成。
+
+### v25–v36 (English)
+
+- v25: Live on-device captions while you speak on Mac and Windows, with a final review before sending and a way to cancel.
+- v26: Protected actions such as sending or deleting need a one-time approval each time. In Take over, clicking or dragging at the pointer asks first. Password fields are never typed into.
+- v27–v29: Windows window tasks run in private sessions bound to the reviewed operation. Optional offline Chinese and English text recognition, only with consent. Apps are identified before launch, and a launch approval covers one request.
+- v30–v31: Two or three independent tasks can run side by side in their own windows, each with its own cursor colour, on both platforms. Tasks that need the keyboard and mouse never run at once.
+- v32: Your limits on scope are kept through execution. Success needs fresh evidence, so a task no longer reports done without it. Fewer unnecessary planning rounds.
+- v33: Search inside a named site or several topics at once, and collect the results in order into one draft. Public static pages only, after you check the source.
+- v34: Correct a request once before its first action. Windows adds guidance on controls.
+- v35: Understands spoken search cues, negation and lists, and tells "find on this page" from "search the site". Both platforms share the same 61 test cases.
+- v36: First native Mac build and full test run of v25–v35, fixing six failures that only a Mac could catch.
+  - Ordered requests ("first …, meanwhile …, then put both in Word") are no longer split into parallel tasks.
+  - A search word without search terms no longer takes over parallel tasks.
+  - Tests now follow the stricter rules: clicks at the pointer ask first, password fields are never typed into, and "done" needs evidence.
+
 - 共享大脑与双端安全可靠性全面升级：普通任务默认上限提升至 16 轮（复合与原生绘画自动 20 轮、180 秒；Windows 单窗口同步放宽至 16 步），并新增连续无画面变化停滞保护与 `_needs_settle` 非执行轮次零空等；补齐中文 macOS 常见系统应用别名映射；新增可核验语义路径复用（`freefall paths`，剥离隐私参数与未脱敏人名/正文，支持与「清空记忆」联动清理且异常隔离不拖垮主任务）；MCP `freefall_act` 增加可选本机核验参数（`wait_change`/`expect_text`，防止操作前已存在文字误判成功）。
 - Mac 客户端新增默认开启的任务期按需屏幕采集（恢复采集保持单调帧序号并等待首帧新图）、确认三点上下文绑定（弹窗→批准→执行任一阶段目标切换即以 `confirm_stale` 拒绝）、系统内置离线 Vision OCR 兜底（限定目标应用可见窗口并排除密码框）及通义千问/豆包预设。
 - Windows 客户端新增统一显式免确认策略（跨窗口传值、视觉点拖及简繁体/驼峰高风险按钮永不豁免，且修复确认拒绝线程竞态）、任务期 WGC 16×16 亮度指纹变化检测与重试防旧图、自主应用路由、目标绑定视觉手势接管、有限多步失败恢复以及 OpenAI/通义千问/豆包预设。

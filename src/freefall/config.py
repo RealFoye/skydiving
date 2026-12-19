@@ -183,10 +183,12 @@ class Config:
     display: int = 0  # 0 = display under the cursor, else CGDirectDisplayID index (1-based)
     exclude_bundle_ids: list[str] = field(default_factory=list)
 
-    # brain
-    max_turns: int = 16
-    max_seconds: float = 180.0
-    max_tokens: int = 600
+    # brain. Long enough for a real job (a document, a search across sites,
+    # a drawing): the open-source desktop agents allow 40-100 turns. A run
+    # still stops early when it is stuck (stall and repeat guards).
+    max_turns: int = 40
+    max_seconds: float = 600.0
+    max_tokens: int = 4096
     frames_per_turn: int = 1
     app_response_timeout_s: float = 1.5
     coordinate_space: str = "auto"  # how the planner writes X Y: auto (per provider) | pixels | norm1000
@@ -266,12 +268,12 @@ class Config:
     def drawing_turns(self) -> int:
         # Leave room for setup, a partial batch and visual verification.
         # Respect a user's configured cap and keep the same time limit.
-        return 20 if self.max_turns == Config.max_turns and not self._explicit_turn_limit else self.max_turns
+        return 60 if self.max_turns == Config.max_turns and not self._explicit_turn_limit else self.max_turns
 
     @property
     def workflow_turns(self) -> int:
         # Multi-step cross-app workflows share one turn budget across desktop steps.
-        return 20 if self.max_turns == Config.max_turns and not self._explicit_turn_limit else self.max_turns
+        return 60 if self.max_turns == Config.max_turns and not self._explicit_turn_limit else self.max_turns
 
     # ---- secrets (never stored, read from env at call time) ----
     def api_key(self, vendor: str) -> str | None:

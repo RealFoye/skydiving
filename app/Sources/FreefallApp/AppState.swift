@@ -1454,6 +1454,7 @@ extension Step {
         case .press(let k): return tr("按下 \(k.joined(separator: "+"))", "Pressed \(k.joined(separator: "+"))")
         case .scroll: return tr("滚动", "Scrolled")
         case .drag: return tr("拖动", "Dragged")
+        case .stroke(let points): return tr("画了一笔（\(points.count) 个点）", "Drew a stroke (\(points.count) points)")
         case .move: return tr("移动", "Moved")
         case .wait(let ms): return tr("等待 \(ms) 毫秒", "Waited \(ms) ms")
         case .say(let t): return tr("说了“\(t)”", "Said \"\(t)\"")

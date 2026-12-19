@@ -3,6 +3,7 @@ what live mode would post."""
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 from ..commands import Command
@@ -92,6 +93,23 @@ def plan_events(cmd: Command, mapping: Mapping | None, held: HeldState) -> list[
         for n in range(1, count + 1):
             evs.append(OSEvent("mouse_down", x, y, button=button, click_state=n, flags=f))
             evs.append(OSEvent("mouse_up", x, y, button=button, click_state=n, flags=f))
+        return evs
+
+    if v == "drag" and a.get("points"):
+        # One pen stroke: down, along every point of the polyline, up. A drag
+        # event every few points, like the Mac client (EventPlanner.stroke).
+        pts = [mapping.to_global(x, y) for x, y in a["points"]]
+        length = sum(math.dist(p, q) for p, q in zip(pts, pts[1:]))
+        step = max(3.0, length / 1500)
+        (x1, y1), (x2, y2) = pts[0], pts[-1]
+        evs = [OSEvent("mouse_move", x1, y1, flags=f), OSEvent("sleep", ms=30),
+               OSEvent("mouse_down", x1, y1, flags=f), OSEvent("sleep", ms=40)]
+        for (ax, ay), (bx, by) in zip(pts, pts[1:]):
+            k = max(1, math.ceil(math.dist((ax, ay), (bx, by)) / step))
+            for i in range(1, k + 1):
+                evs.append(OSEvent("mouse_drag", ax + (bx - ax) * i / k, ay + (by - ay) * i / k, flags=f))
+                evs.append(OSEvent("sleep", ms=4))
+        evs += [OSEvent("mouse_up", x2, y2, flags=f), OSEvent("sleep", ms=80)]
         return evs
 
     if v == "drag":

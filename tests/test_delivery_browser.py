@@ -36,6 +36,24 @@ def test_conditional_words_alone_are_not_message_writing(text):
 
 
 @pytest.mark.parametrize("text", [
+    "在微信里跟余潇说一声晚上一起吃饭", "回复他好的，明天见", "告诉张三明天上午开会", "对他说谢谢",
+    "通知大家下午三点开会", "在群里给小林留言说文件放好了", "Tell Bob the build is green", "reply to Anna: ok",
+])
+def test_everyday_ways_to_ask_for_a_message_are_sends(text):
+    # These used to pass as no send at all, so the planner was refused at
+    # the Send button and the task ended.
+    assert Delivery.for_request(text).requested
+
+
+@pytest.mark.parametrize("text", [
+    "告诉我教务处在哪", "告诉一下我结果", "和我说说这个网页讲了什么", "给我讲讲这张图", "然后告诉。我教务处应该点哪里。",
+    "跟自己说一声加油",
+])
+def test_asking_the_agent_to_tell_me_is_not_a_send(text):
+    assert not Delivery.for_request(text).requested
+
+
+@pytest.mark.parametrize("text", [
     "如果他回复了就发消息给他", "等我确认后再发送给小林", "先写一封邮件，预览后再发", "定时发送一条消息给研发群",
 ])
 def test_conditional_words_still_hold_back_a_send(text):
@@ -145,7 +163,9 @@ def test_the_same_keys_in_a_chat_app_are_still_a_send(monkeypatch):
         actions = await run_lines(gate, ['open "WeChat"', "press cmd+l", 'type "周五见"', "press return"])
         assert actions == ["allow", "allow", "allow", "allow"]
         assert reviews(gate) == 1 and gate.delivery.submitted
-        assert (await gate.finalize(line("click 20 20"), Verdict("allow"))).action == "deny"
+        # After a send other work goes on. Only the same message again is refused.
+        assert (await gate.finalize(line("click 20 20"), Verdict("allow"))).action == "allow"
+        assert await run_lines(gate, ['type "周五见"', "press return"]) == ["allow", "deny"]
         await s.close()
     asyncio.run(run())
 

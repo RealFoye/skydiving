@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
-pub const MAX_STEPS: usize = 16;
+pub const MAX_STEPS: usize = 40;
 pub const MAX_CONTROLS: usize = 100;
 #[cfg(any(windows, test))]
 const PROMPT: &str = include_str!("../../../src/freefall/window_prompt.txt");
@@ -814,7 +814,7 @@ mod tests {
         assert_eq!(task.turn(), 2);
         let obs = task.observation(&list);
         assert_eq!(obs["recovery"]["count"], 1);
-        assert_eq!(obs["recovery"]["remaining"], 1);
+        assert_eq!(obs["recovery"]["remaining"], recovery::MAX_RECOVERIES - 1);
         assert!(obs["history"][0].as_str().unwrap().contains("no new UIA control"));
         // Previously committed click is STILL blocked from repeating!
         assert_eq!(task.decide(r#"{"op":"click","id":2}"#, &list), Err(Issue::Repeated));
@@ -822,9 +822,13 @@ mod tests {
         let d2 = task.recover(&gate, recovery::Stage::ModelProposal, Issue::Repeated, "搜索");
         assert!(matches!(d2, recovery::Decision::Replan(_)));
         assert_eq!(task.turn(), 3);
-        // Budget (2) exhausted.
-        let d3 = task.recover(&gate, recovery::Stage::BeforeCommit, Issue::Missing, "关键词");
-        assert_eq!(d3, recovery::Decision::Stop(Issue::Missing));
+        for _ in 2..recovery::MAX_RECOVERIES {
+            let again = task.recover(&gate, recovery::Stage::BeforeCommit, Issue::Unavailable, "关键词");
+            assert!(matches!(again, recovery::Decision::Replan(_)));
+        }
+        // Budget exhausted.
+        let last = task.recover(&gate, recovery::Stage::BeforeCommit, Issue::Missing, "关键词");
+        assert_eq!(last, recovery::Decision::Stop(Issue::Missing));
     }
 
     #[test]

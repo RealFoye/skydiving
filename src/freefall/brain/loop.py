@@ -77,13 +77,17 @@ def moves_focus(cmd: Command) -> bool:
 
 @dataclass
 class BrainConfig:
-    max_turns: int = 16
-    max_seconds: float = 180.0
-    max_tokens: int = 600
+    max_turns: int = 40
+    max_seconds: float = 600.0
+    max_tokens: int = 4096
     frames_per_turn: int = 1
     app_response_timeout_s: float = 1.5
     dry_run: bool = True
     native_pen: bool = False  # explicit foreground drawing only
+    # The executor draws a whole penpath from one drag line (the local one
+    # does; an app client says so with capability `drag.path`). Without it
+    # each segment is its own straight drag.
+    path_drag: bool = True
     verify_done: bool = True
     done_threshold: float = 0.5  # step_done below this: keep going, or report unverified
     # After a turn that acted but did not say done, ask step_done about the
@@ -804,6 +808,8 @@ class Brain:
         else:
             verdict = await self.gate.finalize(cmd, await assessment)
         timing.extra["verdict"] = verdict.action
+        if verdict.action == "deny":
+            timing.extra["reason"] = verdict.reason
         if verdict.fast:
             timing.extra["risk_backend"] = verdict.backend
         if verdict.risk is not None:
@@ -1161,23 +1167,22 @@ class Brain:
         if self.cfg.native_pen:
             prompt += """
 The user requests real pen strokes inside an app. Never use overlay stroke/ink/draw, an image attachment
-or pasted text as a substitute. Open the requested app and use a new blank drawing unless the user
-selected another. In Mac Notes, confirm the requested note or create one blank note, then open
-Markup/标记 in the note toolbar if the drawing palette is not already visible. Look for the palette
-at the bottom of the window. Choose a pen (钢笔), not the selection tool, eraser, or attachment menu.
-Never draw on the note list or text editor. Separate navigation from drawing with a fresh observation.
-First inspect a fresh view confirming the foreground canvas and active pen. Only inside that safe
-blank area, use a line: penpath X1 Y1 X2 Y2 ... (2 to 24 points, same coordinate system as move,
-up to 6 paths per turn). Each path moves the pointer, holds the left button, drags and releases.
-Use penpath for each stroke, not separate press/move/release lines. Keep each stroke inside the
-visible canvas and away from the palette. Use simple shapes for the outline, then add details.
-Do not mix paths with navigation in a turn. Check the actual marks on a fresh view before done.
-Do not repeat a partial drawing. Six paths is a per-turn limit, not a completion signal.
-With marks visible, check which requested parts are still missing on the next image. Keep drawing
-ONLY the missing parts with new penpath lines. Never restart or create a second note. A progress
-report alone ends the interaction: reserve say for a real question or blocker. Do not claim done
-until the entire drawing is visible. If no marks appeared, stop and explain what you can see.
-If no native pen, target or blank region can be verified, stop and tell the user what is missing."""
+or pasted text as a substitute. First open a blank canvas with a drawing tool selected:
+- Mac Notes (备忘录): create one new note, open Markup or the drawing button (标记/绘图) in the note
+  toolbar (a button hidden by a narrow window is in the toolbar's last pop-up button), then choose a
+  pen (钢笔), not the selection tool, eraser or attachment menu. Never draw on the note list or text.
+- Freeform (无边记): create a new board (cmd+n) if none is open, click the pen/drawing tool (画笔) in
+  the top toolbar, choose a pen, then draw on the empty board.
+- Windows Paint (画图): it starts with the brush selected; draw on the white page.
+Look at a fresh screenshot of the empty canvas, then design the WHOLE figure and draw it in ONE turn:
+penpath X1 Y1 X2 Y2 ... (one stroke per line, 2 to 200 points, same coordinates as move, up to 40
+strokes a turn). Each penpath is drawn in one go: press, follow every point, release. Compose first:
+pick the figure's box centred in the canvas, about two thirds of its size, away from toolbars and
+palettes. Curves need many points (one every 5-15 px; at least 24 on a circle or an ellipse). Parts
+that touch share their points. Outline first, then details. After drawing, check the new screenshot:
+add ONLY what is missing with new penpath lines, never redraw what is there, and never start a
+second canvas. If no ink appeared, the pen is not selected: select it and draw again. Say done only
+when the whole picture is visible. If no canvas or pen can be found, say what is missing."""
         messages = [Message("system", prompt), Message("user", context)]
         self.print(
             f"turn {turn}: frame #{frame.seq} age {1000 * (request_t - obs_t):.0f} ms, "
@@ -1194,7 +1199,7 @@ If no native pen, target or blank region can be verified, stop and tell the user
         )
 
         parser = LineParser(width=frame.width, height=frame.height, space=self.space, elements=table if table else None,
-                            native_pen=self.cfg.native_pen)
+                            native_pen=self.cfg.native_pen, path_drag=self.cfg.path_drag)
         queue: asyncio.Queue = asyncio.Queue()
         n_cmds = 0
         watchers: list[asyncio.Task] = []

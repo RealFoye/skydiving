@@ -58,7 +58,7 @@ Here are a few examples. WeChat, QQ, Word and Notes have dedicated local preview
 | --- | --- |
 | 微信在周末骑行群里发送一条消息说明天见 | A WeChat group named “周末骑行群” and the message “明天见”. Filling a draft requires one exact match in the chosen category. The flow stops if the chat cannot be verified. |
 | 新建一个 Word 文档，输入明天上午九点开会 | A new Word draft containing “明天上午九点开会”. Edit the text before choosing **Create and open in Word**. |
-| 在备忘录里用画笔画小猪 | A fixed pig illustration for a new Apple Notes attachment. In Take over mode a vision model can also try to draw on the canvas with the pointer. |
+| 在备忘录里用画笔画小猪 | A fixed pig illustration for a new Apple Notes attachment. In Take over mode a vision model selects the pen and draws the whole picture in a few turns, each stroke one real press, drag and release (Notes or Freeform on the Mac; you confirm once per drawing, or not at all under full authority). |
 
 Multi-step requests can use earlier results. Independent text or screen analyses can run concurrently, while desktop inputs run in sequence. Parallel analysis can increase model usage. Other applications use the general desktop planner.
 

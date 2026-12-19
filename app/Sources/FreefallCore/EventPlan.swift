@@ -77,6 +77,11 @@ public struct HeldState: Equatable, Sendable {
 public enum EventPlanner {
     public static let scrollPxPerLine = 40
     public static let typeChunk = 20  // CGEventKeyboardSetUnicodeString takes up to 20 UTF-16 units
+    /// A pen stroke posts a drag event every few points with a short pause,
+    /// so canvases (PencilKit in Notes and Freeform) sample a smooth line.
+    public static let strokeStep = 3.0
+    public static let strokePauseMs = 4
+    public static let strokeMaxEvents = 1500  // longer strokes take bigger steps
 
     public enum PlanError: Error, Equatable { case noMapping }
 
@@ -114,6 +119,28 @@ public enum EventPlanner {
                 evs.append(OSEvent(.sleep, ms: 12))
             }
             evs.append(OSEvent(.mouseUp, x: bx, y: by, flags: f))
+            return evs
+        case .stroke(let points):
+            let pts = try points.map { try g($0.x, $0.y) }
+            guard let first = pts.first, let last = pts.last else { return [] }
+            var length = 0.0
+            for (a, b) in zip(pts, pts.dropFirst()) { length += hypot(b.0 - a.0, b.1 - a.1) }
+            let step = max(strokeStep, length / Double(strokeMaxEvents))
+            // Hover first: a press right after the pointer jumps can land
+            // before the canvas takes mouse input (only a dot is drawn).
+            var evs = [OSEvent(.mouseMove, x: first.0, y: first.1, flags: f), OSEvent(.sleep, ms: 30),
+                       OSEvent(.mouseDown, x: first.0, y: first.1, flags: f), OSEvent(.sleep, ms: 40)]
+            for (a, b) in zip(pts, pts.dropFirst()) {
+                let k = max(1, Int((hypot(b.0 - a.0, b.1 - a.1) / step).rounded(.up)))
+                for j in 1...k {
+                    let t = Double(j) / Double(k)
+                    evs.append(OSEvent(.mouseDrag, x: a.0 + (b.0 - a.0) * t, y: a.1 + (b.1 - a.1) * t, flags: f))
+                    evs.append(OSEvent(.sleep, ms: strokePauseMs))
+                }
+            }
+            evs.append(OSEvent(.mouseUp, x: last.0, y: last.1, flags: f))
+            // A quicker next press can join this stroke or be dropped.
+            evs.append(OSEvent(.sleep, ms: 80))
             return evs
         case .scroll(let x, let y, let dx, let dy):
             let (gx, gy) = try g(x, y)

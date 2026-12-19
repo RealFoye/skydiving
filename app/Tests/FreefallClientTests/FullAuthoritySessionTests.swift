@@ -9,9 +9,10 @@ import Testing
         let client: ClientSession
         var sent: [Envelope] = []
 
-        init(fullAuthority: Bool, mode: InputMode = .background) {
+        init(fullAuthority: Bool, mode: InputMode = .background, autoConfirm: Bool? = nil) {
             var config = SessionConfig()
             config.mode = mode
+            config.autoConfirm = autoConfirm
             config.driveConsent = mode == .drive
             config.captureEnabled = false
             config.inputTap = false
@@ -80,5 +81,38 @@ import Testing
         for _ in 0..<200 where w.errors.isEmpty { try await Task.sleep(nanoseconds: 5_000_000) }
         #expect(w.errors == [on ? "no_frame_mapping" : "confirmation_required"])
         #expect(w.client.executor.postedCount == 0)
+    }
+
+    /// A picture is dozens of strokes: the user's yes to the first pen stroke
+    /// covers the rest of that drawing (same task, same app in front), and
+    /// nothing else. Another task asks again.
+    @Test func oneYesToAStrokeCoversTheRestOfThatDrawingOnly() {
+        // The headless stand-in for the user's yes (dry-run only).
+        let w = Wire(fullAuthority: false, mode: .dryRun, autoConfirm: true)
+        defer { w.client.close() }
+        w.event(EventType.sessionCreated, ["session": "s"])
+        w.event(EventType.taskUpdated, ["task_id": "t1", "state": "active", "title": "画一只小猪", "origin": "user"])
+        let next = WireCommand(cmdID: "c2", line: "drag 40 40 50 50 60 60", mode: "drive")
+        #expect(!w.client.approvedToAct(next))
+        w.event(EventType.confirmRequest, ["confirm_id": "k1", "cmd_id": "c1", "operation": "drag 10 10 20 20 30 30",
+                                           "summary": "画图", "countdown_s": 5])
+        #expect(w.replies == [true])
+        #expect(w.client.approvedToAct(next))
+        #expect(!w.client.approvedToAct(WireCommand(cmdID: "c3", line: "click 1 1 left", mode: "drive")))
+        #expect(!w.client.approvedToAct(WireCommand(cmdID: "c4", line: "drag 1 1 2 2", mode: "drive")))
+        w.event(EventType.taskUpdated, ["task_id": "t2", "state": "active", "title": "再画一只", "origin": "user"])
+        #expect(!w.client.approvedToAct(next))
+    }
+
+    /// A no to the first stroke covers nothing.
+    @Test func aNoToAStrokeCoversNothing() {
+        let w = Wire(fullAuthority: false, mode: .dryRun, autoConfirm: false)
+        defer { w.client.close() }
+        w.event(EventType.sessionCreated, ["session": "s"])
+        w.event(EventType.taskUpdated, ["task_id": "t1", "state": "active", "title": "画一只小猪", "origin": "user"])
+        w.event(EventType.confirmRequest, ["confirm_id": "k1", "cmd_id": "c1", "operation": "drag 10 10 20 20 30 30",
+                                           "summary": "画图", "countdown_s": 5])
+        #expect(w.replies == [false])
+        #expect(!w.client.approvedToAct(WireCommand(cmdID: "c2", line: "drag 40 40 50 50 60 60", mode: "drive")))
     }
 }

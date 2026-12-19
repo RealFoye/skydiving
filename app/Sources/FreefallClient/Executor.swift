@@ -216,6 +216,17 @@ public final class Executor {
                    AXNode.application(pid: pid).elementOrDeepest(at: point)?.isSecure == true {
                     return Self.protectedInput
                 }
+            case .stroke(let points):
+                // The start, middle and end of a stroke: never across a password field.
+                let samples = points.isEmpty ? [] : [points[0], points[points.count / 2], points[points.count - 1]]
+                for p in samples {
+                    guard let m = mapping else { break }
+                    let g = m.toGlobal(Double(p.x), Double(p.y))
+                    let point = CGPoint(x: g.x, y: g.y)
+                    if let pid = targetPID(at: point), AXNode.application(pid: pid).elementOrDeepest(at: point)?.isSecure == true {
+                        return Self.protectedInput
+                    }
+                }
             default: break
             }
         }

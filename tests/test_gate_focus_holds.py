@@ -244,7 +244,9 @@ def test_return_after_clicking_a_text_field_runs(monkeypatch):
 # ----------------------------------------------- refused release, hold with no point
 def test_hold_mouse_with_no_known_point_is_refused(monkeypatch):
     ran, asked, _ = run(monkeypatch, [REPORT, DELETE], 'hold mouse\nmove 70 74\nrelease mouse\ndone "x"\n')
-    assert "hold mouse" not in ran and asked == []
+    # Refused, and the planner hears why (refusals no longer end the task).
+    # Its retry over Delete never runs unasked.
+    assert "hold mouse" not in ran and all(a.startswith("hold mouse") for a in asked)
 
 
 def test_a_refused_release_keeps_the_button_down_if_the_move_back_fails(monkeypatch):

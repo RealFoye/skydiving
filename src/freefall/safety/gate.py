@@ -761,11 +761,19 @@ class SafetyGate:
             return Verdict("allow", v.reason + " (confirmations off)", v.risk, v.decision_ms, v.backend)
         return v
 
+    def preapproved(self, cmd: Command, verdict: Verdict) -> bool:
+        """A confirmation the user already gave covers this line (WireGate: the
+        strokes of one drawing)."""
+        return False
+
     async def finalize(self, cmd: Command, v: Verdict) -> Verdict:
         """Ask the user for confirmation in command order."""
         v = self.ordered_verdict(cmd, v)
         if v.action == "confirm" and self.live and self.full_authority:
             v = Verdict("allow", v.reason + " (full authority)", v.risk, v.decision_ms, v.backend)
+        elif v.action == "confirm" and self.live and self.preapproved(cmd, v):
+            v = Verdict("allow", v.reason + " (confirmed by user earlier in this drawing)", v.risk,
+                        v.decision_ms, v.backend)
         if v.action == "confirm" and self.live:
             ok = False
             if self.confirm is not None:

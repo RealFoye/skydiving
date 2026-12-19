@@ -4,12 +4,18 @@ The normal assessment, confirmation and stale-target checks still run. A
 coordinate without a control name cannot establish that a message was sent.
 """
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field as dataclass_field
 from urllib.parse import unquote, urlsplit
 
 from .gate import Verdict
 
-_SEND = re.compile(r"发(?:送|微信|一条|个|条|消息|信息|给|一个|邮件)|私信|寄给|\bsend\b", re.I)
+_SEND = re.compile(
+    r"发(?:送|微信|一条|个|条|消息|信息|给|一个|邮件)|私信|寄给|"
+    # Everyday ways to ask for a message: 跟/和/对/给 someone 说/讲,
+    # 回复/回他, 告诉/通知/转告 someone (never "告诉我": that asks the assistant).
+    r"(?:跟|和|对|给)(?![\s，,。、]*(?:我|自己))[^，,。；;\s]{1,16}?(?:说|讲|聊)|回复|回(?:他|她|它|一下|个|条|句)|"
+    r"(?:告诉|告訴|通知|转告|轉告)(?![\s，,。、；;:：]*(?:一下)?(?:我|自己))|留言|"
+    r"\b(?:send|tell|reply|message|text|notify)\b", re.I)
 _DRAFT = re.compile(r"草稿|起草|拟一|别发|不发|不要发|不要.{1,8}发送|不用发|先写|先拟|先别|预览|"
                     r"待发送|发不发|暂缓|稍后发|定时|如果|等我|\b(?:draft|don't send|do not send|never send|preview)\b", re.I)
 # Drafting words that by themselves mean a message is being written. The
@@ -105,6 +111,9 @@ class Delivery:
     browser: bool = False
     field: str = ""
     address: str = ""
+    # Message bodies already sent in this request: sending the same body
+    # again is refused, a different one (the next recipient) is not.
+    sent: list = dataclass_field(default_factory=list)
 
     @classmethod
     def for_request(cls, text):
@@ -196,12 +205,10 @@ class Delivery:
                  and not (search and keys == {"return"}))
         multiline = (cmd.verb in ("type", "el_type") and any(c in cmd.args["text"] for c in "\n\r")
                      and not (self.navigates(cmd) and "\n" not in cmd.args["text"].rstrip("\r\n")))
-        if self.submitted and self.in_step and cmd.verb in ("click", "double", "el_press", "type", "el_type"):
-            return Verdict("deny", "Delivery attempted. Check the result before any more edits."), False
         if not (button or self.composing and (shortcut or enter or multiline)):
             return verdict, False
-        if self.submitted:
-            return Verdict("deny", "Delivery already attempted. Check the conversation before retrying."), False
+        if self.submitted and (not self.typed.strip() or self.typed in self.sent):
+            return Verdict("deny", "That message was already sent. Check the conversation before retrying."), False
         if not self.requested or not self.in_step:
             return Verdict("deny", "No delivery requested for this step."), False
         if self.expected is not None and self.typed != self.expected:

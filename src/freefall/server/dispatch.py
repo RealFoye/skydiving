@@ -5,7 +5,7 @@ import uuid
 from io import BytesIO
 
 from PIL import Image
-from .pen import PenProgress, PenStroke, needs_user, unfinished_drawing
+from .pen import PenProgress, ink_visible, needs_user, unfinished_drawing
 from .. import draw
 from ..act.quartz import DryRunBackend
 from ..act.executor import Executor, ExecResult
@@ -106,6 +106,13 @@ class WireGate(SafetyGate):
         self._search_keys = {}
         self._field_clicks = {}
         self.has_upstream_data = False
+        # One yes for a drawing covers its strokes: a picture is dozens of
+        # strokes, and the user already agreed to let it draw.
+        self.pen_approved = False
+
+    def preapproved(self, cmd, verdict):
+        return (bool(cmd.pen_path) and cmd.verb == "drag" and self.pen_approved
+                and verdict.reason.startswith("visual pointer action"))
 
     def reported_held(self) -> set[str]:
         """Keys the client says are down (client.state `held`), named as the
@@ -143,9 +150,9 @@ class WireGate(SafetyGate):
             what = "控件无法聚焦，允许按位置点击？ / Allow a pointer fallback? " + what
         if self.delivery and verdict.reason == "delivery review":
             what = self.delivery.review()
-        if cmd.pen_path and cmd.verb == "hold":
-            what = f"{what} · 笔画 / Stroke {cmd.pen_path[0]} → {cmd.pen_path[-1]} ({len(cmd.pen_path)})"
-        before = s.clock.now()
+        if cmd.pen_path:
+            what = (f"画图（同意后本次绘图的其余笔画不再询问）/ Draw (one yes covers this drawing) · "
+                    f"{cmd.pen_path[0]} → {cmd.pen_path[-1]} ({len(cmd.pen_path)})")
         approved = await s.request(
             key,
             "confirm.request",
@@ -157,10 +164,8 @@ class WireGate(SafetyGate):
             summary=what + (" (held: " + ", ".join(sorted(self.held)) + ")" if self.held else ""),
             countdown_s=60,
         )
-        if approved is True and cmd.pen_path and cmd.verb == "hold":
-            # Discount only this particular approval wait, never a pause
-            # inside an active drag. PenStroke still rechecks pixels and focus.
-            s.pen_approval = (s.cmd_id, cmd.pen_path, min(60, max(0, s.clock.now() - before)))
+        if approved is True and cmd.pen_path:
+            self.pen_approved = True
         await s.label("Working")
         return approved is True
 
@@ -216,6 +221,7 @@ class WireGate(SafetyGate):
         if self.delivery and verdict.action == "allow":
             if sending:
                 self.delivery.submitted = True  # even if client acknowledgement is lost
+                self.delivery.sent.append(self.delivery.typed)
             if cmd.verb in ("type", "el_type"):
                 # Address bar and search engine text is never a message body.
                 navigates = search_field(cmd.args.get("element")) or self.delivery.navigates(cmd)
@@ -255,7 +261,6 @@ class WireSink(Executor):
         # Set when a scripted planner drives this sink: its lines never leave dry-run.
         self.scripted = scripted
         self.clipboard_said = False
-        self.pen_stroke = None
         self.pen_progress = PenProgress()
         self.before_post = None  # optional observation on this direct command batch only
 
@@ -292,56 +297,28 @@ class WireSink(Executor):
             return ExecResult(cmd, error="mode_unavailable")
         s.validate_mode(s.mode)
         latest = s.ring.newest()
-        # Swift sends the JPEG followed by its geometry in a second message.
-        # Wait briefly for that metadata, never on a release. Missing or
-        # changed geometry still fails the check below.
-        if (cmd.pen_path and cmd.verb != "release" and latest is not None
-                and "scale" in frame.meta and "scale" not in latest.meta):
-            seq = latest.seq
-            await s.ring.wait_for(lambda f: f.seq >= seq and "scale" in f.meta, 0.075, poll=0.005)
-            latest = s.ring.newest()
-            if (s.stopping or s.mode != "drive" or not s.consent or s.guard_tripped()
-                    or (s.planning and (s.planning.killswitch.stopped or s.planning.interrupted.is_set()))
-                    or latest is None or "scale" not in latest.meta):
+        pen = self.pen_progress
+        if cmd.pen_path and cmd.verb == "drag":
+            # Swift sends the JPEG followed by its geometry in a second
+            # message. Wait briefly for that metadata.
+            if latest is not None and "scale" in frame.meta and "scale" not in latest.meta:
+                seq = latest.seq
+                await s.ring.wait_for(lambda f: f.seq >= seq and "scale" in f.meta, 0.075, poll=0.005)
+                latest = s.ring.newest()
+                s.validate_mode(s.mode)
+            # One stroke is one gesture the client draws in one go. Check it
+            # once: the drawing app still in front, and the screen it was
+            # planned on still the same size and place. Ink, toolbars and
+            # time spent writing the next stroke do not matter.
+            front = s.state.get("frontmost_app")
+            if pen.front is None:
+                pen.front = front
+            elif front != pen.front:
+                return ExecResult(cmd, error="pen_target_changed")
+            if latest is None or (frame.width, frame.height) != (latest.width, latest.height) or any(
+                    frame.meta.get(k) != latest.meta.get(k) for k in ("display", "scale", "region")):
                 return ExecResult(cmd, error="stale_target")
-            s.validate_mode(s.mode)
-        front = s.state.get("frontmost_app")
-        stroke = self.pen_stroke
-        if not cmd.pen_path or s.mode != "drive":
-            self.pen_stroke = None
-            if cmd.verb in MUTATING:
-                self.pen_progress.last = None
-        elif cmd.verb == "move":
-            now = s.clock.now()
-            if stroke is None or stroke.released:
-                if self.pen_progress.retries and stroke is None and not self.pen_progress.visible(s):
-                    return ExecResult(cmd, error="stale_target")
-                if (cmd.args["x"], cmd.args["y"]) != cmd.pen_path[0]:
-                    return ExecResult(cmd, error="stale_target")
-                previous = ()
-                if stroke and stroke.frame is frame:
-                    if (stroke.front != front or now - stroke.start > 1.5 or len(stroke.previous) >= 5):
-                        return ExecResult(cmd, error="stale_target")
-                    previous = (*stroke.previous, stroke.path)
-                stroke = PenStroke(cmd.pen_path, frame, front, now, previous)
-                if previous:
-                    if not stroke.matches(latest, front, now, starting=True):
-                        return ExecResult(cmd, error="stale_target")
-                    frame = latest
-            else:
-                if stroke.frame is not frame or not stroke.accepts(cmd, latest, front, now):
-                    return ExecResult(cmd, error="stale_target")
-                frame = latest
-        elif cmd.verb == "hold":
-            approval = getattr(s, "pen_approval", None)
-            s.pen_approval = None
-            if (approval and approval[0] == s.cmd_id and approval[1] is cmd.pen_path
-                    and stroke is not None and stroke.path is cmd.pen_path):
-                stroke.start = min(s.clock.now(), stroke.start + approval[2])
-            if (stroke is None or stroke.frame is not frame or stroke.path is not cmd.pen_path
-                    or not stroke.matches(latest, front, s.clock.now(), starting=True)):
-                return ExecResult(cmd, error="stale_target")
-        if stale(cmd, frame, latest, s.clock.now()):
+        elif stale(cmd, frame, latest, s.clock.now()):
             return ExecResult(cmd, error="stale_target")
         if cmd.verb == "inspect":
             await s.emit("ink.draw", shape="rect", params=cmd.args, color="#4285ff", ttl_ms=1200)
@@ -377,18 +354,9 @@ class WireSink(Executor):
         reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
         if not reply or reply.get("ok") is not True:
             return ExecResult(cmd, error=(reply or {}).get("error") or "no acknowledgement")
-        # A point counts as ink only after its client acknowledgement.
-        if cmd.pen_path and stroke is not None and s.mode == "drive":
-            if cmd.verb == "move":
-                if stroke is self.pen_stroke:
-                    stroke.index += 1
-                self.pen_stroke = stroke
-            elif cmd.verb == "release":
-                stroke.released = stroke.path is cmd.pen_path and stroke.index == len(stroke.path)
-                if stroke.released:
-                    self.pen_progress.record(stroke, s.clock.now())
-                else:
-                    self.pen_stroke = None
+        # A stroke counts only after its client acknowledgement.
+        if cmd.pen_path and cmd.verb == "drag" and s.mode == "drive":
+            pen.record(cmd.pen_path, frame, s.clock.now())
         if cmd.verb in MUTATING:
             acked = s.clock.now()
             s.acted.append((acked, cmd.verb, cmd.raw))
@@ -423,8 +391,17 @@ RECOVERY_HINTS = {
     "task inside the shared app, or tell the user with say what you need them to share.",
     "element_disabled": "that element is disabled right now. Look at the screenshot for what must happen first.",
     "off_target_element": "that element is not in the app you are working in. Use the elements listed this turn.",
+    "stale_target": "the screen changed before it ran. Look at the new screenshot and act on what is there now.",
+    "pen_target_changed": "another app came to the front while drawing. Open the drawing app again, check the "
+    "canvas and draw only the missing strokes.",
+    "protected_input": "that is a password or other protected field. Never type into it; ask the user with say.",
 }
-MAX_RECOVERIES = 2  # refusals in a row before the task stops
+# Turns in a row with a refused or failed line before the task stops. Like
+# the open-source agents, a refusal or an error goes back to the planner,
+# which tries another way on the next turn; a turn with no refusal resets it.
+MAX_RECOVERIES = 5
+# The client stopped answering: another try would not reach it either.
+LOST_CLIENT = ("no acknowledgement",)
 FOCUS_REPORT_LAG_S = 1.2  # a client.state this long after a focus move reflects it
 
 
@@ -437,9 +414,14 @@ def _cmd_serial(cmd_id) -> int:
 
 def recoverable(error, mode):
     """The planner hint for a client refusal it may recover from, else None."""
-    if not isinstance(error, str) or mode not in ("background", "dry-run"):
+    if not isinstance(error, str) or not error.strip() or error.startswith(LOST_CLIENT):
         return None
-    return RECOVERY_HINTS.get(error.split(":")[0].strip())
+    code = error.split(":")[0].strip()
+    if code in RECOVERY_HINTS:
+        return RECOVERY_HINTS[code]
+    if mode not in ("background", "dry-run", "drive"):
+        return None
+    return "nothing was done for that line. Look at the new screenshot and try another way, or say what blocks you."
 
 
 def client_to_session(at, frame):
@@ -453,10 +435,12 @@ def client_to_session(at, frame):
 
 
 class SessionBrain(Brain):
-    _recoveries = 0
+    _recoveries = 0  # turns in a row with a refused or failed line
     _pen_dragged = False
-    _pen_released = False
+    _pen_released = False  # at least one pen stroke was drawn
     _pen_interrupted = False
+    _pen_continue = False  # this turn reported partial progress on a drawing
+    _pen_question = False  # this turn drew, then asked the user something
     stops_on_refused_line = False  # _dispatch below stops or recovers on each line
 
     def _plan(self, cmd):
@@ -523,12 +507,6 @@ class SessionBrain(Brain):
         self.killswitch.trigger(f"drawing interrupted ({reason}). Check the canvas for partial strokes.")
 
     async def _dispatch(self, cmd, timing, frame, assessment=None):
-        if self.cfg.native_pen and not self._releasing and not self.executor.pen_progress.allows(cmd):
-            self._not_run(cmd)
-            if assessment:
-                assessment.cancel()
-            self._stop_drawing("repeated stroke or unrelated action during continuation")
-            return
         if getattr(self.gate, "revised", False) and cmd.verb == "point":
             if assessment:
                 assessment.cancel()
@@ -589,33 +567,48 @@ class SessionBrain(Brain):
             # A previous click may have succeeded. Its screen cannot verify the refused step.
             self._refused_turn = True
             self.interrupt("command rejected")
-            if (self.cfg.native_pen and not self._releasing
-                    and (self._held_at is not None or (cmd.pen_path and self._pen_released))):
-                # Do not wait for the planner stream or retry a partial line.
-                # Release now. The normal exit cleanup is idempotent.
-                self._stop_drawing("target changed" if error == "stale_target" else "pen gesture refused")
-                await self._let_go_bounded("drawing interrupted")
-            elif error == "stale_target" and not self._releasing:
-                if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
-                    self.killswitch.trigger("no fresh frame")
-            elif (hint := recoverable(error, s.mode)) and self._recoveries < MAX_RECOVERIES:
-                # The client refused the line and posted nothing: tell the
-                # planner why and let it try another way on the next turn.
-                self._recoveries += 1
-                self.feedback.append(f"{cmd.raw} did not run ({error.split(':')[0]}): {hint}")
-            else:
+            reason = timing.extra.get("reason") or ""
+            declined = "(not confirmed)" in reason or "(not confirmed)" in str(error or "")
+            if self._releasing:
                 self.killswitch.trigger("command failed or denied")
+            elif self._held_at is not None:
+                # A button is down half-way through a gesture: never guess
+                # where the rest goes. Let go now; the exit cleanup is idempotent.
+                if self.cfg.native_pen:
+                    self._stop_drawing("pen gesture refused")
+                else:
+                    self.killswitch.trigger("command failed or denied")
+                await self._let_go_bounded("gesture interrupted")
+            elif declined:
+                # The user said no: do not look for a way around it.
+                self.killswitch.trigger("not confirmed by the user")
+            elif self.gate.intent and reason and reason == self.gate.intent.blocked:
+                # The user's own scope (read only, or a done with nothing
+                # acknowledged after one reminder): another try would not help.
+                self.killswitch.trigger("command failed or denied")
+            elif self._recoveries >= MAX_RECOVERIES:
+                self.killswitch.trigger(f"command failed or denied ({MAX_RECOVERIES + 1} turns in a row)")
+            elif error and not (hint := recoverable(error, s.mode)):
+                self.killswitch.trigger("command failed or denied")
+            else:
+                self._recoveries += 1
+                if error:
+                    self.feedback.append(f"{cmd.as_written} did not run ({error.split(':')[0]}): {hint}")
+                    if error.startswith("stale_target") and not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
+                        self.killswitch.trigger("no fresh frame")
+                else:
+                    self.feedback.append(
+                        f"{cmd.as_written} was not run ({reason or 'refused'}). Nothing was done for it. Do it another "
+                        "way, or say what blocks you.")
         elif cmd.verb == "note":
             await s.publish_tasks()
         elif self.cfg.native_pen and cmd.verb == "move" and self._held_at is not None:
-            self._pen_dragged = True
+            self._pen_dragged = True  # a gesture written out by hand
         elif self.cfg.native_pen and cmd.verb == "release" and cmd.args["key"] in ("mouse", "all"):
             self._pen_released |= self._pen_dragged
             self._pen_dragged = False
         elif self.cfg.native_pen and cmd.verb == "drag":
             self._pen_released = True
-        elif cmd.verb in MUTATING:
-            self._recoveries = 0
 
     async def report(self, timing):
         c = timing.clocks()
@@ -642,54 +635,52 @@ class SessionBrain(Brain):
                 t.extra["reported"] = (t.app_response_t, t.feedback_t)
 
     def _asked(self):
-        return super()._asked() and not (self.cfg.native_pen and self.executor.pen_progress.pending)
+        if self.cfg.native_pen and self._pen_question:
+            return True  # a question after strokes still goes to the user
+        return super()._asked() and not (self.cfg.native_pen and self._pen_continue)
 
-    async def _wait_for_pen_frame(self, pen):
-        # _settle waits for a change after mouse-down, possibly before the
-        # final stroke. A progress report can beat the post-release image.
-        if pen.last is None or pen.released_at is None:
-            return False
-        newer = await self.ring.wait_for(
-            lambda f: f.t > pen.released_at and ("scale" not in pen.last.frame.meta or "scale" in f.meta),
-            self.cfg.app_response_timeout_s,
-        )
-        return newer is not None and not self.killswitch.stopped and not self.interrupted.is_set()
+    async def _frame_after(self, t):
+        """The first frame taken after time `t`, or None."""
+        if t is None:
+            return None
+        return await self.ring.wait_for(lambda f: f.t > t, self.cfg.app_response_timeout_s)
 
     async def _turn(self, turn):
-        self.executor.pen_stroke = None
         pen = self.executor.pen_progress
-        pen.pending = False
+        pen.start_turn()
+        self._pen_continue = self._pen_question = False
         before = len(self.said)
+        refusals = self._recoveries
         result = await super()._turn(turn)
+        if self._recoveries == refusals:
+            self._recoveries = 0  # a turn with no refused or failed line
+        elif self._recoveries > refusals + 1:
+            self._recoveries = refusals + 1  # one count per turn, however many lines
         if self.cfg.native_pen and not self.killswitch.stopped:
-            # Only a clear statement of partial progress can request another
-            # observation. A genuine question still hands back to the user.
-            statement = self._done_summary
-            if super()._asked() and len(self.said) == before + 1 and not needs_user(self.said[-1]):
-                statement = self.said[-1]
             if self._held_at is not None:
                 self._stop_drawing("incomplete pen gesture")
-            elif unfinished_drawing(statement):
-                self._done_summary = None
-                if (turn < self.cfg.max_turns and not self.interrupted.is_set() and not self._refused_turn
-                        and not needs_user(statement) and not any(needs_user(s) for s in self.said[before:])
-                        and await self._wait_for_pen_frame(pen) and pen.request(self.executor.s)):
+            elif pen.turn_paths and not self.interrupted.is_set():
+                # Strokes that change nothing on the canvas mean no drawing
+                # tool was active (the open-source agents check the same).
+                after = await self._frame_after(pen.last_t)
+                if ink_visible(pen.turn_before, after, pen.turn_paths) is False:
+                    self._done_summary = None
+                    self._pen_continue = True
                     self.feedback.append(
-                        f"{len(pen.paths)} acknowledged pen strokes so far. The drawing is unfinished. "
-                        "Inspect the latest view. Continue ONLY the missing details using new penpath lines "
-                        "on the same visible canvas with the active pen. Never repeat earlier strokes. "
-                        "If the target is uncertain, ask the user and stop."
-                    )
+                        f"{len(pen.turn_paths)} strokes were drawn but nothing changed on the canvas: no drawing "
+                        "tool was active. Select the pen (钢笔/画笔) first, check it on the screenshot, then draw "
+                        "the figure again.")
                 else:
-                    self._stop_drawing("no safe continuation or no progress")
-            elif self._done_summary and pen.retries:
-                if len(pen.paths) <= pen.previous_count:
-                    self._stop_drawing("missing strokes were not added")
-                else:
-                    # A receipt only proves an event ran. Before accepting
-                    # done, also require a new frame showing the added ink.
-                    if not await self._wait_for_pen_frame(pen) or not pen.visible(self.executor.s):
-                        self._stop_drawing("new strokes were not visible on the canvas")
+                    # A clear statement of partial progress continues the
+                    # drawing. A genuine question still hands back to the user.
+                    said = self.said[before:]
+                    if said and self._done_summary is None and any(needs_user(x) for x in said):
+                        self._pen_question = True
+                    elif said and unfinished_drawing(said[-1]) and self._done_summary is None:
+                        self._pen_continue = True
+                        self.feedback.append(
+                            f"{pen.strokes} pen strokes so far. Look at the latest view and add ONLY the missing "
+                            "parts with new penpath lines on the same canvas. Never redraw earlier strokes.")
         await self.report_updates()
         return result
 

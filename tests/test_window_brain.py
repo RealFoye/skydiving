@@ -381,20 +381,30 @@ def test_bundled_main_enables_gestures_and_recovery_features(monkeypatch):
     ]
 
 
-def test_window_recovery_mode_allows_16_step_budget_while_legacy_stays_6():
+def test_window_recovery_mode_allows_the_client_budget_while_legacy_stays_6():
     # Legacy v2 without recovery stays bounded at 6 action turns.
     req7 = json.loads(wire(7, history=["verified"] * 6))
     req7["state"]["capabilities"] = {"fill": [1], "guide": [1]}
     with pytest.raises(ValueError):
         window.decode(json.dumps(req7), 7, negotiated=True, gestures=False, recovery=False)
 
-    # Modern v2 with recovery accepts up to 18 action turns (16 steps + 2 recoveries) and rejects 19.
-    req18 = json.loads(wire(18, history=["verified"] * 17))
-    req18["state"]["capabilities"] = {"fill": [1], "guide": [1]}
-    state, _ = window.decode(json.dumps(req18), 18, negotiated=True, gestures=True, recovery=True)
+    # Modern v2 with recovery accepts the Windows client's whole budget
+    # (40 steps + 5 recoveries) and rejects one more.
+    assert window.RECOVERY_ACTION_TURNS == 45
+    last = window.RECOVERY_ACTION_TURNS
+    req = json.loads(wire(last, history=["verified"] * (last - 1)))
+    req["state"]["capabilities"] = {"fill": [1], "guide": [1]}
+    state, _ = window.decode(json.dumps(req), last, negotiated=True, gestures=True, recovery=True)
     assert state["capabilities"]["fill"] == [1]
 
-    req19 = json.loads(wire(19, history=["verified"] * 18))
-    req19["state"]["capabilities"] = {"fill": [1], "guide": [1]}
+    # The longest history the client sends (each entry capped at 800
+    # characters) with a full control table still fits.
+    full = json.loads(wire(last, history=["已核对" * 266] * (last - 1)))
+    full["state"]["controls"] = [{"id": i, "kind": "button", "name": f"{i:03d}" + "按" * 147} for i in range(1, 101)]
+    full["state"]["capabilities"] = {"guide": [1]}
+    window.decode(json.dumps(full, ensure_ascii=False), last, negotiated=True, gestures=True, recovery=True)
+
+    over = json.loads(wire(last + 1, history=["verified"] * last))
+    over["state"]["capabilities"] = {"fill": [1], "guide": [1]}
     with pytest.raises(ValueError):
-        window.decode(json.dumps(req19), 19, negotiated=True, gestures=True, recovery=True)
+        window.decode(json.dumps(over), last + 1, negotiated=True, gestures=True, recovery=True)

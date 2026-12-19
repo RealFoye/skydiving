@@ -132,8 +132,11 @@ def test_one_destination_accumulates_receipts_across_steps(request_text):
     assert not scope.created
     first.record(create, {"cmd", "n"})
     second = StepIntent.for_step("然后写到里面去", scope)
-    assert second.refusal(create, {"control", "n"}) == "duplicate_destination"
-    assert second.refusal(cmd("el_press", "button", "新建文档"), set()) == "duplicate_destination"
+    # Reusing the destination is advice: a first "new" can land on a template
+    # gallery or a dialog, and refusing the second would end the task there.
+    assert not second.refusal(create, {"control", "n"})
+    assert not second.refusal(cmd("el_press", "button", "新建文档"), set())
+    assert "Reuse the same destination" in second.hint()
     assert second.refusal(cmd("done"), set()) == "missing_effect"
     second.record(cmd("el_focus"), set())
     assert not second.satisfied()

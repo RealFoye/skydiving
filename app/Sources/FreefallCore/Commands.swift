@@ -23,11 +23,21 @@ import Foundation
 /// `click(10, 20)` and smart quotes are accepted; prose returns nil.
 public enum MouseButton: String, Codable, Sendable { case left, right, middle }
 
+/// One point of a pen stroke, in screenshot pixels.
+public struct PathPoint: Equatable, Sendable {
+    public var x: Int
+    public var y: Int
+    public init(x: Int, y: Int) { self.x = x; self.y = y }
+}
+
 public enum Command: Equatable, Sendable {
     case move(x: Int, y: Int)
     case click(x: Int, y: Int, button: MouseButton, count: Int)
     case double(x: Int, y: Int)
     case drag(x1: Int, y1: Int, x2: Int, y2: Int)
+    /// `drag X1 Y1 X2 Y2 X3 Y3 ...`: one pen stroke along the whole polyline,
+    /// drawn in one go (down, every point, up). Its verb is `drag`.
+    case stroke(points: [PathPoint])
     case scroll(x: Int, y: Int, dx: Int, dy: Int)
     case type(text: String)
     case press(keys: [String])
@@ -96,7 +106,7 @@ public enum Command: Equatable, Sendable {
         case .move: return "move"
         case .click: return "click"
         case .double: return "double"
-        case .drag: return "drag"
+        case .drag, .stroke: return "drag"
         case .scroll: return "scroll"
         case .type: return "type"
         case .press: return "press"
@@ -128,6 +138,7 @@ public enum Command: Equatable, Sendable {
         case .move(let x, let y), .click(let x, let y, _, _), .double(let x, let y), .scroll(let x, let y, _, _):
             return (x, y)
         case .drag(let x1, let y1, _, _): return (x1, y1)
+        case .stroke(let points): return points.first.map { ($0.x, $0.y) }
         case .inspect(let x, let y, let w, let h): return (x + w / 2, y + h / 2)
         case .pointAt(let x, let y, _): return (x, y)
         default: return nil
@@ -147,6 +158,8 @@ public struct ParsedLine: Equatable, Sendable {
 }
 
 public enum CommandParser {
+    /// Points in one pen stroke (`drag` with more than two points).
+    public static let maxPathPoints = 200
     public static let maxWaitMs = 10_000
     public static let maxTypeChars = 2_000
     static let inkVerbs: Set<String> = DrawParser.verbs
@@ -332,6 +345,19 @@ public enum CommandParser {
             if !(1...3).contains(count) { return bad("click count must be 1-3") }
             return ok(.click(x: xy[0], y: xy[1], button: button, count: count))
         case "drag":
+            if tokens.count > 4, tokens.allSatisfy(isNumber) {
+                // A pen stroke: every point, in order, up to maxPathPoints.
+                guard tokens.count % 2 == 0, tokens.count <= 2 * Self.maxPathPoints,
+                      let v = nums(tokens, tokens.count) else {
+                    return bad("drag needs X1 Y1 X2 Y2 (up to \(Self.maxPathPoints) points)")
+                }
+                var points: [PathPoint] = []
+                for i in stride(from: 0, to: v.count, by: 2) {
+                    if !inBounds(v[i], v[i + 1]) { return bad("drag point outside screenshot") }
+                    points.append(PathPoint(x: v[i], y: v[i + 1]))
+                }
+                return ok(.stroke(points: points))
+            }
             guard let v = nums(tokens, 4) else { return bad("drag needs X1 Y1 X2 Y2") }
             if !(inBounds(v[0], v[1]) && inBounds(v[2], v[3])) { return bad("drag point outside screenshot") }
             return ok(.drag(x1: v[0], y1: v[1], x2: v[2], y2: v[3]))

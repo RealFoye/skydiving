@@ -145,36 +145,48 @@ def test_refusals_in_a_row_are_capped(monkeypatch):
 @pytest.mark.parametrize(
     "mode, error",
     [
-        ("drive", "no_target_app"),  # the real pointer and keyboard: fail closed
-        ("background", "target_changed"),  # held input was released: not something to retry blindly
+        ("drive", "no_target_app"),
+        ("drive", "something new"),
+        ("background", "target_changed"),
         ("background", "something new"),
     ],
 )
-def test_everything_else_still_stops_the_task(monkeypatch, mode, error):
+def test_a_client_refusal_goes_back_to_the_planner_in_every_mode(monkeypatch, mode, error):
+    # Like the open-source agents: the planner hears why a line did not run and
+    # tries another way. Nothing was posted for it, and the repeat and refusal
+    # caps still end a run that keeps failing.
     as_brain_host(monkeypatch, "macos")
     seen = []
-    planner(monkeypatch, [["press cmd+l"], ['done "x"']], seen)
+    planner(monkeypatch, [["press cmd+l"], ['open "Safari"', 'done "opened Safari"']], seen)
 
     async def run():
-        async with client(mode, platform="macos", drive_consent=True) as (ws, s):
+        async with client(mode, platform="macos", drive_consent=True, full_authority=True) as (ws, s):
             s.cfg.provider = "openrouter:test/planner"
             await send(ws, "input.text.append", text="open Safari and search for kites")
             c = (await until(ws, "computer.commands"))["cmds"][0]
             await refuse(ws, c, error)
-            await until(ws, "task.updated", state="stopped")
+            for line in ('open "Safari"', 'done "opened Safari"'):
+                c = (await until(ws, "computer.commands"))["cmds"][0]
+                assert c["line"] == line
+                await ack(ws, c)
+            await until(ws, "task.updated", state="done")
 
     asyncio.run(run())
-    assert len(seen) == 1
+    assert len(seen) == 2
+    assert f"press cmd+l did not run ({error})" in seen[1][1]
 
 
 def test_recoverable_table_and_prompts():
     assert recoverable("no_target_app", "background") == RECOVERY_HINTS["no_target_app"]
     assert recoverable("off_target_app", "background") and recoverable("open_not_found", "dry-run")
     assert recoverable("element_disabled: Save", "background") == RECOVERY_HINTS["element_disabled"]
-    for mode in ("drive", "guide"):
-        assert recoverable("no_target_app", mode) is None
-    for error in ("stale_target", "open_failed", "", None, "deny"):
-        assert recoverable(error, "background") is None
+    assert recoverable("no_target_app", "drive") == RECOVERY_HINTS["no_target_app"]
+    assert recoverable("stale_target", "drive") == RECOVERY_HINTS["stale_target"]
+    assert recoverable("open_failed", "drive") and recoverable("open_failed", "background")
+    # A client that stopped answering cannot be reached by another try either.
+    for error in ("no acknowledgement", "", None):
+        assert recoverable(error, "drive") is None
+    assert recoverable("something new", "guide") is None
     # The terminal runner has no open command: its prompt is unchanged.
     assert "cmd+space opens Spotlight" in system_prompt(platform="macos")
     app = system_prompt(platform="macos", app_client=True)
@@ -341,3 +353,46 @@ def test_copy_grammar():
     assert g.args == dict(x=640, y=400, w=320, h=200) and g.raw == "copy 640 400 320 200"
     # Only the app client lists it; the terminal runner cannot copy.
     assert "copy X Y W H" not in system_prompt(platform="macos")
+
+
+def test_a_user_no_still_ends_the_task_at_once(monkeypatch):
+    # Refusals and errors go back to the planner, but the user's own no does
+    # not: the planner must not look for a way around it.
+    as_brain_host(monkeypatch, "macos")
+    seen = []
+    planner(monkeypatch, [["click 10 10"], ["click 12 12"], ['done "x"']], seen)
+
+    async def run():
+        async with client("drive", platform="macos", drive_consent=True) as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
+            await send(ws, "input.text.append", text="click the Delete button")
+            asked = await until(ws, "confirm.request")
+            await send(ws, "confirm.reply", confirm_id=asked["confirm_id"], approved=False)
+            await until(ws, "task.updated", state="stopped")
+
+    asyncio.run(run())
+    assert len(seen) == 1
+
+
+def test_a_take_over_request_with_several_steps_runs_in_one_planner(monkeypatch):
+    # No extra model call to split "first… then…" first, and no "Execute ONLY
+    # this step": one planner sees the whole request, with the larger budget.
+    as_brain_host(monkeypatch, "macos")
+    seen = []
+    planner(monkeypatch, [['open "Safari"', "press cmd+l", 'type "kites"', "press return", 'done "searched"']], seen)
+    text = "先打开 Safari，然后搜索风筝"
+
+    async def run():
+        async with client("drive", platform="macos", drive_consent=True, full_authority=True) as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
+            await send(ws, "input.text.append", text=text)
+            for _ in range(5):
+                await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])
+            await until(ws, "task.updated", state="done")
+            return s.cfg.workflow_turns
+
+    turns = asyncio.run(run())
+    assert len(seen) == 1
+    system, user = seen[0]
+    assert "Execute ONLY this step" not in system + user and text in user
+    assert f"of {turns}." in user

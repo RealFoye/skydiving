@@ -205,8 +205,9 @@ class StepIntent:
                 "there is none, continue the most direct way and finish the task."
             )
         if self.scope.single_output:
-            parts.append("One output only. Keep source order and provenance. Reuse the same destination. "
-                         "Do not invent a missing result or create a replacement on uncertainty.")
+            parts.append("One output only. Keep source order and provenance. Reuse the same destination: "
+                         "if a new document or file is already open, write there instead of creating another. "
+                         "Do not invent a missing result.")
         if self.expected:
             parts.append("This step requires interaction. Verify its effect on the intended target. A plan, "
                          "an input echo or the word done is not evidence. Never repeat an uncertain write.")
@@ -236,10 +237,10 @@ class StepIntent:
         if cmd.verb not in MUTATING | {"move", "point"}:
             return ""
         if self.scope.read_only:
-            return "read_only"
-        if self.scope.single_output and self.scope.created and self._creates(cmd, keys):
-            return "duplicate_destination"
-        # Where to search is advice in hint(), never a refusal.
+            return "read_only"  # the user said not to act
+        # Where to search and reusing one destination are advice in hint(),
+        # never a refusal: a first "new" can land on a template gallery or a
+        # dialog, and refusing the second would end the task there.
         return ""
 
     def record(self, cmd, keys):

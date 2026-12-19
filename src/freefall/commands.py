@@ -3,7 +3,8 @@
 One command per line; a line is executed as soon as its newline arrives.
 
     move X Y            click X Y [left|right|middle] [xN]     double X Y
-    drag X1 Y1 X2 Y2    scroll X Y DX DY                        type "text"
+    drag X1 Y1 X2 Y2 [X3 Y3 ...]  (more points: one gesture along the polyline)
+    scroll X Y DX DY    type "text"
     press KEY[+KEY]     hold KEY | release KEY                  wait MS
     hold mouse [left|right|middle] | release mouse
     inspect X Y W H     say "short spoken reply"                done "summary"
@@ -85,6 +86,9 @@ VERB_ALIASES = {
 # `focus #N`). They act on an accessibility element by its id in the table.
 ELEMENT_VERBS = {"el_press", "el_type", "el_focus"}
 MUTATING = {"click", "double", "drag", "type", "press", "hold", "scroll", "open", "copy"} | ELEMENT_VERBS
+# A drag line may carry a whole pen stroke; a turn may draw a whole figure.
+MAX_DRAG_POINTS = 200
+MAX_PEN_PATHS = 40
 POINTER = {"move", "click", "double", "drag", "scroll", "inspect"}
 # Rectangles of the screenshot: X Y W H.
 RECT_VERBS = {"inspect", "highlight", "copy"}
@@ -461,12 +465,19 @@ def parse_line(
         return Command("click", {"x": xy[0], "y": xy[1], "button": button, "count": count}, raw, index)
 
     if verb == "drag":
-        v = _nums(tokens, 4)
-        if v is None:
-            return bad("drag needs X1 Y1 X2 Y2")
-        if not (in_bounds(v[0], v[1]) and in_bounds(v[2], v[3])):
+        # Two points drag in a straight line. More points (a pen stroke) are
+        # one gesture along the whole polyline: down, every point, up.
+        numbers = [t for t in tokens if re.fullmatch(_NUM, t)]
+        v = _nums(tokens, len(numbers)) if len(numbers) == len(tokens) else None
+        if v is None or len(v) < 4 or len(v) % 2 or len(v) > 2 * MAX_DRAG_POINTS:
+            return bad(f"drag needs X1 Y1 X2 Y2 (up to {MAX_DRAG_POINTS} points)")
+        points = list(zip(v[::2], v[1::2]))
+        if not all(in_bounds(x, y) for x, y in points):
             return bad("drag point outside screenshot")
-        return Command("drag", {"x1": v[0], "y1": v[1], "x2": v[2], "y2": v[3]}, raw, index)
+        args = {"x1": v[0], "y1": v[1], "x2": v[-2], "y2": v[-1]}
+        if len(points) > 2:
+            args["points"] = points
+        return Command("drag", args, raw, index)
 
     if verb == "scroll":
         v = _nums(tokens, 4)
@@ -581,6 +592,8 @@ def format_command(cmd: Command) -> str:
         tail = f" {a['button']}" + (f" x{a['count']}" if a["count"] > 1 else "")
         return f"click {a['x']} {a['y']}{tail}"
     if cmd.verb == "drag":
+        if a.get("points"):
+            return "drag " + " ".join(f"{x} {y}" for x, y in a["points"])
         return f"drag {a['x1']} {a['y1']} {a['x2']} {a['y2']}"
     if cmd.verb == "scroll":
         return f"scroll {a['x']} {a['y']} {a['dx']} {a['dy']}"
@@ -611,6 +624,8 @@ def grid_to_frame(cmd: Command, width: int, height: int) -> Parsed:
     for kx, ky in (("x", "y"), ("x1", "y1"), ("x2", "y2")):
         if kx in a:
             a[kx], a[ky] = grid_to_px(a[kx], width), grid_to_px(a[ky], height)
+    if a.get("points"):
+        a["points"] = [(grid_to_px(x, width), grid_to_px(y, height)) for x, y in a["points"]]
     if cmd.verb in RECT_VERBS:
         a["w"], a["h"] = grid_len_to_px(a["w"], width), grid_len_to_px(a["h"], height)
     if cmd.verb == "circle":
@@ -637,6 +652,9 @@ class LineParser:
     space: str = PIXELS
     elements: Any = None  # the element table shown to the model this turn
     native_pen: bool = False
+    # The client draws a whole polyline from one `drag` line (capability
+    # `drag.path`). Without it, a penpath becomes one straight drag per segment.
+    path_drag: bool = True
     _paths: int = 0
 
     def __post_init__(self) -> None:
@@ -660,23 +678,29 @@ class LineParser:
         return self._line(line) if line.strip() else []
 
     def _stroke(self, line: str) -> list[Parsed]:
-        # Planner shorthand only. No new wire verb, permission or execution
-        # path. Check the whole polyline before producing even a mouse move.
+        # Planner shorthand for one pen stroke: a single `drag` along the
+        # whole polyline, drawn by the client in one go. Check the whole
+        # polyline before producing anything.
         coords = line.split()[1:]
-        if (self._paths >= 6 or not 4 <= len(coords) <= 48 or len(coords) % 2
+        if (self._paths >= MAX_PEN_PATHS or not 4 <= len(coords) <= 2 * MAX_DRAG_POINTS or len(coords) % 2
                 or not all(re.fullmatch(r"[0-9]{1,5}", n) for n in coords)):
-            return [Rejected(line, "penpath requires 2-24 points, up to six paths", self.count)]
+            return [Rejected(line, f"penpath requires 2-{MAX_DRAG_POINTS} points, up to {MAX_PEN_PATHS} paths a turn",
+                             self.count)]
         points = list(zip(coords[::2], coords[1::2]))
         limits = (GRID + 1, GRID + 1) if self.space == NORM1000 else (self.width, self.height)
         if not all(size and int(n) < size for point in points for n, size in zip(point, limits)):
             return [Rejected(line, "penpath outside frame", self.count)]
         self._paths += 1
-        moves = [f"move {x} {y}" for x, y in points]
-        lines = [moves[0], "hold mouse left", *moves[1:], "release mouse"]
-        commands = [command for part in lines for command in self._line(part)]
-        if not all(isinstance(c, Command) for c in commands):
+        if self.path_drag:
+            parts = ["drag " + " ".join(f"{x} {y}" for x, y in points)]
+        else:
+            parts = [f"drag {a[0]} {a[1]} {b[0]} {b[1]}" for a, b in zip(points, points[1:])]
+        commands = [command for part in parts for command in self._line(part)]
+        if not commands or not all(isinstance(c, Command) and c.verb == "drag" for c in commands):
             return [Rejected(line, "invalid penpath", self.count)]
-        path = tuple((c.args["x"], c.args["y"]) for c in commands if c.verb == "move")
+        first = commands[0].args
+        path = (tuple(first["points"]) if first.get("points")
+                else ((first["x1"], first["y1"]), *((c.args["x2"], c.args["y2"]) for c in commands)))
         for cmd in commands:
             cmd.pen_path = path
         return commands

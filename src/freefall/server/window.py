@@ -36,6 +36,14 @@ def _clean_text(value, limit):
     return isinstance(value, str) and 0 < len(value.strip()) <= limit and not any(ord(c) < 32 for c in value)
 
 
+# The Windows single-window agent's budget with the recovery feature
+# (clients/windows/src/agent.rs MAX_STEPS, desktop/recovery.rs MAX_RECOVERIES).
+# Older clients without recovery keep 6 action turns.
+WINDOW_STEPS = 40
+WINDOW_RECOVERIES = 5
+RECOVERY_ACTION_TURNS = WINDOW_STEPS + WINDOW_RECOVERIES
+
+
 def validate_capabilities(state, turn, *, max_action_turns=6):
     """A client may narrow each observation, never expand the task scope."""
     caps, controls = state["capabilities"], state["controls"]
@@ -140,7 +148,7 @@ def decode(raw, turn, *, negotiated=False, gestures=False, recovery=False):
     if negotiated and recovery:
         optional.add("recovery")
     if (not isinstance(state, dict) or not (required <= set(state) <= (required | optional))
-            or len(json.dumps(state, ensure_ascii=False)) > 40000
+            or len(json.dumps(state, ensure_ascii=False)) > 80000  # a full 45-turn history fits
             or state["mode"] not in ("guide", "act") or not isinstance(state["goal"], str)
             or not 1 <= len(state["goal"].strip()) <= 1800 or not isinstance(state["controls"], list)
             or len(state["controls"]) > 100 or not isinstance(state["history"], list)
@@ -152,7 +160,7 @@ def decode(raw, turn, *, negotiated=False, gestures=False, recovery=False):
             raise ValueError
     if not all(isinstance(s, str) and len(s) <= 800 for s in state["history"]):
         raise ValueError
-    max_action_turns = 18 if recovery else 6
+    max_action_turns = RECOVERY_ACTION_TURNS if recovery else 6
     if negotiated:
         validate_capabilities(state, turn, max_action_turns=max_action_turns)
     jpeg = obj["jpeg"]
@@ -228,7 +236,7 @@ async def plan_window(ws, factory, *, negotiated, gestures=False, recovery=False
         await ws.send('{"window":1}')
     scope = None
     preparation = None
-    max_turns = 20 if recovery else 7
+    max_turns = RECOVERY_ACTION_TURNS + 2 if recovery else 7
     continue_ops = {"click", "fill", "check", "tab"}
     if gestures:
         continue_ops |= _ACTING_GESTURES

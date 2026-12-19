@@ -813,8 +813,9 @@ class Session:
                 # draws (capability `draw`) gets shapes, cards and ink.
                 draw="draw" in self.capabilities and not self.local,
                 draw_visible="draw.visible" in self.capabilities and not self.local,
+                path_drag=self.local or "drag.path" in self.capabilities,
                 max_unchanged_turns=(
-                    3 if (planning and not self.local and not guide and not scripted(provider or cfg.provider)) else None
+                    5 if (planning and not self.local and not guide and not scripted(provider or cfg.provider)) else None
                 ),
             ),
         )
@@ -931,8 +932,14 @@ class Session:
         if direct and self.mode == "drive" and self.consent and native_drawing(text):
             b.cfg.native_pen = True
             b.cfg.early_done_threshold = None
-        workflow = direct and not revision and compound(text)
-        if workflow:
+        multi = direct and not revision and compound(text)
+        # Drive mode has one pointer and one keyboard, so its steps run one
+        # after another anyway: like the open-source agents, one planner does
+        # the whole request with all of its context, with no extra model call
+        # to split it first. Background mode still splits a request into
+        # steps that can run in separate windows at once.
+        workflow = multi and self.mode != "drive"
+        if multi:
             b.cfg.max_turns = self.cfg.workflow_turns
         elif b.cfg.native_pen:
             b.cfg.max_turns = self.cfg.drawing_turns

@@ -1958,13 +1958,13 @@ impl Window {
             };
             let disclosure = if shared {
                 tr(
-                    "内置共享会话将发送任务、目标应用名、可见控件名称和步骤记录。最多执行 16 步，分析与核对可能多次调用模型。",
-                    "The private session shares your task, app name, visible control labels and step history. Up to 16 actions. Analysis and verification may use multiple model calls.",
+                    "内置共享会话将发送任务、目标应用名、可见控件名称和步骤记录。最多执行 40 步，分析与核对可能多次调用模型。",
+                    "The private session shares your task, app name, visible control labels and step history. Up to 40 actions. Analysis and verification may use multiple model calls.",
                 )
             } else {
                 tr(
-                    "兼容模式将发送任务、可见控件名称和步骤记录，最多 19 轮（含重规划）。",
-                    "Compatibility mode shares the goal, visible control names and step history for up to 19 turns (including replans).",
+                    "兼容模式将发送任务、可见控件名称和步骤记录，最多 46 轮（含重规划）。",
+                    "Compatibility mode shares the goal, visible control names and step history for up to 46 turns (including replans).",
                 )
             };
             let ask_text = format!(

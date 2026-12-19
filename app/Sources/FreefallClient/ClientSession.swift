@@ -199,6 +199,10 @@ public final class ClientSession {
     var onSendEvent: ((String, JSONValue) -> Void)?
     var onSendMedia: ((MediaFrame) -> Void)?
     var confirmGuard = ConfirmBindingGuard()
+    /// One yes to a pen stroke covers the rest of that drawing: the same
+    /// task, the same app in front. A picture is dozens of strokes.
+    private var drawingApproval: (task: String, app: String?)?
+    private var strokeConfirms: Set<String> = []
     public var captureActive: Bool { capturing }
     var captureNeeded: Bool {
         awaitingActivity || planning || busy || live != nil || progressTask != nil || insertPending || !queue.isEmpty ||
@@ -253,6 +257,7 @@ public final class ClientSession {
     /// What this client tells the brain it can do.
     var capabilities: [String] {
         var c = Freefall.capabilities
+        c.append("drag.path")  // one `drag` line draws a whole pen stroke
         if offersSteering { c.append("task.steer") }
         if config.writingDrafts { c.append("writing.draft") }
         if config.reviewDictation { c.append("dictation.review") }
@@ -1149,10 +1154,13 @@ public final class ClientSession {
         guard !stopped else { return }
         if steering.restrictedTask == nil { resetSteering() }
         let allow: Bool
+        let stroke = strokeConfirms.remove(id) != nil
         if approved {
             allow = confirmGuard.approve(confirmID: id, current: currentConfirmContext())
             if !allow {
                 events.log("confirmation invalidated: target changed before approval")
+            } else if stroke, let task = progressTask {
+                drawingApproval = (task, currentConfirmContext().frontmostApp)
             }
         } else {
             confirmGuard.cancel(confirmID: id)
@@ -1170,6 +1178,9 @@ public final class ClientSession {
         }
         confirmGuard.propose(confirmID: r.confirm_id, cmdID: r.cmd_id ?? "", context: currentConfirmContext(),
                              operation: r.operation, table: r.element_table)
+        if let line = r.operation, case .stroke? = CommandParser.parse(line)?.command {
+            strokeConfirms.insert(r.confirm_id)
+        }
         // A brain that does not know full authority may still ask: answer at
         // once. The guard still checks that the target has not changed.
         if config.fullAuthority && steering.restrictedTask == nil {
@@ -1391,6 +1402,7 @@ public final class ClientSession {
         case .wait: action = tr("正在等待", "Waiting")
         case .pointAt, .pointElement, .draw: action = tr("正在指引", "Guiding")
         case .move, .drag: action = tr("正在移动", "Moving")
+        case .stroke: action = tr("正在画", "Drawing")
         default: action = BuddyState.working.word
         }
         return tr("第 \(step) 步", "Step \(step)") + " · " + action
@@ -1402,6 +1414,15 @@ public final class ClientSession {
     /// target checks still apply.
     func approvedToAct(_ cmd: WireCommand) -> Bool {
         confirmGuard.hasApproval(for: cmd.cmd_id) || (config.fullAuthority && steering.restrictedTask == nil)
+            || drawingCovers(cmd)
+    }
+
+    /// A stroke of the drawing the user already agreed to in this task.
+    func drawingCovers(_ cmd: WireCommand) -> Bool {
+        guard steering.restrictedTask == nil, let approval = drawingApproval, let task = progressTask,
+              approval.task == task, approval.app == currentConfirmContext().frontmostApp,
+              case .stroke? = CommandParser.parse(cmd.line)?.command else { return false }
+        return true
     }
 
     /// Run queued commands one at a time; acknowledge each.
@@ -1453,7 +1474,7 @@ public final class ClientSession {
         }
         if !approved && backend.mode != .dryRun && backend.mode != .guide {
             switch command {
-            case .click, .double, .drag, .holdMouse:
+            case .click, .double, .drag, .holdMouse, .stroke:
                 finish(cmd, ExecOutcome(ok: false, error: "confirmation_required", via: "none"))
                 return
             default: break

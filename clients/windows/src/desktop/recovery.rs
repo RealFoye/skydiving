@@ -2,7 +2,7 @@
 //! Never retries an action after the execution gate has been claimed or cancelled.
 use super::{Gate, Issue, clean};
 
-pub const MAX_RECOVERIES: usize = 2;
+pub const MAX_RECOVERIES: usize = 5;
 pub const MAX_INVALID: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,16 +160,24 @@ mod tests {
         assert!(first.contains("unavailable"));
         assert!(first.contains("关键词"));
         assert_eq!(t.count(), 1);
-        assert_eq!(t.remaining(), 1);
+        assert_eq!(t.remaining(), MAX_RECOVERIES - 1);
 
         let Decision::Replan(second) = t.handle(&gate, Stage::AfterClick, Issue::NoTransition, "") else {
             panic!("expected second replan");
         };
         assert!(second.contains("never repeat the click"));
         assert_eq!(t.count(), 2);
+        assert_eq!(t.remaining(), MAX_RECOVERIES - 2);
+        for n in 3..=MAX_RECOVERIES {
+            assert!(matches!(
+                t.handle(&gate, Stage::BeforeCommit, Issue::Unavailable, ""),
+                Decision::Replan(_)
+            ));
+            assert_eq!(t.count(), n);
+        }
         assert_eq!(t.remaining(), 0);
 
-        // Budget exhausted: third failure stops.
+        // Budget exhausted: the next failure stops.
         assert_eq!(
             t.handle(&gate, Stage::BeforeCommit, Issue::Missing, ""),
             Decision::Stop(Issue::Missing)

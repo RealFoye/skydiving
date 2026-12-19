@@ -2,6 +2,28 @@
 
 ## Unreleased · 未发布
 
+### v38 · 2026-12-19
+
+参照开源项目（Mars-CRM-Agent/OpenSkydive 等）放宽限制，能一次做完的不再拆成很多来回。
+- 画图一次画完：模型一次想好整幅画，一回合最多画 40 笔，每笔最多 200 个点。Mac 上每一笔是一次真正的“按下、沿线拖动、松开”，不再一个点一个点地来回。去掉了每个点 1.5 秒的时限和逐点核对画面，这正是“绘制中断，已停止”的来源。一回合画完后看一次画布：没出现笔迹，就告诉模型“没有选中画笔，先选钢笔”，让它接着画。画图的确认也只问一次（“画图（同意后本次绘图的其余笔画不再询问）”），只管这一次任务、这一个 App 的笔画；开了全权模式就一次也不问。
+- 上限放宽：普通任务最多 40 轮（原 16），画图和多步任务 60 轮（原 20），每个任务 10 分钟（原 3 分钟），模型每轮最多写 4096 个 token（原 600），连续 5 轮画面不变才停（原 3）。Windows 单窗口任务最多 40 步（原 16），重新规划最多 5 次（原 2），大脑的单窗口接口同步放宽（支持恢复的客户端最多 45 个动作回合，原 18）。
+- 出错不停：接管模式下某一行被拒或失败，任务不再直接结束，原因会告诉模型，让它换个办法做。连续 6 轮都有失败才停。你点了“不”、你说了“只看/不要操作”、App 失去响应，仍然马上停。
+- 一次写多条：模型每轮可写约 20 条命令（原最多 6 条），点输入框、打字、回车这类连续动作一轮写完。接管模式下“先……然后……”的多步请求不再先多调一次模型拆步骤，而是一个大脑从头做到尾，前后信息都在。后台模式仍会拆开，让各步可在不同窗口同时进行。
+- 发消息：能认出“跟余潇说一声”“回复他”“告诉张三”“通知大家”“留言”这些说法。发完一条后还能接着做别的事，以前发完会锁住之后所有点击和输入。同一条消息不会重复发。
+- “新建一个文档，然后写进去”：第二次“新建”不再被拒，只提醒复用同一个文档。
+- 保持不变：不碰密码框；没让发的消息不发；连按两次 Esc 随时停止。
+
+### v38 (English)
+
+Limits loosened to match the open-source agents (Mars-CRM-Agent/OpenSkydive and others). Work that can be done in one go is no longer split into many round trips.
+- Drawing in one go: the model plans the whole picture and draws up to 40 strokes a turn, each with up to 200 points. On the Mac each stroke is one real press, drag along the line and release, not a round trip per point. The per-point 1.5-second deadline and per-point screen check are gone; they caused "drawing interrupted, stopped". After a turn the canvas is checked once. If no ink appeared, the model is told the pen is not selected and carries on. Drawing asks once ("Draw (one yes covers this drawing)"), for this task and this app only, and never under full authority.
+- Higher limits: 40 turns for a normal task (was 16), 60 for drawings and multi-step tasks (was 20), 10 minutes a task (was 3), 4096 tokens a reply (was 600), and a task stops after 5 unchanged turns (was 3). Windows single-window tasks: 40 steps (was 16) and 5 replans (was 2), and the brain's single-window endpoint follows (45 action turns for clients with recovery, was 18).
+- Errors don't end the task: in Take over, a refused or failed line goes back to the model with the reason so it can try another way. Only 6 turns in a row with a failure stop the task. Your "no", an explicit "only look / don't touch" request and an app that stops answering still stop it at once.
+- More per turn: about 20 commands a turn (was at most 6), so click a field, type and press Return go together. In Take over, "first… then…" requests no longer cost an extra model call to split them; one planner does the whole request with all of its context. Background mode still splits them so steps can run in separate windows at once.
+- Messages: phrasings such as "跟余潇说一声", "回复他", "告诉张三", "通知大家" and "留言" are recognised as sends. After a send other work can go on; before, every later click and keystroke was locked. The same message is never sent twice.
+- "Create a document, then write into it": a second "new" is no longer refused; the model is reminded to reuse the same document.
+- Unchanged: password fields are never touched, messages you did not ask for are never sent, and pressing Esc twice still stops at any time.
+
 ### v37 · 2026-12-19
 
 按作者实测反馈，去掉三处多余的确认，Mac 和 Windows 都改了。

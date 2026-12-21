@@ -15,6 +15,7 @@ const REVISE: usize = 430;
 pub(in super::super) const DELTA: usize = 431;
 const SEND: usize = 432;
 pub(in super::super) const SPEAK: usize = 433;
+pub(in super::super) const REPLY_TALK: usize = 434;
 
 pub(super) fn for_task(job: &Work, original: &str, t: &Target, gate: &Arc<Gate>) -> Option<Arc<Control>> {
     let Work::Session {
@@ -36,12 +37,73 @@ pub(super) fn restart() -> &'static str {
     )
 }
 
-fn target_current(t: &Target) -> bool {
+fn guide_draft() -> &'static str {
+    tr(
+        "旧任务已停止，问题未发送。请在任务框修改问题，核对窗口后再开始指引。",
+        "Old task stopped. Question not sent. Edit it in the task box and check the window before starting guidance.",
+    )
+}
+
+pub(super) fn target_current(t: &Target) -> bool {
     let raw = probe::raw_window(probe::hwnd(t.window));
     !raw.iconic && identify(raw).as_ref() == Some(t)
 }
 
 impl Request {
+    pub(super) fn ask_detail(
+        &mut self,
+        prompt: &str,
+        seconds: u64,
+        start: Instant,
+        deadline: Instant,
+    ) -> Result<String, Issue> {
+        use std::sync::atomic::{AtomicIsize, Ordering};
+        static TICKET: AtomicIsize = AtomicIsize::new(-1);
+        self.valid()?;
+        if !desktop::clean(prompt) || !(1..=180).contains(&seconds) {
+            return Err(Issue::InvalidPlan);
+        }
+        let (answer, replies) = mpsc::channel();
+        let until = deadline
+            .min(Instant::now() + Duration::from_secs(seconds))
+            .min(start + session::SESSION_DURATION);
+        if Instant::now() >= until {
+            return Err(Issue::Timeout);
+        }
+        let ticket = TICKET.fetch_sub(1, Ordering::Relaxed);
+        self.gate.reserve_question()?;
+        self.events
+            .send(Event::Question(QuestionSlot {
+                ticket,
+                until,
+                target: self.t.clone(),
+                prompt: prompt.to_owned(),
+                answer,
+            }))
+            .map_err(|_| Issue::Stale)?;
+        loop {
+            if !self.gate.question_pending() {
+                return Err(Issue::Stale);
+            }
+            if Instant::now() >= until {
+                return Err(Issue::Timeout);
+            }
+            match replies.recv_timeout(Duration::from_millis(100)) {
+                Ok(reply) => {
+                    if Instant::now() >= until {
+                        return Err(Issue::Timeout);
+                    }
+                    self.gate.resume_after_reply()?;
+                    self.since = Instant::now();
+                    self.valid()?;
+                    return Ok(reply);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(_) => return Err(Issue::Stale),
+            }
+        }
+    }
+
     fn revision_check(&mut self, control: &Control) -> Result<(), Issue> {
         control.live()?;
         if control.target != self.t
@@ -135,14 +197,13 @@ pub(in super::super) fn emergency(owner: HWND) {
 }
 
 pub(in super::super) fn action(id: usize) -> bool {
-    (REVISE..=SPEAK).contains(&id)
+    (REVISE..=REPLY_TALK).contains(&id)
 }
 
 pub(in super::super) fn notification(owner: HWND, id: usize, code: u32, source: LPARAM) -> Option<isize> {
     if code != BN_CLICKED || !matches!(id, REVISE | SEND) {
         return None;
     }
-    let control = active(owner)?;
     // SAFETY: only live, focused buttons of our own foreground window.
     let ticket = unsafe {
         let button = GetDlgItem(Some(owner), id as i32).ok()?;
@@ -156,6 +217,10 @@ pub(in super::super) fn notification(owner: HWND, id: usize, code: u32, source: 
         }
         GetWindowLongPtrW(button, GWLP_USERDATA)
     };
+    if id == SEND && ticket < 0 {
+        return Some(ticket);
+    }
+    let control = active(owner)?;
     if ticket == 0 || ticket != control.status().1 {
         return None;
     }
@@ -173,6 +238,7 @@ pub(in super::super) fn build(
     let button = |id, s| make(id, w!("BUTTON"), s, WS_TABSTOP.0 | BS_PUSHBUTTON as u32, 1);
     button(REVISE, tr("改口 F8", "Revise F8"))?;
     button(SPEAK, tr("按住说", "Hold to talk"))?;
+    button(REPLY_TALK, tr("按住回答", "Hold to reply"))?;
     make(
         DELTA,
         w!("EDIT"),
@@ -217,7 +283,7 @@ impl Window {
     pub(in super::super) fn layout_steering(&self, w: i32, p: i32) {
         let hint = wide(tr("只写要修改的部分", "Only the change, in your own words"));
         unsafe {
-            for id in [REVISE, SPEAK] {
+            for id in [REVISE, SPEAK, REPLY_TALK] {
                 let _ = MoveWindow(self.child(id), w - p - px(101), px(205), px(101), px(32), true);
             }
             let edit = self.child(DELTA);
@@ -236,11 +302,14 @@ impl Window {
 
     pub(in super::super) fn refresh_steering(&self) {
         let panel = self.desktop.open && !self.desktop.parallel() && !self.scope.open && !self.settings;
-        let current = self.steering().filter(|_| panel);
+        let question = self.desktop.question.as_ref().filter(|_| panel);
+        let asking = question.is_some();
+        let current = self.steering().filter(|_| panel && !asking);
         ACTIVE.with(|slot| {
             slot.replace(current.map(|s| (self.h.0 as isize, Arc::downgrade(s))));
         });
         let (phase, ticket) = current.map_or((Phase::Waiting, 0), |s| s.status());
+        let ticket = question.map_or(ticket, |q| q.ticket);
         let offered = phase == Phase::Offered;
         let editing = phase == Phase::Editing;
         let pending = phase.pending();
@@ -250,26 +319,55 @@ impl Window {
         };
         for (id, visible) in [
             (REVISE, offered),
-            (DELTA, pending || revised),
-            (SEND, pending),
+            (DELTA, pending || revised || asking),
+            (SEND, pending || asking),
             (SPEAK, editing),
+            (REPLY_TALK, asking),
         ] {
             unsafe {
                 let child = self.child(id);
-                if matches!(id, REVISE | SEND) {
+                if matches!(id, REVISE | SEND | REPLY_TALK) {
                     SetWindowLongPtrW(child, GWLP_USERDATA, if visible { ticket } else { 0 });
                 }
-                let _ = EnableWindow(child, visible && self.voice.is_none() && (editing || id == REVISE));
+                let _ = EnableWindow(
+                    child,
+                    visible
+                        && (self.voice.is_none() || (id == DELTA && asking && self.reply_voice.is_some()))
+                        && (editing || asking || id == REVISE),
+                );
             }
             show(id, visible);
         }
         if panel {
-            show(INSPECT, !offered && !editing);
-            show(REQUEST, !pending && !revised);
-            show(REVIEW, !pending);
+            show(INSPECT, !offered && !editing && !asking);
+            show(REQUEST, !pending && !revised && !asking);
+            show(REVIEW, !pending && !asking);
+            set(
+                self.child(SEND),
+                if asking {
+                    tr("回答并继续", "Reply and resume")
+                } else {
+                    tr("核对修改", "Review change")
+                },
+            );
+            let hint = wide(if asking {
+                tr("只补充本次任务需要的信息", "Add the missing detail")
+            } else {
+                tr("只写要修改的部分", "Only the change, in your own words")
+            });
+            unsafe {
+                SendMessageW(
+                    self.child(DELTA),
+                    EM_SETCUEBANNER,
+                    Some(WPARAM(1)),
+                    Some(LPARAM(hint.as_ptr() as isize)),
+                );
+            }
             set(
                 self.child(3),
-                if pending {
+                if asking {
+                    tr("等你回答 · 仅限本次任务", "Your reply · this task only")
+                } else if pending {
                     tr(
                         "仅输入本次修改 · 75 秒内核对",
                         "Enter only the change · review within 75 seconds",
@@ -284,6 +382,9 @@ impl Window {
     }
 
     pub(super) fn sync_steering(&mut self) {
+        if self.desktop.question.is_some() {
+            return;
+        }
         let Some(control) = self.steering().cloned() else {
             return;
         };
@@ -355,6 +456,14 @@ impl Window {
     }
 
     pub(super) fn clear_steering(&mut self) -> bool {
+        if self.reply_voice.is_some() {
+            self.finish_voice(Err(Failure::Cancelled));
+        }
+        if self.desktop.question.take().is_some() {
+            set(self.child(DELTA), "");
+            let log = self.desktop.pending.as_ref().map_or("", |p| p.log.as_str());
+            set(self.child(HELP), log);
+        }
         let changed = self
             .steering()
             .is_some_and(|s| s.attempted() || s.status().0 == Phase::Failed);
@@ -376,6 +485,9 @@ impl Window {
     }
 
     pub(in super::super) fn steer_key(&mut self) -> bool {
+        if self.desktop.question.is_some() {
+            return true;
+        }
         let Some(control) = self.steering().cloned() else {
             return false;
         };
@@ -396,7 +508,51 @@ impl Window {
         true
     }
 
+    pub(super) fn show_question(&mut self, q: QuestionSlot) {
+        if self.desktop.question.is_some()
+            || self.steering_in_progress()
+            || self.voice.is_some()
+            || self.desktop.pending.as_ref().is_none_or(|p| !p.gate.question_pending())
+            || q.until <= Instant::now()
+        {
+            self.end_desktop();
+            return;
+        }
+        set(self.child(DELTA), "");
+        set(
+            self.child(HELP),
+            &format!(
+                "{}\r\n\r\n{}\r\n\r\n{}",
+                tr("模型提问 · 任务已暂停", "Question from the model · Task paused"),
+                q.prompt,
+                tr(
+                    "回答会发给当前模型。答框为空时可用「按住回答」。简短回答预览后自动发送，点编辑可修改，Esc 取消听写。不要提供密码、密钥或验证码。",
+                    "Replies go to the current model. With an empty box, use Hold to reply. Short answers send after preview. Edit to change or Esc to cancel dictation. Never provide passwords, keys or codes."
+                )
+            ),
+        );
+        self.desktop.question = Some(q);
+        self.desktop.reply_escape = false;
+        self.refresh();
+        self.status(tr(
+            "输入回答或按住回答。点停止结束任务。",
+            "Type or hold to reply. Stop ends the task.",
+        ));
+        if !self.folded && unsafe { GetForegroundWindow() } == self.h {
+            unsafe {
+                let _ = SetFocus(Some(self.child(DELTA)));
+            }
+        }
+    }
+
     pub(in super::super) fn steer_action(&mut self, id: usize, ticket: isize) {
+        if id == SEND && ticket < 0 {
+            self.submit_question(ticket);
+            return;
+        }
+        if self.desktop.question.is_some() {
+            return;
+        }
         let Some(control) = self.steering().cloned() else {
             return;
         };
@@ -413,6 +569,29 @@ impl Window {
         let delta = text(self.child(DELTA));
         if delta.trim().is_empty() {
             self.status(tr("请先输入需要修改的部分。", "Enter the change first."));
+            return;
+        }
+        if desktop::guide_request::requested(&delta) || desktop::guide_request::unbound_follow_up(&delta) {
+            // Editing starts only after the original plan stops. Cancel the
+            // gate before keeping an editable draft. No approval or automatic
+            // submission can carry over from the old action session.
+            let keep = self.desktop.steer_view == Some((Phase::Editing, ticket))
+                && control.live().is_ok()
+                && self
+                    .desktop
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| p.line == text(self.child(REQUEST)))
+                && desktop::clean(&delta);
+            control.abort();
+            self.end_desktop();
+            if keep && !self.desktop.busy() && text(self.child(REQUEST)).is_empty() {
+                set(self.child(REQUEST), &delta);
+                if text(self.child(REQUEST)) == delta {
+                    self.status(guide_draft());
+                    self.refresh();
+                }
+            }
             return;
         }
         let unchanged = |win: &Window| {
@@ -488,8 +667,67 @@ impl Window {
             target_window: t.window,
         });
         self.refresh();
-        let shown = |id| unsafe { GetWindowLongPtrW(self.child(id), GWL_STYLE) & WS_VISIBLE.0 as isize != 0 };
-        if shown(REVISE) || shown(DELTA) || !shown(REQUEST) {
+        let shown = |h| unsafe { GetWindowLongPtrW(h, GWL_STYLE) & WS_VISIBLE.0 as isize != 0 };
+        if shown(self.child(REVISE)) || shown(self.child(DELTA)) || !shown(self.child(REQUEST)) {
+            return Err(());
+        }
+        // The same native text box may be reused, never its authority.
+        // Show and dismiss a synthetic question without sending UI input.
+        let (answer, replies) = mpsc::channel();
+        gate.reserve_question().map_err(|_| ())?;
+        // Even the interval before the queued question reaches the UI is
+        // protected. Exercise the hotkey decision without polling real keys.
+        let mut held = 0;
+        let mut hotkey = || {
+            held += 1;
+            true
+        };
+        if self.prepare_voice(&mut hotkey) || !gate.question_pending() {
+            return Err(());
+        }
+        self.show_question(QuestionSlot {
+            ticket: -123,
+            until: Instant::now() + Duration::from_secs(180),
+            target: t.clone(),
+            prompt: "Fixture question?".into(),
+            answer,
+        });
+        if !shown(self.child(DELTA))
+            || !shown(self.child(SEND))
+            || shown(self.child(REQUEST))
+            || shown(self.child(REVISE))
+            || shown(self.child(SPEAK))
+            || !shown(self.child(REPLY_TALK))
+            || unsafe { GetWindowLongPtrW(self.child(REPLY_TALK), GWLP_USERDATA) } != -123
+            || !text(self.child(HELP)).contains("Fixture question?")
+            || unsafe { GetWindowLongPtrW(self.child(SEND), GWLP_USERDATA) } != -123
+        {
+            return Err(());
+        }
+        set(self.child(DELTA), "temporary");
+        if self.prepare_voice(hotkey)
+            || held != 2
+            || !gate.question_pending()
+            || !self.desktop.busy()
+            || self.voice.is_some()
+            || text(self.child(DELTA)) != "temporary"
+            || text(self.child(REQUEST)) != original
+        {
+            return Err(());
+        }
+        self.steer_action(SEND, -122);
+        if replies.try_recv().is_ok() || self.desktop.question.is_none() || self.clear_steering() {
+            return Err(());
+        }
+        gate.resume_after_reply().map_err(|_| ())?;
+        self.refresh();
+        if !text(self.child(DELTA)).is_empty()
+            || !text(self.child(HELP)).is_empty()
+            || text(self.child(REQUEST)) != original
+            || !shown(self.child(REQUEST))
+            || shown(self.child(DELTA))
+            || shown(self.child(REPLY_TALK))
+        {
             return Err(());
         }
         control.boundary(true, false).map_err(|_| ())?;
@@ -552,6 +790,48 @@ impl Window {
             || !text(self.child(DELTA)).is_empty()
             || !text(self.child(REQUEST)).is_empty()
             || text(self.child(STATUS)) != restart()
+        {
+            return Err(());
+        }
+        // A spoken request for guidance remains editable. Reviewing that
+        // correction stops this session without resuming or starting another.
+        let gate = Arc::new(Gate::default());
+        let control = for_task(&job(Mode::Review, false), original, &t, &gate).ok_or(())?;
+        let ticket = control.status().1;
+        control.boundary(true, false).map_err(|_| ())?;
+        control.request(ticket).map_err(|_| ())?;
+        control.stopped().map_err(|_| ())?;
+        set(self.child(REQUEST), original);
+        self.desktop.pending = Some(Pending {
+            steer: Some(control.clone()),
+            gate: gate.clone(),
+            since: Instant::now(),
+            rx: mpsc::channel().1,
+            reply: mpsc::channel().0,
+            line: original.into(),
+            log: String::new(),
+            takeover: false,
+            target_window: t.window,
+        });
+        self.sync_steering();
+        self.steer_voice = Some(ticket);
+        let question = "只教我怎么改为蓝色，不要操作";
+        self.complete_dictation(Ok(question.into()));
+        self.steer_action(SEND, ticket + 1);
+        if control.status().0 != Phase::Editing
+            || text(self.child(DELTA)) != question
+            || text(self.child(REQUEST)) != original
+        {
+            return Err(());
+        }
+        self.steer_action(SEND, ticket);
+        self.steer_action(SEND, ticket);
+        if self.desktop.busy()
+            || gate.waiting()
+            || control.take_approved().is_ok()
+            || !text(self.child(DELTA)).is_empty()
+            || text(self.child(REQUEST)) != question
+            || text(self.child(STATUS)) != guide_draft()
         {
             return Err(());
         }

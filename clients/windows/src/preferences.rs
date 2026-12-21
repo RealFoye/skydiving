@@ -91,6 +91,10 @@ pub struct Preferences {
     pub provider: Provider,
     pub model: String,
     pub remember: bool,
+    /// A user opt-out applies across providers. 'remember' alone only
+    /// records whether a credential was successfully saved.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub session_only: bool,
     pub shortcut: Option<Shortcut>,
     #[serde(default = "voice_default")]
     pub voice: Option<Shortcut>,
@@ -114,6 +118,7 @@ impl Default for Preferences {
             provider: Provider::DeepSeek,
             model: Provider::DeepSeek.model().into(),
             remember: false,
+            session_only: false,
             shortcut: Some(Shortcut::default()),
             voice: voice_default(),
             auto_actions_v1: false,
@@ -128,7 +133,7 @@ impl Preferences {
     }
     fn valid(&self) -> bool {
         self.provider.valid_model(&self.model)
-            && (!self.remember || self.provider.cloud())
+            && (!self.remember || (self.provider.cloud() && !self.session_only))
             && self.shortcut.is_none_or(Shortcut::valid)
             && self.voice.is_none_or(Shortcut::valid)
     }
@@ -239,6 +244,12 @@ mod tests {
         assert_eq!(raw["auto_actions_v1"], false);
         assert_eq!(raw["full_authority_v1"], false);
         assert_eq!(Preferences::load(&path).unwrap(), prefs);
+        let mut once = prefs.clone();
+        once.session_only = true;
+        assert!(once.save(&path).is_err());
+        once.remember = false;
+        once.save(&path).unwrap();
+        assert_eq!(Preferences::load(&path).unwrap(), once);
         // Legacy files without auto_actions_v1 always default to false (never silently opt in).
         raw.as_object_mut().unwrap().remove("auto_actions_v1");
         raw.as_object_mut().unwrap().remove("full_authority_v1");

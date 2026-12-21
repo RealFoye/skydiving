@@ -201,6 +201,7 @@ fn portable_private_v1_session() {
                 }
                 Update::Done => break,
                 Update::Say(_) | Update::Progress => {}
+                Update::Question(_) => panic!("questions not negotiated"),
             }
         }
         assert_eq!(seen.len(), 2, "{goal}: {seen:?}");
@@ -358,6 +359,7 @@ fn portable_private_v1_session() {
             };
             match ev {
                 Update::Ready => panic!("duplicate connection"),
+                Update::Question(_) => panic!("questions not negotiated"),
                 Update::Progress | Update::Say(_) => {}
                 Update::Review(r) => {
                     assert_eq!(i, 0);
@@ -392,6 +394,115 @@ fn portable_private_v1_session() {
 
 /// Real private v1 pipes, synthetic controls and a simulated paint receipt.
 /// No window, image, GUI automation, physical input or user configuration.
+#[test]
+#[ignore = "Use check_local_tasks.py with a packaged worker, fake controls and synthetic frames"]
+fn portable_user_workflows() {
+    use freefall_client_core::{
+        protocol::AxElement,
+        session::window::{Update, WindowClient},
+    };
+    use freefall_windows::portable::SessionWorker;
+    use std::time::{Duration, Instant};
+    let setup = Setup {
+        provider: match std::env::var("SKYDIVING_FIXTURE_PORT").as_deref() {
+            Ok("11434") => Provider::Ollama,
+            Ok("1234") => Provider::LmStudio,
+            _ => panic!("use the local test server"),
+        },
+        model: "fixture-model".into(),
+        key: String::new(),
+    };
+    let root = std::path::PathBuf::from(std::env::var("SKYDIVING_FIXTURE_FRAMES").unwrap());
+    let frame = |n: usize| std::fs::read(root.join(format!("{n}.jpg"))).unwrap();
+    let field = |title: &str| {
+        vec![AxElement {
+            n: Some(1),
+            role: "field".into(),
+            title: Some(title.into()),
+            x: 2,
+            y: 5,
+            w: 48,
+            h: 10,
+            ..Default::default()
+        }]
+    };
+    for case in 0..3 {
+        let pipe = SessionWorker::start(&setup, case == 2).unwrap();
+        let mut c = match case {
+            0 => WindowClient::begin_interactive(pipe, "Fixture.exe", false, false),
+            1 => WindowClient::begin_interactive(pipe, "msedge.exe", false, false),
+            _ => WindowClient::begin_painting(pipe, "mspaint.exe"),
+        }
+        .unwrap();
+        let (mut answered, mut reviewed, mut operated) = (false, 0, 0);
+        let start = Instant::now();
+        loop {
+            assert!(start.elapsed() < Duration::from_secs(24), "workflow {case} timed out");
+            let Some(event) = c.poll(Duration::from_millis(100)).unwrap() else {
+                continue;
+            };
+            match event {
+                Update::Ready => {
+                    if case == 2 {
+                        c.observe([240, 170], vec![], Some(&frame(0))).unwrap();
+                        c.task("在当前画布上画一棵树").unwrap();
+                    } else {
+                        c.observe([240, 170], field("输入框"), None).unwrap();
+                        if case == 0 {
+                            c.task("在空白框填入关键词").unwrap();
+                        } else {
+                            c.lookup("查一下新馆哪一年开放", &"a73b".repeat(8)).unwrap();
+                        }
+                    }
+                }
+                Update::Question(q) => {
+                    assert!(case == 0 && !answered && q.prompt == "要输入哪一个词？");
+                    assert!(c.observe([240, 170], field("过期"), None).is_err());
+                    c.answer(&q, "蓝风筝").unwrap();
+                    assert!(c.answer(&q, "重复").is_err());
+                    c.observe([240, 170], field("更新的输入框"), None).unwrap();
+                    answered = true;
+                }
+                Update::Review(r) => {
+                    assert_eq!(case, 2);
+                    assert_eq!(reviewed, operated);
+                    let line = r.operation.as_deref().unwrap();
+                    assert!(line.starts_with("drag ") && c.operation(line).is_ok());
+                    c.confirm(&r.confirm_id, true).unwrap();
+                    reviewed += 1;
+                }
+                Update::Execute { command, approved, .. } => {
+                    let done = command.line.starts_with("done");
+                    if !done {
+                        if case == 0 {
+                            assert!(answered && !approved && operated == 0);
+                            assert_eq!(command.frame_seq, Some(2));
+                            assert_eq!(command.line, "type #1 \"蓝风筝\"");
+                        } else {
+                            assert!(case == 2 && approved && reviewed == operated + 1);
+                            assert_eq!(command.frame_seq, Some(reviewed as u32));
+                            assert!(command.line.starts_with("drag "));
+                        }
+                        operated += 1;
+                    }
+                    c.finish(&command.cmd_id, true).unwrap();
+                    if !done && case == 2 {
+                        c.observe([240, 170], vec![], Some(&frame(operated))).unwrap();
+                    }
+                }
+                Update::Done => break,
+                Update::Progress | Update::Say(_) => {}
+            }
+        }
+        assert_eq!(operated, [1, 0, 2][case]);
+        assert_eq!(reviewed, if case == 2 { 2 } else { 0 });
+        assert_eq!(
+            c.source_excerpt(),
+            (case == 1).then_some("2009 | Year of opening: 2009")
+        );
+    }
+}
+
 #[test]
 #[ignore = "Use check_session.py with SKYDIVING_FIXTURE_GUIDE=1 and the private bundle"]
 fn portable_guide_shapes() {
@@ -448,6 +559,7 @@ fn portable_guide_shapes() {
         };
         match event {
             Update::Ready | Update::Review(_) => panic!("unexpected connection or input review"),
+            Update::Question(_) => panic!("questions not negotiated"),
             Update::Progress | Update::Say(_) => {}
             Update::Execute {
                 command,

@@ -353,6 +353,10 @@ fn notepad(path: &Path) -> bool {
 // Skydiving cannot recover a launch approval invalidated by an app switch.
 thread_local! {
     static APP_FOCUS_CHANGES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    // Record edits synchronously, including an edit followed by Undo.
+    static ROUTE_EDITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    // Includes edits undone before the next speech timer and queued Stop.
+    static REPLY_EDITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -367,10 +371,30 @@ extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             WM_COMMAND => {
                 let code = (wp.0 >> 16) as u32;
                 let id = wp.0 & 0xffff;
+                if matches!((id, code), (desk::steer::DELTA, EN_CHANGE) | (STOP | FOLD, BN_CLICKED)) {
+                    REPLY_EDITS.set(REPLY_EDITS.get().wrapping_add(1));
+                }
+                if matches!(
+                    (id, code),
+                    (REQUEST, EN_CHANGE) | (POLICY, CBN_SELCHANGE) | (PICTURE, BN_CLICKED)
+                ) {
+                    ROUTE_EDITS.set(ROUTE_EDITS.get().wrapping_add(1));
+                }
                 if id == STOP && code == BN_CLICKED {
                     desk::steer::emergency(h);
                 }
-                if desk::steer::action(id) {
+                if id == TARGET {
+                    if code == CBN_SELCHANGE
+                        && GetForegroundWindow() == h
+                        && GetDlgItem(Some(h), TARGET as i32).is_ok_and(|list| {
+                            list.0 as isize == lp.0
+                                && IsWindowVisible(list).as_bool()
+                                && IsWindowEnabled(list).as_bool()
+                        })
+                    {
+                        let _ = PostMessageW(Some(h), ACTION, WPARAM(TARGET), LPARAM(0));
+                    }
+                } else if desk::steer::action(id) {
                     if let Some(ticket) = desk::steer::notification(h, id, code, lp) {
                         let _ = PostMessageW(Some(h), ACTION, WPARAM(id), LPARAM(ticket));
                     }
@@ -384,20 +408,23 @@ extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     }
                 } else if code == BN_CLICKED
                     || code == EN_CHANGE
-                    || (matches!(wp.0 & 0xffff, PROVIDER | TARGET | POLICY | RESULTS) && code == CBN_SELCHANGE)
+                    || (matches!(wp.0 & 0xffff, PROVIDER | POLICY | RESULTS) && code == CBN_SELCHANGE)
                 {
                     let _ = PostMessageW(Some(h), ACTION, WPARAM(wp.0 & 0xffff), LPARAM(0));
                 }
             }
             WM_ACTIVATE if (wp.0 & 0xffff) == WA_INACTIVE as usize => {
+                REPLY_EDITS.set(REPLY_EDITS.get().wrapping_add(1));
                 scope::emergency(h);
                 desk::lanes::emergency(h);
                 return DefWindowProcW(h, msg, wp, lp);
             }
             WM_SYSCOMMAND if wp.0 & 0xfff0 == SC_MINIMIZE as usize => {
+                REPLY_EDITS.set(REPLY_EDITS.get().wrapping_add(1));
                 let _ = PostMessageW(Some(h), ACTION, WPARAM(FOLD), LPARAM(0));
             }
             WM_CLOSE => {
+                REPLY_EDITS.set(REPLY_EDITS.get().wrapping_add(1));
                 desk::steer::emergency(h);
                 scope::emergency(h);
                 let _ = PostMessageW(Some(h), EXIT, WPARAM(0), LPARAM(0));
@@ -429,6 +456,7 @@ extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
 
 struct Window {
     h: HWND,
+    offline_check: bool,
     float: Floating,
     caption: caption::Caption,
     folded: bool,
@@ -448,6 +476,7 @@ struct Window {
     voice_binding: Binding,
     voice: Option<Job>,
     steer_voice: Option<isize>,
+    reply_voice: Option<desk::answer::Recording>,
     desktop: desk::Panel,
     scope: scope::Panel,
     save_warning: Option<&'static str>,
@@ -470,7 +499,7 @@ impl Drop for Window {
             let _ = KillTimer(Some(self.h), desk::lanes::TIMER);
             let _ = DestroyWindow(self.h);
             if let Ok(instance) = GetModuleHandleW(None) {
-                let _ = UnregisterClassW(w!("Skydiving.Writer"), Some(instance.into()));
+                let _ = UnregisterClassW(Self::class(!self.offline_check), Some(instance.into()));
             }
             for font in self.fonts {
                 let _ = DeleteObject(font.into());
@@ -481,12 +510,20 @@ impl Drop for Window {
 }
 
 impl Window {
-    fn new(path: Option<PathBuf>) -> windows::core::Result<Self> {
+    fn class(normal: bool) -> PCWSTR {
+        if normal {
+            w!("Skydiving.Writer.Main")
+        } else {
+            w!("Skydiving.Writer.Check")
+        }
+    }
+
+    fn new(path: Option<PathBuf>, offline_check: bool) -> windows::core::Result<Self> {
         // SAFETY: process initialization precedes any UI. All controls live on this thread.
         unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
             let instance = GetModuleHandleW(None)?;
-            let class = w!("Skydiving.Writer");
+            let class = Self::class(!offline_check);
             let paper = CreateSolidBrush(PAPER);
             let wc = WNDCLASSW {
                 hInstance: instance.into(),
@@ -551,6 +588,7 @@ impl Window {
             let prefs = path.as_deref().and_then(Preferences::load).unwrap_or_default();
             let mut win = Self {
                 h,
+                offline_check,
                 float: Floating::new(h)?,
                 caption: caption::Caption::new(h)?,
                 folded: false,
@@ -570,6 +608,7 @@ impl Window {
                 voice_binding: Binding::default(),
                 voice: None,
                 steer_voice: None,
+                reply_voice: None,
                 desktop: desk::Panel::default(),
                 scope: scope::Panel::default(),
                 save_warning: None,
@@ -636,8 +675,8 @@ impl Window {
                 REMEMBER,
                 w!("BUTTON"),
                 tr(
-                    "使用或记住此平台密钥（Windows 凭据）",
-                    "Use or save key in Windows Credentials",
+                    "记住密钥（Windows 凭据，取消则仅本次）",
+                    "Remember in Windows Credentials (uncheck for this session only)",
                 ),
                 WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
                 0,
@@ -835,7 +874,7 @@ impl Window {
             tr("正在启动…", "Starting…").into()
         } else if let Some(note) = self.float_note {
             note.into()
-        } else if let Some((_, key)) = self.voice_binding.current().filter(|_| !self.settings) {
+        } else if let Some((_, key)) = self.voice_binding.current().filter(|_| !self.settings || self.folded) {
             format!("{} {}", tr("按住", "Hold"), key.display().replace(' ', ""))
         } else if let Some((_, key)) = self.binding.current() {
             key.display()
@@ -846,6 +885,7 @@ impl Window {
             .update(&line, self.editor.busy() || self.voice.is_some() || self.desktop.busy());
     }
     fn fold(&mut self, folded: bool) {
+        self.desktop.clear_choice();
         self.recording = false;
         if folded && self.scope.open {
             self.close_scope();
@@ -864,6 +904,9 @@ impl Window {
         }
         self.show_binding();
         self.update_float();
+        if self.offline_check {
+            return;
+        }
         unsafe {
             if folded {
                 self.float.show(true);
@@ -1141,6 +1184,7 @@ impl Window {
         set(self.child(NOTICE), s);
     }
     fn page(&mut self, settings: bool) {
+        self.desktop.clear_choice();
         self.settings = settings;
         self.recording = false;
         unsafe {
@@ -1182,7 +1226,7 @@ impl Window {
             SendMessageW(
                 self.child(REMEMBER),
                 BM_SETCHECK,
-                Some(WPARAM(usize::from(current && self.prefs.remember))),
+                Some(WPARAM(usize::from(p.cloud() && !self.prefs.session_only))),
                 None,
             );
         }
@@ -1193,7 +1237,24 @@ impl Window {
             ));
             return;
         }
-        self.tell(tr("启动只运行本机写作服务，不产生模型费用。密钥留空并勾选可使用已保存的密钥。","Start runs the local writer without calling a model. Leave the key blank and check the box to reuse a saved key."));
+        self.tell(if p.cloud() && self.prefs.session_only {
+            tr("仅本次使用，请输入密钥。", "Session only. Enter your key.")
+        } else if current && self.prefs.remember {
+            tr(
+                "上次已记住密钥。留空点「启动服务」即可复用，输入新密钥可替换。",
+                "Key saved last time. Leave blank to reuse it or enter a replacement.",
+            )
+        } else if p.cloud() {
+            tr(
+                "点「启动服务」时保存。取消勾选只用本次输入，不删除旧密钥。",
+                "Start service saves your key. Uncheck to use a typed key once without deleting older keys.",
+            )
+        } else {
+            tr("启动仅运行本地服务。", "Start only runs the local service.")
+        });
+    }
+    fn remember_checked(&self) -> bool {
+        self.selected().cloud() && unsafe { SendMessageW(self.child(REMEMBER), BM_GETCHECK, None, None).0 == 1 }
     }
     fn persist(&self) -> bool {
         self.path.as_ref().is_some_and(|p| self.prefs.save(p).is_ok())
@@ -1285,7 +1346,7 @@ impl Window {
         if self.selected() != self.prefs.provider
             || text(self.child(MODEL)) != self.prefs.model
             || !text(self.child(KEY)).is_empty()
-            || (self.prefs.provider.cloud() && !self.prefs.remember)
+            || (self.prefs.provider.cloud() && (!self.prefs.remember || !self.remember_checked()))
         {
             self.page(true);
             self.tell(tr(
@@ -1363,8 +1424,7 @@ impl Window {
         let provider = self.selected();
         let model = text(self.child(MODEL)).trim().to_string();
         let typed = text(self.child(KEY));
-        let remember =
-            provider.cloud() && unsafe { SendMessageW(self.child(REMEMBER), BM_GETCHECK, None, None).0 == 1 };
+        let remember = self.remember_checked();
         let needs_write = remember && !typed.trim().is_empty();
         let key = if remember && !needs_write && self.path.is_some() {
             let Ok(value) = vault::load(provider) else {
@@ -1402,14 +1462,18 @@ impl Window {
         self.prefs.provider = provider;
         self.prefs.model = model;
         self.prefs.remember = remembered;
+        self.float_note = None;
         self.worker = Some(worker);
         self.confirmed = false;
+        // Persist the actual outcome even if the vault rejected a replacement.
+        // Never silently reuse a stale key on the next quick start.
+        let persisted = self.persist();
         self.save_warning = if remember && !remembered {
             unsafe {
                 SendMessageW(self.child(REMEMBER), BM_SETCHECK, Some(WPARAM(0)), None);
             }
             Some(tr("密钥未能保存，仅这次可用。", "Could not save key. Session only."))
-        } else if !self.persist() {
+        } else if !persisted {
             Some(tr(
                 "设置未能写入，下次请重新配置。",
                 "Settings could not be saved. Configure them again next time.",
@@ -1546,7 +1610,19 @@ impl Window {
                 self.tell(problem(e));
             }
             Ok(Some(Event::Ready)) => {
-                let info = if self.prefs.provider == Provider::Sample {
+                let info = if let Some(warning) = self.save_warning {
+                    warning
+                } else if self.prefs.remember {
+                    tr(
+                        "服务已启动，密钥已记住。下次直接点「启动服务」。",
+                        "Service ready. Key saved. Next time just click Start service.",
+                    )
+                } else if self.prefs.provider.cloud() {
+                    tr(
+                        "服务已启动。密钥仅本次使用。",
+                        "Service ready. Key is for this session only.",
+                    )
+                } else if self.prefs.provider == Provider::Sample {
                     tr(
                         "离线示例已启动。返回写作并输入一行要求，可查看模板效果。",
                         "Offline demo ready. Return to writing to try a template.",
@@ -1557,7 +1633,7 @@ impl Window {
                         "Local writer running. Try a draft to verify your model. Stop to change settings.",
                     )
                 };
-                self.tell(&format!("{} {}", info, self.save_warning.unwrap_or("")));
+                self.tell(info);
             }
             Ok(Some(Event::Draft(result))) => {
                 if let Some(ticket) = self.pending.take() {
@@ -1696,7 +1772,7 @@ impl Window {
     fn cancel_current(&mut self) {
         if self.scope.open {
             self.cancel_scope();
-        } else if self.steer_voice.is_some() {
+        } else if self.steer_voice.is_some() || self.reply_voice.is_some() {
             self.end_desktop();
         } else if self.voice.is_some() {
             self.finish_voice(Err(Failure::Cancelled));
@@ -1776,6 +1852,22 @@ impl Window {
             TARGET if self.desktop.open => self.target_changed(),
             POLICY if self.desktop.open => self.policy_changed(),
             SETTINGS => self.page(!self.settings),
+            REMEMBER if self.worker.is_none() && self.selected().cloud() => {
+                self.prefs.session_only = !self.remember_checked();
+                if self.prefs.session_only {
+                    self.prefs.remember = false;
+                }
+                self.tell(if !self.persist() {
+                    tr("未能保存选择，只对本次生效。", "Choice applies to this session only.")
+                } else if self.prefs.session_only {
+                    tr(
+                        "仅本次使用，不读取或删除旧密钥。",
+                        "Session only. Saved keys remain untouched.",
+                    )
+                } else {
+                    tr("启动服务时记住密钥。", "Save the key when starting the service.")
+                });
+            }
             PROVIDER if self.worker.is_none() && self.login.is_none() => {
                 self.reset_provider();
                 self.refresh();
@@ -1838,8 +1930,43 @@ pub fn check_speech() -> Result<(), ()> {
     let result = voice::decode(bytes, &AtomicBool::new(false)).map_err(|_| ())?;
     std::io::stdout().lock().write_all(result.as_bytes()).map_err(|_| ())
 }
+fn reserve_instance(
+    name: &str,
+) -> windows::core::Result<Option<windows::core::Owned<windows::Win32::Foundation::HANDLE>>> {
+    use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+    use windows::Win32::System::Threading::CreateMutexW;
+    let name = wide(name);
+    // SAFETY: OS duplicates the name. Each returned handle has one owner.
+    // Only existence matters, no waiting or locking on the UI thread.
+    unsafe {
+        let handle = CreateMutexW(None, false, PCWSTR(name.as_ptr()))?;
+        let existing = GetLastError() == ERROR_ALREADY_EXISTS;
+        let guard = windows::core::Owned::new(handle);
+        Ok((!existing).then_some(guard))
+    }
+}
+
 pub fn run() -> windows::core::Result<()> {
-    let mut win = Window::new(Preferences::path())?;
+    // Launching the GUI twice must not leave two stacked floating buttons.
+    // Writer subprocesses, practice and offline checks never enter run().
+    let instance = reserve_instance(r"Local\Skydiving.Writer.Main")?;
+    if let Ok(existing) = unsafe { FindWindowW(Window::class(true), PCWSTR::null()) } {
+        unsafe { PostMessageW(Some(existing), ACTION, WPARAM(FLOAT_OPEN), LPARAM(0))? };
+        return Ok(());
+    }
+    // If the other instance is still creating its window, simply exit.
+    let Some(_guard) = instance else { return Ok(()) };
+    if unsafe { FindWindowW(w!("Skydiving.Writer"), PCWSTR::null()) }.is_ok() {
+        let msg = wide(tr(
+            "旧版 Skydiving 仍在运行。请保存工作并退出所有旧版，再打开新版。",
+            "An older Skydiving is running. Save your work and exit all older copies before opening this one.",
+        ));
+        unsafe {
+            let _ = MessageBoxW(None, PCWSTR(msg.as_ptr()), w!("Skydiving"), MB_OK | MB_ICONWARNING);
+        }
+        return Ok(());
+    }
+    let mut win = Window::new(Preferences::path(), false)?;
     // SAFETY: thread-owned window and initialized message storage. Application
     // actions run here, outside any window procedure or nested dialog loop.
     unsafe {
@@ -1937,6 +2064,10 @@ pub fn run() -> windows::core::Result<()> {
                     _ => {}
                 }
             }
+            if msg.hwnd == win.child(desk::steer::REPLY_TALK) && msg.message == WM_LBUTTONDOWN {
+                win.begin_reply_voice();
+                continue;
+            }
             let talk = msg.hwnd == win.child(TALK)
                 || (msg.hwnd == win.child(desk::steer::SPEAK) && win.steer_voice_ticket().is_some());
             if talk && msg.message == WM_LBUTTONDOWN {
@@ -1969,9 +2100,13 @@ pub fn run() -> windows::core::Result<()> {
             {
                 continue;
             }
-            if msg.message == WM_KEYDOWN && msg.wParam.0 == VK_ESCAPE.0 as usize {
-                win.cancel_current();
-                continue;
+            if msg.wParam.0 == VK_ESCAPE.0 as usize {
+                if msg.message == WM_KEYUP {
+                    win.reply_escape(false);
+                } else if msg.message == WM_KEYDOWN {
+                    win.reply_escape(true);
+                    continue;
+                }
             }
             if !IsDialogMessageW(win.h, &msg).as_bool() {
                 let _ = TranslateMessage(&msg);
@@ -1985,12 +2120,31 @@ pub fn run() -> windows::core::Result<()> {
 // Only our own hidden edit controls. No input simulation, no app search,
 // no screenshot, real model, file picker, hotkey registration or Notepad.
 pub fn check_controls(dir: &Path) -> Result<(), ()> {
-    let mut win = Window::new(None).map_err(|_| ())?;
+    let test_name = format!(r"Local\Skydiving.Writer.Check.{}", std::process::id());
+    let first = reserve_instance(&test_name).map_err(|_| ())?.ok_or(())?;
+    if reserve_instance(&test_name).map_err(|_| ())?.is_some() {
+        return Err(());
+    }
+    drop(first);
+    if reserve_instance(&test_name).map_err(|_| ())?.is_none() {
+        return Err(());
+    }
+    let mut win = Window::new(None, true).map_err(|_| ())?;
     practice::run(true).map_err(|_| ())?;
     win.caption.offline_check()?;
     if !win.float.title().contains("Skydiving") {
         return Err(());
     }
+    win.float_note = Some("old voice failure");
+    win.update_float();
+    if !win
+        .float
+        .title()
+        .contains(tr("快捷键冲突，点击设置", "Shortcut unavailable"))
+    {
+        return Err(());
+    }
+    win.float_note = None;
     // Simulated recognition, never open a real audio device in a check.
     win.caption.begin();
     win.voice = Some(
@@ -2076,9 +2230,12 @@ pub fn check_controls(dir: &Path) -> Result<(), ()> {
             return Err(());
         }
     }
+    win.check_target_picker()?;
+    win.check_guide_request()?;
     win.check_lanes()?;
     win.check_scope()?;
     win.check_steering()?;
+    win.check_reply_voice()?;
     // Offline result picker: never enumerate or open external windows.
     {
         use freefall_windows::desktop::{Target, content::Row};
@@ -2149,10 +2306,44 @@ pub fn check_controls(dir: &Path) -> Result<(), ()> {
     }
     win.action(QUICK);
     if !win.settings
+        || !win.remember_checked()
         || win.worker.is_some()
         || unsafe { SendMessageW(win.child(AUTO_ACT), BM_GETCHECK, None, None).0 != 0 }
         || unsafe { SendMessageW(win.child(FULL_AUTH), BM_GETCHECK, None, None).0 != 0 }
     {
+        return Err(());
+    }
+    // Simulate folding settings without displaying the float or opening audio.
+    if win.prepare_voice(|| true) {
+        return Err(());
+    }
+    win.folded = true;
+    if win.prepare_voice(|| false) || !win.settings || !win.prepare_voice(|| true) || win.settings {
+        return Err(());
+    }
+    let mut routed = None;
+    set(win.child(REQUEST), "");
+    win.voice = Some(fake()?);
+    win.complete_dictation_with(Ok("打开画图软件".into()), |w, cmd| {
+        routed = Some((w.desktop.open, w.folded, w.settings, cmd, text(w.child(REQUEST))));
+    });
+    if routed != Some((true, false, false, REVIEW, "打开画图软件".into())) || win.voice.is_some() {
+        return Err(());
+    }
+    win.change_panel();
+    set(win.child(REQUEST), "");
+    win.page(true);
+    unsafe { SendMessageW(win.child(REMEMBER), BM_SETCHECK, Some(WPARAM(0)), None) };
+    win.action(REMEMBER);
+    for provider in [Provider::Ollama, Provider::OpenAI, Provider::DeepSeek] {
+        let index = PROVIDERS.iter().position(|&p| p == provider).ok_or(())?;
+        unsafe { SendMessageW(win.child(PROVIDER), CB_SETCURSEL, Some(WPARAM(index)), None) };
+        win.action(PROVIDER);
+        if win.selected() != provider || win.remember_checked() {
+            return Err(());
+        }
+    }
+    if win.remember_checked() {
         return Err(());
     }
     win.action(SERVICE);
@@ -2181,7 +2372,11 @@ pub fn check_controls(dir: &Path) -> Result<(), ()> {
     if !text(win.child(KEY)).is_empty() || unsafe { IsWindowEnabled(win.child(KEY)).as_bool() } {
         return Err(());
     }
+    win.float_note = Some("old voice failure");
     win.action(SERVICE);
+    if win.float_note.is_some() {
+        return Err(());
+    }
     let start = Instant::now();
     while !win.worker.as_ref().is_some_and(Service::ready) {
         win.collect();

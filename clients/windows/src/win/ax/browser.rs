@@ -1,5 +1,5 @@
-//! User-requested origin suggestion only. No selected-tab title, renderer
-//! content, navigation history, browser profile or arbitrary edit values.
+//! User-requested origin suggestion or local citation verification.
+//! Never inspect history, a browser profile or arbitrary edit values.
 use super::*;
 use crate::desktop::Target;
 use crate::research::public_origin;
@@ -27,6 +27,16 @@ impl WinAx {
     /// Caller must also maintain an unchanged window title and foreground
     /// owner. The returned host always needs another explicit review.
     pub fn selected_site(&self, t: &Target, live: impl Fn() -> bool) -> Option<String> {
+        self.checked_browser(t, live, false).map(|(origin, _)| origin)
+    }
+
+    /// Only the explicit citation flow can inspect visible document labels.
+    /// Keep the signed browser pinned across both URL reads and the text read.
+    pub fn citation(&self, t: &Target, live: impl Fn() -> bool) -> Option<(String, String)> {
+        self.checked_browser(t, live, true)
+    }
+
+    fn checked_browser(&self, t: &Target, live: impl Fn() -> bool, cite: bool) -> Option<(String, String)> {
         let h = probe::hwnd(t.window);
         let bound = || {
             if !live() {
@@ -44,14 +54,22 @@ impl WinAx {
             return None;
         }
         let _pin = crate::win::launch::pinned_browser(t)?;
-        let first = self.bar_origin(t, &live)?;
-        if !bound() || self.bar_origin(t, &live)? != first || !bound() {
+        let first = self.bar_address(t, &live, cite)?;
+        let text = if cite {
+            if !bound() {
+                return None;
+            }
+            self.citation_text(t).ok()?
+        } else {
+            String::new()
+        };
+        if !bound() || self.bar_address(t, &live, cite)? != first || !bound() {
             return None;
         }
-        Some(first)
+        Some((first, text))
     }
 
-    fn bar_origin(&self, t: &Target, live: impl Fn() -> bool) -> Option<String> {
+    fn bar_address(&self, t: &Target, live: impl Fn() -> bool, cite: bool) -> Option<String> {
         // SAFETY: the selected browser's signed executable is pinned.
         // Walk only its chrome, excluding every document and child window.
         // Do not ask for any control value until a single toolbar edit with
@@ -128,7 +146,11 @@ impl WinAx {
                 .ok()?
                 .CurrentValue()
                 .ok()?;
-            public_origin(&raw.to_string()).ok()
+            if cite {
+                crate::research::citation_page(&raw.to_string())
+            } else {
+                public_origin(&raw.to_string()).ok()
+            }
         }
     }
 }

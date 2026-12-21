@@ -41,8 +41,10 @@ def build_payload(model: str, messages: list[Message], images: Sequence[Frame], 
 
 
 class OpenAICompatibleProvider:
+    requires_stream_completion = False
     supports_images = True
     supports_audio_in = False
+    supports_thinking_override = True
     vendor = "openai-compatible"
 
     def __init__(
@@ -68,10 +70,21 @@ class OpenAICompatibleProvider:
             h["authorization"] = f"Bearer {self._key}"
         return h
 
-    def payload(self, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
+    def payload(
+        self,
+        messages: list[Message],
+        images: Sequence[Frame],
+        max_tokens: int,
+        *,
+        thinking: str | None = None,
+    ) -> dict:
         p = build_payload(self.model, messages, images, max_tokens)
         if self.think_off:
-            p.update(OLLAMA_THINK_OFF)
+            if thinking == "low":
+                p["reasoning_effort"] = "low"
+                p["think"] = True
+            else:
+                p.update(OLLAMA_THINK_OFF)
         return p
 
     async def stream(
@@ -81,31 +94,46 @@ class OpenAICompatibleProvider:
         images: Sequence[Frame] = (),
         tools: Sequence[ToolSpec] = (),
         max_tokens: int = 800,
+        thinking: str | None = None,
     ) -> AsyncIterator[str]:
         if not self.base_url:
             raise ProviderError(f"no base URL for {self.vendor}")
-        self.timing = StreamTiming()
-        async for ev in sse_json(
-            f"{self.base_url}/chat/completions",
-            headers=self.headers(),
-            payload=self.payload(messages, images, max_tokens),
-            timing=self.timing,
-            base_url=self.base_url,
-        ):
-            if "error" in ev:
-                err = ev["error"]
-                msg = err.get("message", "") if isinstance(err, dict) else str(err)
-                raise ProviderError(f"{self.vendor} error: {redact(msg)[:200]}")
-            for choice in ev.get("choices") or []:
-                text = (choice.get("delta") or {}).get("content")
-                if text:
-                    self.timing.mark_token()
-                    yield text
-            usage = ev.get("usage")
-            if usage:
-                self.timing.input_tokens = usage.get("prompt_tokens")
-                self.timing.output_tokens = usage.get("completion_tokens")
-        self.timing.mark_done()
+        active_thinking = thinking
+        while True:
+            self.timing = StreamTiming()
+            yielded = False
+            try:
+                async for ev in sse_json(
+                    f"{self.base_url}/chat/completions",
+                    headers=self.headers(),
+                    payload=self.payload(messages, images, max_tokens, thinking=active_thinking),
+                    timing=self.timing,
+                    base_url=self.base_url,
+                ):
+                    if "error" in ev:
+                        err = ev["error"]
+                        msg = err.get("message", "") if isinstance(err, dict) else str(err)
+                        raise ProviderError(f"{self.vendor} error: {redact(msg)[:200]}")
+                    for choice in ev.get("choices") or []:
+                        text = (choice.get("delta") or {}).get("content")
+                        if text:
+                            self.timing.mark_token()
+                            yielded = True
+                            yield text
+                    usage = ev.get("usage")
+                    if usage:
+                        self.timing.input_tokens = usage.get("prompt_tokens")
+                        self.timing.output_tokens = usage.get("completion_tokens")
+                        details = usage.get("prompt_tokens_details") or {}
+                        if isinstance(details, dict):
+                            self.timing.cache_read_tokens = details.get("cached_tokens")
+            except ProviderError as exc:
+                if active_thinking == "low" and not yielded and "HTTP 400" in str(exc):
+                    active_thinking = None
+                    continue
+                raise
+            self.timing.mark_done()
+            return
 
 
 def is_ollama(vendor: str, base_url: str) -> bool:

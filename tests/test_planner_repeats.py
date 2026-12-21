@@ -18,7 +18,7 @@ def test_a_failed_done_check_does_not_reset_repeated_clicks(limit):
     assert result.status == "stuck" and result.turns == 3
     assert _clicks(backend) == 2 and len(provider.calls) == 3
     assert "click 746 519" in result.error
-    feedback = provider.calls[2]["messages"][1].content
+    feedback = provider.calls[2]["messages"][-1].content
     assert "Verifier thinks" in feedback and "exactly the same actions" in feedback
 
 

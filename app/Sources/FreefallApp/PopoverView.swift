@@ -266,6 +266,7 @@ struct PopoverView: View {
             HStack(spacing: 8) {
                 Button(tr("复制", "Copy")) { state.copyAnswer() }.buttonStyle(SecondaryButton())
                 Button(tr("插入", "Insert")) { state.insertAnswer() }.buttonStyle(SecondaryButton())
+                    .disabled(state.insertPending)
                     .help(tr("通过安全检查后，按当前模式把回复插入之前的输入框。", "Types the answer into the field you were in, through the safety checks, in the current mode."))
                 Spacer()
                 if let note = state.answerNote { Text(note).font(T.caption).foregroundStyle(P.ink2) }

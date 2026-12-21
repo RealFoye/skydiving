@@ -27,6 +27,21 @@ _COMPOSE = re.compile(r"消息|邮件|私信|聊天|群里|短信|\b(?:email|mes
 _BUTTON = re.compile(r"(?:发送(?:消息|邮件|信息)?|send(?: message| mail| email)?)\s*(?:[（(][^()（）]{1,24}[）)])?", re.I)
 BUTTON_REASON = "target is a Send button"
 
+
+def claims_delivery(text):
+    """Catch premature spoken or written claims before the client presents them.
+
+    Task completion always requires a receipt regardless of this wording.
+    Progress about earlier work and explanations of failure may still be shown.
+    """
+    if re.search(r"还没|尚未|没能|无法|未能|未发|不确定|未确认|未核实|"
+                 r"\b(?:not|never|cannot|can't|couldn't|wasn't|hasn't|haven't|unsure)\b", text, re.I):
+        return False
+    return bool(re.search(
+        r"已(?:经)?(?:[为替帮给][^，。！？\n]{1,20}?)?(?:成功)?(?:发(?:送|出|给|完|了|(?=[，。！!\s]|$))|送达|寄出|回复|通知)"
+        r"|发(?:送)?(?:成功|好了|完毕|完了|出去了)|\b(?:sent|delivered)\b"
+        r"|^\s*(?:已(?:经)?完成|done|completed)[\s。.!！]*$", text, re.I))
+
 # Browser navigation. Return in the address bar or a search engine's box
 # opens a page or runs a search; it never sends a message.
 _NAVIGATION = re.compile(
@@ -98,6 +113,9 @@ def send_target(cmd, targets):
 class Delivery:
     requested: bool
     composing: bool
+    # Reserve a submission before handing it to the client to prevent
+    # duplicate sends even on a lost reply. Only a successful command
+    # receipt counts towards completion of the current step.
     submitted: bool = False
     instruction: str = ""
     typed: str = ""
@@ -111,9 +129,15 @@ class Delivery:
     browser: bool = False
     field: str = ""
     address: str = ""
-    # Message bodies already sent in this request: sending the same body
-    # again is refused, a different one (the next recipient) is not.
+    # Reserved bodies are retained across steps to guard against duplicate
+    # submission. A later step must obtain its own acknowledgement.
     sent: list = dataclass_field(default_factory=list)
+    acknowledged: bool = False
+    body_failed: bool = False
+
+    @property
+    def missing_receipt(self):
+        return self.requested and self.in_step and (not self.acknowledged or self.body_failed)
 
     @classmethod
     def for_request(cls, text):
@@ -136,6 +160,7 @@ class Delivery:
         self.in_step = step.requested
         self.composing = step.composing
         self.typed = ""
+        self.acknowledged = self.body_failed = False
         self.instruction = text
         self.expected = step.expected
         if self.in_step and self.expected is None and len(inputs) == 1:
@@ -201,7 +226,9 @@ class Delivery:
             return verdict, False
         button = verdict.reason == BUTTON_REASON or send_target(cmd, ())
         shortcut = verdict.reason.startswith("sends:")
-        enter = ("return" in keys and "shift" not in keys and self.typed
+        # A failed write may have left a different draft in the field.
+        # Clearing typed must not turn Return into an ordinary keystroke.
+        enter = ("return" in keys and "shift" not in keys and (self.typed or self.body_failed)
                  and not (search and keys == {"return"}))
         multiline = (cmd.verb in ("type", "el_type") and any(c in cmd.args["text"] for c in "\n\r")
                      and not (self.navigates(cmd) and "\n" not in cmd.args["text"].rstrip("\r\n")))

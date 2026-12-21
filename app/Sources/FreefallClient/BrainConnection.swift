@@ -17,10 +17,10 @@ public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
 
     public init(url: URL) { self.url = url }
 
-    // One connection per lane. A URLSession retains its delegate until
+    // One connection per desktop session or lane. A URLSession retains its delegate until
     // invalidated, even after its last WebSocket task has closed.
     private var singleUse = false
-    func connectLane() {
+    func connectOnce() {
         singleUse = true
         connect()
     }

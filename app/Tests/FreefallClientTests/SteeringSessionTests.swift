@@ -114,6 +114,24 @@ import Testing
         }
     }
 
+    @Test func aTeachingRequestCannotAuthorizeAPreviouslyBoundEdit() throws {
+        let f = Loopback()
+        defer { f.client.close() }
+        try f.review()
+        let teaching = "只告诉我怎么做，不要操作"
+        try #require(f.client.steeringReview?.phase == .review)
+        #expect(!f.client.submitSteering(teaching))
+        #expect(f.client.stopped && f.client.steeringReview?.phase == .review && f.writes.isEmpty)
+        #expect(f.texts.count == 1)
+        f.client.cancelSteering()
+        f.client.sendText(teaching)
+        f.now += 1
+        f.frame(5)
+        #expect(f.client.providingGuidance && f.client.steeringReview == nil)
+        #expect(f.texts.count == 2 && f.texts.last?.data == ["text": .string(teaching)])
+        #expect(f.writes.isEmpty && f.client.executor.postedCount == 0)
+    }
+
     @Test func explicitReviewFreshPrivateFrameAndTaskNonceUnlockExactlyOnce() throws {
         let f = Loopback()
         defer { f.client.close() }

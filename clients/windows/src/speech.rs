@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 pub const RATE: usize = 16000;
 pub const LIMIT: usize = 30;
 pub const DEADLINE: Duration = Duration::from_secs(50);
+pub const PREVIEW: Duration = Duration::from_millis(1250);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure {
     Device,
@@ -101,7 +102,7 @@ impl Job {
     }
     pub fn poll(&mut self) -> Option<Notice> {
         if self.stage == Stage::Review {
-            return if self.since.elapsed() >= Duration::from_millis(1250) {
+            return if self.since.elapsed() >= PREVIEW {
                 self.accept().map(|text| Notice::Done(Ok(text)))
             } else {
                 None

@@ -36,13 +36,21 @@ import Testing
 // heading or status through `obLabel`), which records what it set while the
 // real view body runs. Each screen is rendered once and the record checked.
 
+/// A test suite's preferences must not be combined with real task history
+/// or remembered instructions. Keep the production store defaults intact.
+func isolatedAppState(_ store: UserDefaults) -> AppState {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    return AppState(store: store, memory: MemoryStore(directory: folder), history: .transient,
+                    keyExists: { _ in false }, localEndpoint: { nil })
+}
+
 @MainActor
 func onboardingState() -> AppState {
     KeychainStore.service = "ai.freefall.onboarding-tests"  // never the real keys
     let suite = "dev.realfoye.skydiving.onboarding-tests"
     let store = UserDefaults(suiteName: suite)!  // never the real settings
     store.removePersistentDomain(forName: suite)
-    let s = AppState(store: store)
+    let s = isolatedAppState(store)
     s.keyIsSaved = { _ in false }
     s.chatgptSignIn = .missing  // no `codex` process in tests
     s.provider = "OpenAI"

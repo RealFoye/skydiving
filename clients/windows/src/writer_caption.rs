@@ -14,6 +14,10 @@ struct Display {
     ticket: isize,
     stage: Stage,
     words: String,
+    reply: bool,
+    automatic: bool,
+    painted: Option<Instant>,
+    interrupted: Option<usize>,
 }
 
 thread_local! {
@@ -73,14 +77,62 @@ impl Caption {
     }
 
     pub(super) fn begin(&mut self) {
+        self.begin_for(false);
+    }
+
+    pub(super) fn begin_for(&mut self, reply: bool) {
         self.ticket = self.ticket.wrapping_add(1).max(1);
         DISPLAY.with(|d| {
             *d.borrow_mut() = Some(Display {
                 ticket: self.ticket,
                 stage: Stage::Opening,
                 words: String::new(),
+                reply,
+                automatic: false,
+                painted: None,
+                interrupted: None,
             })
         });
+    }
+
+    pub(super) fn review_reply(&self, words: String, automatic: bool) {
+        DISPLAY.with(|d| {
+            if let Some(s) = d.borrow_mut().as_mut() {
+                s.automatic = automatic && s.reply;
+                s.painted = None;
+            }
+        });
+        self.update(Stage::Review, Some(words));
+    }
+
+    /// Timer expiry alone is insufficient. Require the complete, current
+    /// final to have been painted in our protected preview for the full delay.
+    pub(super) fn reply_elapsed(&self, expected: Option<&str>) -> Option<Duration> {
+        if !self.protected || !unsafe { IsWindowVisible(self.h).as_bool() } {
+            return None;
+        }
+        DISPLAY.with(|d| {
+            let current = d.borrow();
+            let s = current.as_ref()?;
+            if !s.reply
+                || !s.automatic
+                || s.ticket != self.ticket
+                || s.stage != Stage::Review
+                || s.interrupted.is_some()
+                || expected.is_some_and(|text| text != s.words)
+            {
+                return None;
+            }
+            Some(s.painted?.elapsed())
+        })
+    }
+
+    pub(super) fn reply_interrupt(&self) -> Option<(usize, isize)> {
+        DISPLAY.with(|d| {
+            let current = d.borrow();
+            let s = current.as_ref()?;
+            Some((s.interrupted?, s.ticket))
+        })
     }
 
     pub(super) fn current(&self, ticket: isize) -> bool {
@@ -222,20 +274,25 @@ extern "system" fn caption_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
         match msg {
             WM_ACTIVATEAPP if wp.0 == 0 => {
                 let owner = HWND(GetWindowLongPtrW(h, GWLP_USERDATA) as *mut _);
-                if desk::steer::correction_caption(owner) {
+                if desk::steer::correction_caption(owner)
+                    || DISPLAY.with(|d| d.borrow().as_ref().is_some_and(|s| s.reply))
+                {
                     let _ = ShowWindow(h, SW_HIDE);
                 }
             }
             WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
-            WM_LBUTTONUP | WM_CLOSE => {
+            WM_LBUTTONDOWN | WM_LBUTTONUP | WM_CLOSE => {
                 let main = HWND(GetWindowLongPtrW(h, GWLP_USERDATA) as *mut _);
                 let x = lp.0 as i16 as i32;
                 let y = (lp.0 >> 16) as i16 as i32;
                 DISPLAY.with(|d| {
-                    let v = d.borrow();
-                    let Some(s) = &*v else {
+                    let mut v = d.borrow_mut();
+                    let Some(s) = v.as_mut() else {
                         return;
                     };
+                    if (msg == WM_LBUTTONDOWN && !s.reply) || (msg == WM_LBUTTONUP && s.reply) {
+                        return;
+                    }
                     let action = if msg == WM_CLOSE || (y < px(34) && x >= px(216)) {
                         CANCEL
                     } else if s.stage == Stage::Review && y < px(34) && x >= px(157) {
@@ -243,14 +300,33 @@ extern "system" fn caption_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     } else {
                         return;
                     };
+                    // Mark a reply synchronously. A pending timer cannot
+                    // commit it while Edit or Cancel waits in the UI queue.
+                    if s.reply {
+                        s.interrupted = Some(action);
+                    }
                     let _ = PostMessageW(Some(main), ACTION, WPARAM(action), LPARAM(s.ticket));
                 });
             }
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 let dc = BeginPaint(h, &mut ps);
-                paint(dc);
+                let shown = paint(dc);
                 let _ = EndPaint(h, &ps);
+                DISPLAY.with(|d| {
+                    if let Some(s) = d.borrow_mut().as_mut()
+                        && s.reply
+                        && s.automatic
+                        && s.stage == Stage::Review
+                    {
+                        if !shown.is_empty() && shown == s.words && !dc.0.is_null() {
+                            s.painted.get_or_insert_with(Instant::now);
+                        } else {
+                            s.automatic = false;
+                            let _ = InvalidateRect(Some(h), None, false);
+                        }
+                    }
+                });
             }
             _ => return DefWindowProcW(h, msg, wp, lp),
         }
@@ -295,9 +371,13 @@ fn tail(dc: HDC, words: &str) -> Vec<String> {
 }
 
 fn paint(dc: HDC) -> String {
-    let (stage, words) = DISPLAY
-        .with(|d| d.borrow().as_ref().map(|s| (s.stage, s.words.clone())))
-        .unwrap_or((Stage::Opening, String::new()));
+    let (stage, words, reply, automatic) = DISPLAY
+        .with(|d| {
+            d.borrow()
+                .as_ref()
+                .map(|s| (s.stage, s.words.clone(), s.reply, s.automatic))
+        })
+        .unwrap_or((Stage::Opening, String::new(), false, false));
     let final_text = stage == Stage::Review;
     let draw = |value: &str, mut bounds: RECT, color: COLORREF| unsafe {
         let _ = SetTextColor(dc, color);
@@ -332,7 +412,12 @@ fn paint(dc: HDC) -> String {
         let label = font(12, 600);
         let body = font(15, if final_text { 600 } else { 400 });
         let old = SelectObject(dc, label.into());
-        draw(voice::line(stage), rect(12, 3, 156, 32), TEAL);
+        let status = if reply && final_text {
+            voice::reply_line(automatic)
+        } else {
+            voice::line(stage)
+        };
+        draw(status, rect(12, 3, 156, 32), TEAL);
         if final_text {
             draw(tr("编辑", "Edit"), rect(166, 3, 216, 32), TEAL);
         }

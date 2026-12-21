@@ -19,6 +19,7 @@ pub mod ev {
     pub const TASK_ACTIVATE: &str = "task.activate";
     pub const TASK_DISMISS: &str = "task.dismiss";
     pub const TASK_FINISH: &str = "task.finish";
+    pub const TASK_ANSWER: &str = "task.answer";
     pub const CONFIRM_REPLY: &str = "confirm.reply";
     pub const CLIENT_STATE: &str = "client.state";
     pub const FRAME_META: &str = "media.frame.meta";
@@ -43,6 +44,7 @@ pub mod ev {
     pub const INK_DRAW: &str = "ink.draw";
     pub const SAY: &str = "say";
     pub const TASK_UPDATED: &str = "task.updated";
+    pub const TASK_QUESTION: &str = "task.question";
     pub const CLOCK_REPORT: &str = "clock.report";
     pub const ERROR: &str = "error";
     pub const LIVE_STATE: &str = "live.state";
@@ -51,7 +53,7 @@ pub mod ev {
     pub const AX_QUERY: &str = "ax.query";
 }
 
-pub const CLIENT_TO_BRAIN: [&str; 19] = [
+pub const CLIENT_TO_BRAIN: [&str; 20] = [
     ev::WRITING_REQUEST,
     ev::SESSION_CREATE,
     ev::INPUT_TEXT_APPEND,
@@ -61,6 +63,7 @@ pub const CLIENT_TO_BRAIN: [&str; 19] = [
     ev::TASK_ACTIVATE,
     ev::TASK_DISMISS,
     ev::TASK_FINISH,
+    ev::TASK_ANSWER,
     ev::CONFIRM_REPLY,
     ev::CLIENT_STATE,
     ev::FRAME_META,
@@ -72,7 +75,7 @@ pub const CLIENT_TO_BRAIN: [&str; 19] = [
     ev::ANSWER_INSERT,
     ev::DRAW_EVENT,
 ];
-pub const BRAIN_TO_CLIENT: [&str; 16] = [
+pub const BRAIN_TO_CLIENT: [&str; 17] = [
     ev::WRITING_RESULT,
     ev::SESSION_CREATED,
     ev::LABEL_UPDATED,
@@ -83,6 +86,7 @@ pub const BRAIN_TO_CLIENT: [&str; 16] = [
     ev::INK_DRAW,
     ev::SAY,
     ev::TASK_UPDATED,
+    ev::TASK_QUESTION,
     ev::CLOCK_REPORT,
     ev::ERROR,
     ev::LIVE_STATE,

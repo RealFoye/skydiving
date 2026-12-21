@@ -10,6 +10,18 @@ Follow the [Windows setup guide](../../docs/AGENT_START_WINDOWS.md): download th
 
 With the bundled runtime, all AI window modes use the shared `/v1/session` router over private pipes. The explicit port 8765 provider and direct connections without a bundle retain compatibility mode. An interrupted task never changes providers or replays an action. Guide mode posts no input.
 
+单窗口任务中，键入或说出「教我怎么保存」或「画一棵树，不要操作」，AI 本次只提供指引。它只查看已选窗口，附图仍需你勾选。引号里的搜索词和待输入文字不会触发指引。本地模式会保留问题并提示你选择「AI · 只指引」，不会自行调用模型。若必须确保只得到说明，请直接选这个模式。
+
+已选「只指引」时，不会打开应用、切换窗口或传值。在其他 AI 模式里，明确分两步说「打开记事本，然后教我怎么保存」，仍需按原流程核对应用与窗口，后半句只提供指引。若同时要求「不要操作」，打开指令会在本机停止。
+
+In a single-window AI task, type or say `Show me how to save` or `Draw a tree, do not act` for guidance on this request only. It uses the selected window and includes an image only if checked. Quoted search terms and text to type do not trigger guidance. Local mode keeps the question and suggests **AI · guide only** without calling a model. Choose that mode explicitly whenever you need instructions only.
+
+With **AI · guide only** selected, Skydiving cannot open apps, switch windows or transfer results. In another AI mode, `open Notepad then show me how to save` keeps the normal app and window checks. Only the second step goes to the guide. Adding `do not act` stops the open command locally.
+
+按 F8 改口时，如果改为询问步骤，点击「核对修改」会停止原任务，保留问题供你编辑。核对窗口后再开始即可，问题不会自动发送。
+
+If you ask for guidance while revising with F8, **Review change** stops the original task and keeps your question in the task box. You can edit it and check the window before starting. Nothing is sent automatically.
+
 单窗口会话默认只提供控件名称和位置，不读出周围输入框的值。勾选附图后，按需抓取所选窗口并复核控件树。发现密码控件、无法确认范围或界面在核对期间变化时停止。会话不接收全屏、任意按键、剪贴板或运行命令。对照弹窗里的应用和操作，仅在目标与内容均正确时批准。一次授权只适用于一次操作。
 
 Control-only sessions supply control labels and bounds without surrounding field values. Optional images come from the selected window on demand. An unsafe or unverifiable control tree blocks sharing. Check the application and operation before approving. One approval covers one action. Full-display capture, arbitrary keys, clipboard access and command execution are unavailable over this channel.
@@ -17,6 +29,10 @@ Control-only sessions supply control labels and bounds without surrounding field
 开发验证时，在 `skydiving.exe` 和 `brain/` 旁放置 `cargo test --locked --manifest-path clients/Cargo.toml -p freefall-windows --test planner_http --no-run` 生成的测试程序，运行 `python clients/windows/tests/check_session.py PATH_TO_TEST_EXE`。该脚本只使用合成控件、合成图片和本机回环假模型。请在新的测试目录执行，不要覆盖现有文件。
 
 To exercise the packaged transport, put the `planner_http` test executable next to a staged app and its `brain/` folder. Run `python clients/windows/tests/check_session.py PATH_TO_TEST_EXE` in a fresh fixture directory. The provider, images and controls are synthetic.
+
+同一目录再跑 `python clients/windows/tests/check_local_tasks.py PATH_TO_TEST_EXE`。测试端需要 Pillow 和空闲的本地回环端口 11434 或 1234。它检查追问后只用新控件、出处摘录和逐笔回执。合成页面和笔画只在测试里生成。它不会调用真实模型、操作桌面或写入下载目录。
+
+Run `python clients/windows/tests/check_local_tasks.py PATH_TO_TEST_EXE` with Pillow and a free loopback port (11434 or 1234) to check fresh controls after a question, source excerpts and per-stroke receipts. This test uses synthetic frames and does not exercise a real browser, desktop input or file delivery.
 
 ## 并行窗口 · Parallel windows
 
@@ -33,6 +49,10 @@ Start the bundled service in Writing. Choose **Parallel** from window controls. 
 仅支持指定安装位置、可离线验证签名及原始文件名的第三方图形程序。请用明确的应用名或程序名，不接受路径、命令参数或脚本。多个版本、安装位置不受支持、程序转交其他进程或结果不明时，请先核对是否已打开，再手动选窗。不要重复提交。停止无法撤销已发出的启动请求。
 
 In execution mode, type `open Word` or `open Chrome`. If the program is closed, Skydiving checks the system directory or looks for matching local App Paths and Start menu entries. Verify the full path before approving each launch. Switching away or pressing Esc cancels a pending review. Guide mode never starts apps. Third-party GUI apps require a supported installation location, a locally verifiable signature and a matching original filename. Paths, arguments and scripts are refused. If verification fails or the program hands off to another process, check whether it opened and select its window manually. Stopping cannot undo a submitted launch.
+
+如果“打开”或“切换到”匹配多个已打开的窗口，请保持 Skydiving 在前台。看到候选列表后，在 60 秒内从上方下拉框选择目标，再点一次原任务按钮。可以保留完整指令。程序会重新核对候选窗口和任务范围，窗口或设置有变化时会暂停本次提交。跨窗口传值仍需唯一的来源和目标。
+
+If `open` or `switch to` matches several open windows, keep Skydiving in front. When the candidates appear, choose one from the dropdown and press the task button again within 60 seconds. Keep the original request. A change to the candidates or task settings stops that submission. Cross-window transfers still need a unique source and destination.
 
 ## Windows 本机识字 · On-device OCR
 
@@ -165,7 +185,20 @@ cmake --build .tools/speech-build --config Release --target Speech
 
 把 `.tools\speech-build\Release\Speech.exe` 和 `ggml-small-q5_1.bin` 放到 `skydiving.exe` 同一目录。按住 Ctrl + Alt + R 或悬浮窗麦克风，看到正在听再说话。新版语音助手支持实时字幕。松开后终稿在本机停留约 1.25 秒，可点“编辑”或按 Esc 取消。之后填入输入框并立即执行，和点按钮一样。旧版语音助手仍可在松手后整段识别。识别在本机运行，主动提交给模型的转写文字可能发往云端。
 
+Windows on Arm 可选装同一源码的 ARM64 语音助手。在另一构建目录选择 ARM64 目标，沿用上表的源码、模型和许可。将 ARM64 产物命名为 `Speech-arm64.exe`，和原有 `Speech.exe` 并排放置。程序通过 [IsWow64Process2](https://learn.microsoft.com/windows/win32/api/wow64apiset/nf-wow64apiset-iswow64process2) 检测系统架构。ARM64 主机优先使用匹配的助手，缺少时保留原路径。只放 `Speech.exe` 的安装仍然可用。请分别用下方的合成音频检查两个文件。
+
+On Windows on Arm, optionally build the same helper for ARM64 in a separate tree. Keep the same model and notices. Place the result beside `Speech.exe` as `Speech-arm64.exe`. The app prefers it on ARM64 hosts. Installations with only `Speech.exe` continue to work. Run the synthetic audio check below for each helper.
+
+```powershell
+cmake -S clients/windows/speech -B .tools/speech-build-arm64 -A ARM64 "-DWHISPER_DIR=$PWD/.tools/whisper.cpp-1.9.6" -DGGML_CPU_ARM_ARCH=armv8-a -DGGML_LLAMAFILE=OFF
+cmake --build .tools/speech-build-arm64 --config Release --target Speech
+```
+
 Place the helper and model beside `skydiving.exe`. Hold Ctrl + Alt + R or the floating mic. Wait for Listening, then speak Mandarin. The new helper shows tentative captions. Release to preview the final text for about 1.25 seconds. Choose Edit or press Esc to cancel. Then it fills the request field and runs, as if you pressed the button. Older helpers still transcribe after release. Audio stays local. Submitted transcripts may go to a cloud provider.
+
+任务显示“回答并继续”时，请在答复框输入补充内容。等待期间按语音快捷键会保留任务和已写的回答，麦克风保持关闭。要改做另一件事，先点停止或按 Esc。
+
+When a task shows **Reply and resume**, type the missing detail in the reply box. Pressing the speech shortcut keeps the task and any typed reply in place. The microphone stays off. To start a different request, choose Stop or press Esc first.
 
 ### 本地语音回归 / Offline speech regression
 

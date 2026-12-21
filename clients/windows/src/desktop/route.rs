@@ -35,7 +35,20 @@ fn quoted(s: &str) -> Option<(&str, &str)> {
 pub fn requested_open(line: &str) -> bool {
     let s = line.trim_start();
     let s = s.strip_prefix("请").unwrap_or(s).trim_start();
-    s.starts_with("打开") || s.starts_with("open ")
+    s.starts_with("打开") || s.starts_with("open ") || s.starts_with("Open ")
+}
+
+/// Only the user's direct app request belongs in the window task runner.
+/// Never extract an embedded command from prose or turn a question into a launch.
+pub fn spoken_window_request(line: &str) -> bool {
+    if super::guide_request::requested(line) || line.trim_end().ends_with(['?', '？']) {
+        return false;
+    }
+    let Some(request) = parse(line) else {
+        return false;
+    };
+    // parse already normalized 请 and matched an open/switch prefix.
+    request.transfer.is_none()
 }
 
 pub fn parse(line: &str) -> Option<Route> {
@@ -85,8 +98,16 @@ pub fn parse(line: &str) -> Option<Route> {
         .strip_prefix("打开")
         .or_else(|| s.strip_prefix("切换到"))
         .or_else(|| s.strip_prefix("open "))
+        .or_else(|| s.strip_prefix("Open "))
+        .or_else(|| s.strip_prefix("Switch to "))
         .or_else(|| s.strip_prefix("switch to "))?
         .trim();
+    // Speech recognition often punctuates a standalone app name. Do not
+    // trim arbitrary filenames, arguments or the user's follow-up text.
+    let t = t
+        .strip_suffix(['.', '!'])
+        .filter(|name| launcher(name).is_some())
+        .unwrap_or(t);
     let separators = ["，然后", "，再", "，并", "，", " then ", ", "];
     let (name, task) = if let Some((name, tail)) = quoted(t) {
         (
@@ -126,7 +147,9 @@ pub fn parse(line: &str) -> Option<Route> {
 pub fn launcher(name: &str) -> Option<&'static str> {
     match name.to_ascii_lowercase().as_str() {
         "记事本" | "notepad" | "notepad.exe" => Some("notepad.exe"),
-        "画图" | "paint" | "mspaint" | "mspaint.exe" => Some("mspaint.exe"),
+        "画图" | "画图软件" | "画图应用" | "微软画图" | "paint" | "mspaint" | "mspaint.exe" => {
+            Some("mspaint.exe")
+        }
         "计算器" | "calculator" | "calc" | "calc.exe" => Some("calc.exe"),
         _ => None,
     }
@@ -136,7 +159,9 @@ pub fn launcher(name: &str) -> Option<&'static str> {
 pub fn known_images(name: &str) -> Option<&'static [&'static str]> {
     match name.trim().to_ascii_lowercase().as_str() {
         "记事本" | "notepad" | "notepad.exe" => Some(&["notepad.exe"]),
-        "画图" | "paint" | "mspaint" | "mspaint.exe" => Some(&["mspaint.exe"]),
+        "画图" | "画图软件" | "画图应用" | "微软画图" | "paint" | "mspaint" | "mspaint.exe" => {
+            Some(&["mspaint.exe"])
+        }
         "计算器" | "calculator" | "calc" | "calc.exe" => Some(&["calc.exe", "calculatorapp.exe"]),
         "写字板" | "wordpad" | "wordpad.exe" => Some(&["wordpad.exe"]),
         "word" | "microsoft word" | "winword" => Some(&["winword.exe"]),
@@ -315,6 +340,43 @@ mod tests {
         assert_eq!(resolve(&sys, "终端"), Ok(2));
         assert_eq!(resolve(&sys, "火狐浏览器"), Ok(3));
     }
+    #[test]
+    fn spoken_launch_uses_the_same_application_as_window_matching() {
+        assert_eq!(parse("Open Notepad then type Paint.").unwrap().task, "type Paint.");
+        for line in [
+            "打开画图软件。",
+            "打开画图应用",
+            "请打开微软画图",
+            "打开画图",
+            "open Paint",
+            "Open Paint",
+            "Open Paint.",
+        ] {
+            assert!(spoken_window_request(line));
+            assert!(requested_open(line));
+            let name = parse(line).unwrap().destination;
+            assert_eq!(launcher(&name), Some("mspaint.exe"));
+            assert_eq!(known_images(&name), Some(["mspaint.exe"].as_slice()));
+        }
+        for line in ["请切换到画图", "请 切换到记事本", "Switch to Paint", "switch to Paint"] {
+            assert!(spoken_window_request(line));
+            assert!(!parse(line).unwrap().open);
+        }
+        for line in ["打开记事本", "打开计算器", "打开记事本，然后输入「春游」"] {
+            assert!(spoken_window_request(line));
+        }
+        for line in [
+            "怎么打开画图软件",
+            "打开画图软件？",
+            "写一篇关于打开画图的说明",
+            "打开C:\\app.exe",
+            "打开画图 && calc",
+            "不要打开画图",
+        ] {
+            assert!(!spoken_window_request(line));
+        }
+    }
+
     #[test]
     fn launch_never_uses_user_text_as_executable_or_arguments() {
         assert!(launcher("cmd.exe").is_none());

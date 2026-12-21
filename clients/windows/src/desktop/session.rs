@@ -177,6 +177,15 @@ impl View {
                     self.normalized(x2, y2)?,
                 )?));
             }
+            Line::Stroke { ref points } => {
+                let path = points
+                    .iter()
+                    .map(|&[x, y]| self.normalized(x, y))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let stroke = Gesture::Stroke(path);
+                stroke.path(self.context.bounds)?;
+                return Ok(Action::Gesture(stroke));
+            }
             Line::Scroll { x, y, dx: 0, dy } => {
                 return Ok(Action::Gesture(Gesture::scroll(
                     self.normalized(x, y)?,

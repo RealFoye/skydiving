@@ -22,6 +22,7 @@ from ..audio.local_speech import LocalSpeechError
 from ..audio.stt import AudioTooLong, MissingSTTKey, make_stt, voice_stays_local
 from ..audio.utterance import clean_transcript, heard_speech, is_stop
 from ..brain import BrainConfig
+from ..brain.guidance import guide_request
 from ..brain.workflow import compound, native_drawing, run_workflow
 from ..brain.prompt import BACKGROUND_HINT
 from ..commands import PIXELS
@@ -39,7 +40,8 @@ from ..elements import ElementStore
 from ..types import Frame, Message
 from .dispatch import DryRunOnly, SessionBrain, WireGate, WireSink, scripted
 from .evidence import IntentEvidence
-from . import steering
+from .pen import CanvasPolicy
+from . import source_excerpt, steering
 
 HEADER = struct.Struct(">BdI")
 ACTION_TIMES_KEPT = 200
@@ -48,6 +50,7 @@ GUIDE_HISTORY = 6  # earlier question/answer pairs a Guide follow-up sees
 TASK_HISTORY = 6  # earlier requests and how they ended, for follow-ups ("that game", "under that")
 HISTORY_TTL_S = 30 * 60  # an earlier task is context for half an hour
 MAX_MEMORY_CHARS = 2000
+QUESTION_TIMEOUT_S = 180
 
 
 class LiveStartError(ValueError):
@@ -180,7 +183,12 @@ class Session:
         self.revised_tasks = set()
         self.revision_shown = False
         self.serial = 0
+        # Sample the ring when the acknowledgement arrives, not when the
+        # awaiting coroutine is scheduled. A frame may already follow it in
+        # the receive queue (and two arrivals can share a clock tick).
+        self.command_ack_seq = 0
         self.pending = {}
+        self.question = None  # (task_id, nonce, answer future), never a safety confirmation
         self.audio = bytearray()
         # Push to talk ran past MAX_TALK_S: the rest is dropped and input.audio.end says so.
         self.audio_overflow = False
@@ -191,6 +199,10 @@ class Session:
         self.current = None
         self.stopping = False
         self.stopped = set()
+        self.stop_reasons = {}
+        self.source_task = self.source_result = None
+        # Only the in-process, single-window Windows worker can set this.
+        self.window_strokes = False
         self.state = {}
         self.state_t = 0.0  # monotonic time of the last client.state
         # When and after which command a line last moved keyboard focus
@@ -221,6 +233,8 @@ class Session:
         self.app_notes = getattr(cfg, "app_notes", True)  # per-app notes in the prompt
         self.last_error = None
         self.capabilities = set()
+        self.swift_strokes = False
+        self.canvas_task = None
         # (t, verb, line) per acknowledged mutating command, newest ACTION_TIMES_KEPT
         # only: the lines hold typed text, and benches read just their own run.
         self.acted: deque[tuple] = deque(maxlen=ACTION_TIMES_KEPT)
@@ -314,6 +328,24 @@ class Session:
         if future and not future.done():
             future.set_result(value)
 
+    async def ask_user(self, text):
+        """Keep one live task while its owner answers. No shared confirm IDs."""
+        if self.current is None or self.question is not None or "task.questions" not in self.capabilities:
+            return None
+        owner, nonce = str(self.current), uuid.uuid4().hex
+        answer = asyncio.get_running_loop().create_future()
+        self.question = (owner, nonce, answer)
+        self.steerable = None
+        try:
+            await self.label("Waiting for you")
+            await self.emit("task.question", task_id=owner, question_id=nonce,
+                            prompt=text, timeout_s=QUESTION_TIMEOUT_S)
+            return await asyncio.wait_for(answer, QUESTION_TIMEOUT_S)
+        except TimeoutError:
+            return None
+        finally:
+            self.question = None
+
     def validate_mode(self, mode):
         if mode not in MODES or mode not in self.modes:
             raise ValueError("mode unavailable on this client")
@@ -367,6 +399,10 @@ class Session:
         if platform is not None and platform not in PLATFORMS:
             raise ValueError("invalid platform")
         self.platform = platform
+        # The macOS app distinguishes a pen stroke from an ordinary drag
+        # by a third point. This also works with shipped 37e clients.
+        self.swift_strokes = (resolve_platform(platform) == "macos" and "drag.path" in self.capabilities
+                              and str(data.get("client", "")).startswith("Skydiving.app/"))
         if data.get("app_notes") is False:
             self.app_notes = False
         await self.emit(
@@ -601,6 +637,15 @@ class Session:
                 else:
                     self.job = asyncio.create_task(self.compose(request, instruction))
             case "input.text.append":
+                if "source_request" in d:
+                    if (set(d) != {"text", "source_request"} or not source_excerpt.valid_id(d["source_request"])
+                            or not isinstance(d["text"], str) or not 1 <= len(d["text"]) <= 200
+                            or not d["text"].isprintable() or self.mode not in ("background", "drive")
+                            or self.local or self.lane is not None or self.live is not None):
+                        raise ValueError("invalid source request")
+                    self.request_pointer = None
+                    await self.start(d["text"], user=True, source_request=d["source_request"])
+                    return
                 if "revision_id" in d:
                     revision, self.revision = self.revision, None
                     if not revision or event.get("session") != self.id:
@@ -634,17 +679,42 @@ class Session:
                         await self.stop()
                         self.mode = "dry-run"
             case "computer.command.results":
+                # Legacy envelopes can omit the session or use null. An
+                # explicit session ID must belong to this same connection.
+                if event.get("session") not in (None, self.id):
+                    raise ValueError("wrong session for command result")
                 for r in d["results"]:
                     if r["cmd_id"] == getattr(self, "cmd_id", None):
-                        self.resolve(r["cmd_id"], r)
+                        pending = self.pending.get(r["cmd_id"])
+                        if pending and not pending.done():
+                            self.command_ack_seq = self.ring.seq
+                            # Sample both marks here. A frame can arrive before
+                            # request() resumes, or on the very same clock tick.
+                            # Normalize contradictory wire results here. Callers
+                            # consume the internal ok flag, never an ambiguous
+                            # positive receipt from an external client.
+                            ok = r.get("ok") is True and not r.get("error")
+                            self.resolve(r["cmd_id"], dict(r, ok=ok, _ack_seq=self.command_ack_seq,
+                                                          _ack_t=self.clock.now()))
             case "confirm.reply":
                 if d["confirm_id"] != getattr(self, "cmd_id", None):
                     self.resolve(d["confirm_id"], d["approved"] is True)
+            case "task.answer":
+                if (not self.question or event.get("session") != self.id or
+                        set(d) != {"task_id", "question_id", "answer"}):
+                    raise ValueError("no matching question")
+                owner, nonce, answer = self.question
+                value = d["answer"]
+                if (d["task_id"] != owner or str(self.current) != owner or d["question_id"] != nonce or
+                        answer.done() or not isinstance(value, str) or not value.strip() or
+                        len(value) > 1000 or not value.isprintable()):
+                    raise ValueError("invalid question reply")
+                answer.set_result((value.strip(), self.ring.seq))
             case "computer.input.nack":
                 revision = None
                 if event.get("session") == self.id and "revision_id" in d:
                     revision = steering.Revision.offer(self, d)
-                await self.stop(revision=revision)
+                await self.stop(revision=revision, reason=d.get("scope"))
                 if d.get("scope") == "escape":
                     await self.live_stop()  # Esc twice ends the live session too
             case "memory.set":
@@ -675,7 +745,8 @@ class Session:
             case "live.stop":
                 await self.live_stop()
             case "ax.result":
-                self.resolve(d["query_id"], d)
+                if d["query_id"].startswith("ax_"):
+                    self.resolve(d["query_id"], d)
             case "ax.elements":
                 # Only from a client bound to one target app: its tables hold
                 # that app's elements and nothing else (PROTOCOL.md).
@@ -695,6 +766,7 @@ class Session:
                     # Re-activation keeps the task's origin: a model-added task stays "model".
                     await self.start(self.tasks.get(key).title, key=key, user=key in self.user_tasks)
                 else:
+                    self.stop_reasons.pop(key, None)
                     self.tasks.done(key)
                     if event["type"] == "task.dismiss":
                         self.stopped.add(key)
@@ -726,6 +798,15 @@ class Session:
         if t is None:
             raise ValueError("unknown task")
         extra = {}
+        if (self.canvas_task and self.canvas_task[0] == t.id == self.current
+                and t.status == "active" and t.id not in self.stopped and t.id in self.user_tasks):
+            extra["canvas_target"] = self.canvas_task[1]
+        if t.id in self.stop_reasons and "task.questions" in self.capabilities:
+            extra["stop_reason"] = self.stop_reasons[t.id]
+        if self.source_task and self.source_task[0] == t.id and t.id in self.user_tasks:
+            extra["source_request"] = self.source_task[1]
+            if t.status == "done" and t.id not in self.stopped and self.source_result:
+                extra["source_excerpt"] = self.source_result
         if ("task.steer" in self.capabilities and t.status == "active"
                 and t.id != self.steerable and t.id not in self.revised_tasks):
             extra["task_steering"] = False
@@ -769,7 +850,7 @@ class Session:
         """One provider instance per planning step, within the session's trust boundary."""
         return get_provider(spec or self.cfg.provider, self.cfg)
 
-    def brain(self, provider=None, decider=None, planning=False, model=None):
+    def brain(self, provider=None, decider=None, planning=False, model=None, *, guide_only=False):
         """planning=True: the provider writes the lines (a task), not the owner (`act`).
         model: a provider object to use instead of building one (instant commands)."""
         cfg = self.cfg
@@ -780,9 +861,9 @@ class Session:
                 decision = get_decider(decider or cfg.decider, cfg)
             except Exception:
                 decision = None  # no key yet: the gate's offline checker answers
-        sink = WireSink(self, scripted=planning and scripted(provider or cfg.provider))
+        sink = WireSink(self, scripted=planning and scripted(provider or cfg.provider), guide_only=guide_only)
         sink.sync_held()
-        guide = self.mode == "guide"
+        guide = self.mode == "guide" or guide_only
         b = SessionBrain(
             provider=model or self.provider_for(provider),
             decider=decision,
@@ -814,20 +895,33 @@ class Session:
                 draw="draw" in self.capabilities and not self.local,
                 draw_visible="draw.visible" in self.capabilities and not self.local,
                 path_drag=self.local or "drag.path" in self.capabilities,
+                stroke_midpoint=self.swift_strokes,
+                window_tile="window.tile" in self.capabilities and not self.local,
+                task_thinking=getattr(cfg, "task_thinking", "auto"),
                 max_unchanged_turns=(
                     5 if (planning and not self.local and not guide and not scripted(provider or cfg.provider)) else None
                 ),
             ),
         )
-        if planning and not self.local and self.mode == "background" and resolve_platform(self.platform) == "macos":
+        if planning and not guide and not self.local and self.mode == "background" and resolve_platform(self.platform) == "macos":
             b.hints.append(BACKGROUND_HINT)
+        if guide_only:
+            b.hints.append(
+                "The user wants instructions for this request. Explain in the user's language. "
+                "Point out relevant controls when visible. Do not act, queue a task, or claim you did it."
+            )
         if planning and self.draw_notes:
             b.hints.extend(self.draw_notes)
             self.draw_notes = []
         # ax_focus (app text: a name and dialog text) is for the safety gate
         # only; the planner sees the app through the screenshot and the
         # element table. drive_consent is not the planner's business either.
-        state_hint = {k: v for k, v in self.state.items() if k not in ("ax_focus", "drive_consent")}
+        private = {"ax_focus", "drive_consent"}
+        # Only the remote desktop planner rebuilds this field on each
+        # observation. Guide and one-shot actions still need their snapshot.
+        if planning and b.cfg.app_client and not b.cfg.guide:
+            private.add("frontmost_app")
+        state_hint = {k: v for k, v in self.state.items() if k not in private}
         if state_hint:
             b.hints.append("Client state (untrusted): " + json.dumps(state_hint)[:1024])
         if planning and self.memory:
@@ -838,7 +932,7 @@ class Session:
             hint = history_hint(earlier)
             b.hints.append(hint)
             b.private_hints.append(hint)  # like the memory: in the prompt, never in the run log
-        if guide and self.guide_history:
+        if self.mode == "guide" and self.guide_history:
             b.hints.append(
                 "Earlier in this conversation (oldest first):\n"
                 + "\n".join(f"- User asked: {q!r}; you answered: {a}" for q, a in self.guide_history[-GUIDE_HISTORY:])
@@ -873,19 +967,26 @@ class Session:
         if self.turn_busy():
             raise ValueError("busy, stop the active task first")
 
-    async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False, revision=None):
+    async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False, revision=None,
+                    source_request=None):
         """user=True only for tasks the user started in the app (typed, spoken,
         re-activated user task): their origin is "user" and the app may
         remember them. Live delegation, MCP clients and model-added tasks are not."""
         self.idle()
         self.revision = self.steerable = self.resuming = None
+        self.source_task = self.source_result = None
         if not text.strip():
             raise ValueError("empty task")
         self.validate_mode(mode or self.mode)
+        # A one-off teaching request narrows what this planner and sink may
+        # emit. Keep the authenticated wire mode, target and consent untouched.
+        guide_only = (not self.local and (mode or self.mode) in ("drive", "background")
+                      and guide_request(text))
         # Instant commands ("scroll down", "next tab", ...) run without a model.
         # A task re-activated from the list or sent to a named provider is
         # always planned by the model.
-        if not revision and self.lane is None and key is None and provider is None and not compound(text):
+        if (not guide_only and not source_request and not revision and self.lane is None
+                and key is None and provider is None and not compound(text)):
             intent = instant.match(text, last_scroll=self.last_scroll, now=self.clock.now(), platform=self.platform)
             if intent is not None:
                 return self.start_instant(text, intent, mode, decider, user=user)
@@ -896,7 +997,7 @@ class Session:
         previous = self.mode
         self.mode = mode or self.mode
         try:
-            b = self.brain(provider, decider, planning=True)
+            b = self.brain(provider, decider, planning=True, guide_only=guide_only)
         except Exception:
             self.mode = previous
             raise
@@ -906,10 +1007,18 @@ class Session:
         if user:
             self.user_tasks.add(t.id)
         self.stopped.discard(t.id)
+        self.stop_reasons.pop(t.id, None)
         self.current = t.id
+        self.canvas_task = None
         direct = (user and key is None and not provider and not decider and not self.local
                   and not b.cfg.guide and not scripted(self.cfg.provider))
         if direct:
+            if source_request and not revision and self.lane is None and self.live is None:
+                self.source_task = (t.id, source_request)
+                b.source_lookup = True
+                b.gate.source_lookup = True
+                b.hints.append(source_excerpt.HINT)
+                b.cfg.early_done_threshold = None
             b.gate.delivery = Delivery.for_request(text)
             if b.gate.delivery.requested:
                 b.cfg.early_done_threshold = None
@@ -917,10 +1026,10 @@ class Session:
                 steering.configure(b, revision[1], text)
                 self.resuming = (t.id, revision[0])
                 self.revised_tasks.add(t.id)
-            elif (not compound(text) and steering.eligible(self) and not b.gate.delivery.requested
+            elif (not source_request and not compound(text) and steering.eligible(self) and not b.gate.delivery.requested
                   and len(text) <= 1800):
                 self.steerable = t.id
-            if not revision and self.memory and getattr(self.cfg, "experience_paths", True) and self.experience is not None:
+            if not source_request and not revision and self.memory and getattr(self.cfg, "experience_paths", True) and self.experience is not None:
                 app_name = self.target_app or self.state.get("frontmost_app") or ""
                 if isinstance(app_name, str) and app_name.strip():
                     try:
@@ -929,16 +1038,29 @@ class Session:
                             b.private_hints.append(shortcut_hint)
                     except Exception as exc:
                         log(f"experience hint failed: {redact(f'{type(exc).__name__}: {exc}')}"[:200])
-        if direct and self.mode == "drive" and self.consent and native_drawing(text):
+        if (direct and not source_request and not revision and native_drawing(text)
+                and ((self.mode == "drive" and self.consent) or self.window_strokes)):
             b.cfg.native_pen = True
             b.cfg.early_done_threshold = None
-        multi = direct and not revision and compound(text)
+            if self.swift_strokes and "canvas.identity" in self.capabilities and self.mode == "drive":
+                app = CanvasPolicy(text, self.state.get("frontmost_app")).pinned_app
+                if app:
+                    self.canvas_task = (t.id, app)
+            if self.window_strokes:
+                b.cfg.stroke_midpoint = True
+                b.hints.append(
+                    "Only the selected Windows canvas is available. Use penpath or penellipse for a brush. "
+                    "Inspect a new frame after a tool change. Do not use open, raw keys, hold or release. "
+                    "Use only coordinates inside the blank drawing area. Each path receives its own receipt.")
+        multi = direct and not revision and not source_request and compound(text)
         # Drive mode has one pointer and one keyboard, so its steps run one
         # after another anyway: like the open-source agents, one planner does
         # the whole request with all of its context, with no extra model call
         # to split it first. Background mode still splits a request into
         # steps that can run in separate windows at once.
-        workflow = multi and self.mode != "drive"
+        workflow = multi and self.mode != "drive" and not (self.window_strokes and b.cfg.native_pen)
+        if direct and not revision and not workflow and self.lane is None and self.live is None:
+            b.cfg.questions = ("task.questions" in self.capabilities and self.mode in ("drive", "background"))
         if multi:
             b.cfg.max_turns = self.cfg.workflow_turns
         elif b.cfg.native_pen:
@@ -972,10 +1094,21 @@ class Session:
                         result = await b.run(t.title)
                 finally:
                     self.planning = None
-            if b.cfg.guide:
-                shown = "; ".join(b.confirmed)
-                self.guide_history.append((t.title[:300], shown[:600] or "(nothing)"))
-                del self.guide_history[:-GUIDE_HISTORY]
+            if self.source_task and self.source_task[0] == t.id:
+                if result.status == "done":
+                    self.source_result = source_excerpt.candidate(result.summary, t.title)
+                if result.status == "unverified" and result.failure_code in (None, "unverified"):
+                    result.failure_code = "source_missing"
+                # An excerpt is never a receipt for the client's local write.
+                if not self.source_result and result.status in ("asked", "done"):
+                    result.status = "unverified"
+                    result.failure_code = "source_missing"
+                    result.summary = ""
+            elif b.cfg.guide:
+                if self.mode == "guide":
+                    shown = "; ".join(b.confirmed)
+                    self.guide_history.append((t.title[:300], shown[:600] or "(nothing)"))
+                    del self.guide_history[:-GUIDE_HISTORY]
             else:
                 said = " ".join(b.said[-2:])
                 outcome = result.summary or said or result.status
@@ -1019,7 +1152,7 @@ class Session:
                                 )
                             except Exception as exc:
                                 log(f"experience learn failed: {redact(f'{type(exc).__name__}: {exc}')}"[:200])
-                if t.id not in self.revised_tasks:
+                if t.id not in self.revised_tasks and not getattr(b, "_question_count", 0):
                     self.remember(t, outcome)
             # "asked": the model put a question to the user (spoken as a say
             # line); the user answers with a new request. Not a failure.
@@ -1282,7 +1415,7 @@ class Session:
         self.job = asyncio.create_task(run())
         return self.job
 
-    async def stop(self, notify=True, *, revision=None):
+    async def stop(self, notify=True, *, revision=None, reason=None):
         self.stopping = True
         self.steerable = self.revision = self.resuming = None
         self.audio.clear()
@@ -1298,6 +1431,8 @@ class Session:
             if revision and revision.task == self.current and steering.eligible(self):
                 self.revision = revision
                 self.revision_shown = False
+            if reason in ("escape", "permission", "user-input"):
+                self.stop_reasons[self.current] = reason
             self.stopped.add(self.current)
             self.tasks.done(self.current)
             self.current = None

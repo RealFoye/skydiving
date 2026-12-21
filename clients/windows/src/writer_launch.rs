@@ -124,10 +124,17 @@ impl Launch {
                         "{}\n\n{}\n\n{}",
                         tr("仅本次启动以下应用？", "Start this application once?"),
                         candidate.path(),
-                        tr(
-                            "请核对完整路径。不会传入参数。启动后如需继续任务，将再次确认窗口。",
-                            "Check the full path. No arguments will be passed. Review the window before continuing a task."
-                        )
+                        if candidate.packaged() {
+                            tr(
+                                "请核对微软画图的商店包名。不会传入参数。",
+                                "Check the Microsoft Paint package name. No arguments will be passed.",
+                            )
+                        } else {
+                            tr(
+                                "请核对完整路径。不会传入参数。启动后如需继续任务，将再次确认窗口。",
+                                "Check the full path. No arguments will be passed. Review the window before continuing a task.",
+                            )
+                        }
                     );
                     let approved = ask_active(win, &question) && active();
                     *approval = Some(candidate.review(shown, approved)?);
@@ -166,6 +173,10 @@ impl Launch {
                 *sampled = Some(Instant::now());
                 let now = match resolve(&route.destination) {
                     Ok(t) if process.owns(&t) => t,
+                    Ok(t) if process.pending_focus(&t) => {
+                        *last = None;
+                        return Ok(None);
+                    }
                     Err(Issue::Missing) => {
                         *last = None;
                         return Ok(None);
@@ -232,7 +243,7 @@ impl Window {
             Ok(None) => self.desktop.launching = Some(launch),
             Ok(Some(target)) => {
                 self.refresh();
-                self.begin_request(REVIEW, Some((launch, target)));
+                self.dispatch_request(REVIEW, Some((launch, target)));
             }
             Err(error) => {
                 self.refresh();

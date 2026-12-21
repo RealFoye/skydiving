@@ -34,6 +34,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var openHotkey: Hotkey?
     /// The menu-bar icon and shortcut share the same centred window.
     var commandPanel: NSPanel?
+    var questionPanel: NSPanel?
     var floatingBar: NSPanel?
     var lanePanel: NSPanel?
     var searchPanel: NSPanel?
@@ -105,6 +106,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         state.shortcutsChanged = { [weak self] in self?.registerShortcuts() }
         state.barChanged = { [weak self] in self?.refreshBar(); self?.positionCaption() }
         state.captionChanged = { [weak self] in self?.refreshCaption() }
+        state.questionChanged = { [weak self] in self?.refreshQuestion() }
         state.presentSearch = { [weak self] in self?.showSearchPanel() }
         state.presentLanes = { [weak self] in self?.showLanePanel() }
         state.laneActivityChanged = { [weak self] in
@@ -160,6 +162,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func openCommandBox() {
+        if state.question != nil { refreshQuestion(reveal: true); return }
         if state.searchBoard != nil { showSearchPanel(); return }
         if state.laneBoard != nil { showLanePanel(); return }
         guard state.onboarded else { show("onboarding"); return }
@@ -252,7 +255,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         state.cancelPlanLogin()
         state.cancelLocalAction()
         state.cancelDictation()
-        state.session?.close()
+        state.closeDesktopSession()
         state.brain.stop()  // only stops a brain this app started
     }
 
@@ -292,6 +295,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func statusMenu() -> NSMenu {
         let m = NSMenu()
         m.autoenablesItems = false
+        if let version = BrainLaunch.localRevision() {
+            let label = tr("Skydiving 本地版 \(version)", "Skydiving local \(version)")
+            m.addItem(withTitle: label, action: nil, keyEquivalent: "").isEnabled = false
+            m.addItem(.separator())
+        }
         if let u = updates {
             let check = NSMenuItem(title: u.menuTitle, action: #selector(UpdateController.menuAction), keyEquivalent: "")
             check.target = u

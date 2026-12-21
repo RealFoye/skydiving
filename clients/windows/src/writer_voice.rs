@@ -2,12 +2,63 @@
 use super::*;
 use freefall_windows::speech::{self, Failure, Job, Notice, Stage, Trigger};
 use std::io::{Read, Write};
+use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{atomic::Ordering, mpsc};
 use windows::Win32::Media::Audio::*;
+use windows::Win32::System::SystemInformation::{IMAGE_FILE_MACHINE, IMAGE_FILE_MACHINE_ARM64};
+use windows::Win32::System::Threading::{GetCurrentProcess, IsWow64Process2};
 use windows::Win32::UI::Controls::{EM_REPLACESEL, EM_SETSEL};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+
+fn native_arm64() -> bool {
+    let (mut process, mut native) = (IMAGE_FILE_MACHINE::default(), IMAGE_FILE_MACHINE::default());
+    // SAFETY: pseudo-handle for this process and two separate live outputs.
+    let detected = unsafe { IsWow64Process2(GetCurrentProcess(), &mut process, Some(&mut native)) };
+    detected.is_ok() && native == IMAGE_FILE_MACHINE_ARM64
+}
+
+fn helper_path(app: &Path, arm64: bool, available: impl FnOnce(&Path) -> bool) -> PathBuf {
+    let arm = app.with_file_name("Speech-arm64.exe");
+    if arm64 && available(&arm) {
+        arm
+    } else {
+        app.with_file_name("Speech.exe")
+    }
+}
+
+fn start_speech(stream: bool) -> Result<std::process::Child, Failure> {
+    let app = std::env::current_exe().map_err(|_| Failure::Missing)?;
+    let program = helper_path(&app, native_arm64(), |path| {
+        const REPARSE_POINT: u32 = 0x400;
+        path.symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.file_attributes() & REPARSE_POINT == 0)
+    });
+    let spawn = |file: &Path| {
+        let mut command = Command::new(file);
+        if stream {
+            command.arg("--stream");
+        }
+        command
+            .creation_flags(0x08000000)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+    };
+    // Only retry a missing/incompatible optional executable before any audio
+    // has been submitted. Never run two decoders for the same stream.
+    let fallback = app.with_file_name("Speech.exe");
+    match spawn(&program) {
+        Ok(child) => Ok(child),
+        Err(e) if program != fallback && matches!(e.raw_os_error(), Some(2 | 193 | 216)) => {
+            spawn(&fallback).map_err(|_| Failure::Missing)
+        }
+        Err(_) => Err(Failure::Missing),
+    }
+}
 
 fn held(trigger: Trigger) -> bool {
     trigger.down(|key| unsafe { GetAsyncKeyState(key as i32) < 0 })
@@ -172,17 +223,7 @@ impl Drop for Decoder {
 
 impl Decoder {
     fn new(notices: &mpsc::Sender<Notice>) -> Result<Self, Failure> {
-        let program = std::env::current_exe()
-            .map_err(|_| Failure::Missing)?
-            .with_file_name("Speech.exe");
-        let mut child = Command::new(program)
-            .arg("--stream")
-            .creation_flags(0x08000000)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| Failure::Missing)?;
+        let mut child = start_speech(true)?;
         let mut stdin = child.stdin.take().ok_or(Failure::Decode)?;
         let stdout = child.stdout.take().ok_or(Failure::Decode)?;
         let (input, audio) = mpsc::channel::<Vec<u8>>();
@@ -252,16 +293,7 @@ impl Decoder {
 
 // Two anonymous pipes. No model service, console, temporary WAV or command-line content.
 pub(super) fn decode(pcm: Vec<u8>, cancel: &AtomicBool) -> Result<String, Failure> {
-    let program = std::env::current_exe()
-        .map_err(|_| Failure::Missing)?
-        .with_file_name("Speech.exe");
-    let mut child = Command::new(program)
-        .creation_flags(0x08000000)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| Failure::Missing)?;
+    let mut child = start_speech(false)?;
     let mut input = child.stdin.take().unwrap();
     let output = child.stdout.take().unwrap();
     let (tx, rx) = mpsc::channel();
@@ -314,16 +346,31 @@ pub(super) fn line(stage: Stage) -> &'static str {
         Stage::Review => tr("即将执行 · Esc 取消", "Sending · Esc cancels"),
     }
 }
+
+pub(super) fn reply_line(automatic: bool) -> &'static str {
+    if automatic {
+        tr("即将回答 · Esc 取消", "Replying · Esc cancels")
+    } else {
+        tr("需手动核对", "Check reply first")
+    }
+}
 impl Window {
-    pub(super) fn begin_voice(&mut self, trigger: Trigger) {
+    // Keep admission separate from opening a device, including for offline
+    // tests of a held hotkey while a task needs a reply.
+    pub(super) fn prepare_voice(&mut self, pressed: impl FnOnce() -> bool) -> bool {
         if self.scope.open
             || self.desktop.parallel()
             || self.recording
-            || self.settings
+            || (self.settings && !self.folded)
             || self.voice.is_some()
-            || !held(trigger)
+            || !pressed()
         {
-            return;
+            return false;
+        }
+        // A folded settings page used to disable the visible microphone.
+        // Leave the hidden form intact. Never submit keys from that form.
+        if self.settings {
+            self.page(false);
         }
         if self.editor.busy() {
             self.stop();
@@ -334,14 +381,23 @@ impl Window {
                 "请等待原任务停止后，再按住说话。",
                 "Wait for the old task to stop before dictating.",
             ));
-            return;
+            return false;
         }
         if self.steer_voice.is_some() && (self.folded || unsafe { GetForegroundWindow() } != self.h) {
             self.steer_voice = None;
             self.end_desktop();
-            return;
+            return false;
         }
         if self.desktop.busy() && self.steer_voice.is_none() {
+            // A global hotkey still fires with the Talk button hidden.
+            // The pending reply belongs only to its own task and ticket.
+            if !self.desktop.interrupt_for_voice() {
+                self.status(tr(
+                    "请在答框输入或用「按住回答」。快捷键不会代你回答。",
+                    "Type or use Hold to reply. The shortcut cannot answer a question.",
+                ));
+                return false;
+            }
             self.end_desktop();
             let earlier = text(self.child(HELP));
             set(
@@ -356,6 +412,24 @@ impl Window {
                 ),
             );
         }
+        true
+    }
+
+    pub(super) fn begin_voice(&mut self, trigger: Trigger) {
+        if !self.prepare_voice(|| held(trigger)) {
+            return;
+        }
+        self.start_voice(trigger);
+    }
+
+    /// Called only on a fresh mouse press on the question's own button.
+    pub(super) fn begin_reply_voice(&mut self) {
+        if held(Trigger::Button) && self.prepare_reply_voice() {
+            self.start_voice(Trigger::Button);
+        }
+    }
+
+    fn start_voice(&mut self, trigger: Trigger) {
         self.clear_mark();
         self.voice = Job::start(text(self.speech_field()), move |cancel, tx| {
             let stream = Decoder::new(tx)?;
@@ -371,7 +445,7 @@ impl Window {
             self.finish_voice(Err(Failure::Device));
             return;
         }
-        self.caption.begin();
+        self.caption.begin_for(self.reply_voice.is_some());
         unsafe {
             let _ = SetTimer(Some(self.h), 2, 16, None);
         }
@@ -381,7 +455,7 @@ impl Window {
     }
 
     fn speech_field(&self) -> HWND {
-        self.child(if self.steer_voice.is_some() {
+        self.child(if self.steer_voice.is_some() || self.reply_voice.is_some() {
             desk::steer::DELTA
         } else {
             REQUEST
@@ -401,12 +475,16 @@ impl Window {
             return;
         }
         if id == caption::CANCEL {
-            self.cancel_current();
+            if self.reply_voice.is_some() {
+                self.finish_voice(Err(Failure::Cancelled));
+            } else {
+                self.cancel_current();
+            }
         } else if id == caption::EDIT {
             if let Some(words) = self.voice.as_mut().and_then(Job::accept) {
-                let steering = self.steer_voice.is_some();
+                let in_task = self.steer_voice.is_some() || self.reply_voice.is_some();
                 self.finish_voice(Ok(words));
-                if !steering {
+                if !in_task {
                     self.fold(false);
                 }
             }
@@ -416,6 +494,16 @@ impl Window {
     pub(super) fn collect_voice(&mut self) {
         if self.voice.is_none() {
             return;
+        }
+        if self.reply_voice.is_some() {
+            if !self.reply_live() {
+                self.finish_voice(Err(Failure::Changed));
+                return;
+            }
+            if let Some((action, ticket)) = self.caption.reply_interrupt() {
+                self.caption_action(action, ticket);
+                return;
+            }
         }
         // A correction belongs only to this foreground review. Check before
         // placing the topmost window and before consuming a queued partial.
@@ -430,10 +518,18 @@ impl Window {
             (IsWindowVisible(self.h).as_bool() || IsWindowVisible(self.float.handle()).as_bool())
                 && GetAsyncKeyState(VK_ESCAPE.0 as i32) < 0
         } {
-            self.cancel_current();
+            self.reply_escape(true);
             return;
         }
         self.attach_caption();
+        if self.reply_voice.is_some()
+            && self
+                .caption
+                .reply_elapsed(None)
+                .is_some_and(|time| time < speech::PREVIEW)
+        {
+            return;
+        }
         if let Some(note) = self.voice.as_mut().and_then(Job::poll) {
             match note {
                 Notice::Stage(stage) => {
@@ -443,42 +539,77 @@ impl Window {
                 }
                 Notice::Partial(words) => self.caption.update(Stage::Listening, Some(words)),
                 Notice::Review(words) => {
-                    self.status(line(Stage::Review));
-                    self.caption.update(Stage::Review, Some(words));
+                    if self.reply_voice.is_some() {
+                        let automatic = self.can_preview_answer(&words);
+                        self.status(reply_line(automatic));
+                        self.caption.review_reply(words, automatic);
+                    } else {
+                        self.status(line(Stage::Review));
+                        self.caption.update(Stage::Review, Some(words));
+                    }
                     self.update_float();
                 }
-                Notice::Done(r) => {
-                    // The user's rule: the recognized request runs at once,
-                    // through the same checks as its button. Esc cancels
-                    // during the short preview; corrections are not run here.
-                    if self.finish_voice(r) {
-                        self.run_dictation();
-                    }
-                }
+                Notice::Done(r) => self.complete_dictation(r),
             }
         }
     }
 
     /// Act on a dictated request as if its button were pressed: the desktop
     /// task on the desktop page, a draft on the writing page.
-    fn run_dictation(&mut self) {
+    pub(super) fn complete_dictation(&mut self, result: Result<String, Failure>) {
+        self.complete_dictation_with(result, Self::action);
+    }
+
+    pub(super) fn complete_dictation_with(
+        &mut self,
+        result: Result<String, Failure>,
+        dispatch: impl FnOnce(&mut Self, usize),
+    ) {
+        if self.reply_voice.is_some() {
+            self.finish_spoken_reply(result, true);
+            return;
+        }
+        // Esc during the short preview and corrections must never run a task.
+        if !self.finish_voice(result) {
+            return;
+        }
         self.float_note = None;
-        self.action(if self.desktop.open { REVIEW } else { GENERATE });
+        let line = text(self.child(REQUEST));
+        let open = freefall_windows::desktop::route::spoken_window_request(&line);
+        if open && !self.desktop.open {
+            // change_panel swaps the writer and desktop input fields.
+            self.change_panel();
+            set(self.child(REQUEST), &line);
+        }
+        if open && self.folded {
+            // Launch review is owned by the foreground window. Never silently
+            // lose that review or send the request to the document writer.
+            self.fold(false);
+        }
+        dispatch(self, if self.desktop.open { REVIEW } else { GENERATE });
         if self.folded && !self.desktop.busy() && !self.editor.busy() {
             self.float_note = Some(tr("请打开查看", "Open for details"));
             self.refresh();
         }
     }
 
-    /// True when a request (not a correction) was placed in its field.
-    pub(super) fn finish_voice(&mut self, mut result: Result<String, Failure>) -> bool {
+    pub(super) fn close_voice(&mut self) -> Option<Job> {
         unsafe {
             let _ = KillTimer(Some(self.h), 2);
         }
         self.caption.clear();
+        self.voice.take()
+    }
+
+    /// True when a request (not a correction or reply) was placed in its field.
+    pub(super) fn finish_voice(&mut self, mut result: Result<String, Failure>) -> bool {
+        if self.reply_voice.is_some() {
+            self.finish_spoken_reply(result, false);
+            return false;
+        }
         let field = self.speech_field();
         let ticket = self.steer_voice.take();
-        if let Some(job) = self.voice.take() {
+        if let Some(job) = self.close_voice() {
             if result.is_ok() && job.original != text(field) {
                 result = Err(Failure::Changed);
             }
@@ -539,10 +670,14 @@ impl Window {
                 };
                 (
                     msg,
-                    if f == Failure::Cancelled {
-                        tr("已取消", "Cancelled")
-                    } else {
-                        tr("请打开查看", "Open for details")
+                    match f {
+                        Failure::Cancelled => tr("已取消", "Cancelled"),
+                        Failure::Device => tr("麦克风不可用", "Mic unavailable"),
+                        Failure::Missing => tr("缺少语音组件", "Missing speech files"),
+                        Failure::Nothing => tr("没听清，请按住说话", "Hold and speak"),
+                        Failure::Timeout => tr("识别超时", "Speech timeout"),
+                        Failure::Decode => tr("语音识别失败", "Speech failed"),
+                        Failure::Changed => tr("输入已修改", "Input changed"),
                     },
                 )
             }
@@ -553,5 +688,37 @@ impl Window {
         self.status(msg);
         self.refresh();
         placed
+    }
+}
+
+#[cfg(test)]
+mod helper_tests {
+    use super::*;
+
+    #[test]
+    fn prefer_only_the_native_sibling_and_keep_existing_installations_working() {
+        let app = Path::new(r"local build\Skydiving.exe");
+        let ordinary = app.with_file_name("Speech.exe");
+        let arm = app.with_file_name("Speech-arm64.exe");
+        assert_eq!(helper_path(app, false, |_| panic!("unexpected ARM probe")), ordinary);
+        assert_eq!(helper_path(app, true, |_| false), ordinary);
+        assert_eq!(helper_path(app, true, |p| p == arm), arm);
+    }
+
+    #[test]
+    fn report_native_architecture_for_offline_build_checks() {
+        let native = native_arm64();
+        if cfg!(target_arch = "aarch64") {
+            assert!(native);
+        }
+        let selected = helper_path(Path::new("Skydiving.exe"), native, |_| true);
+        assert_eq!(
+            selected,
+            Path::new(if native { "Speech-arm64.exe" } else { "Speech.exe" })
+        );
+        println!(
+            "Speech helper on this host with both variants installed: {}",
+            selected.display()
+        );
     }
 }

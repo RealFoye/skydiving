@@ -110,6 +110,48 @@ def test_controls_are_observations_not_pixels():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("pictures,steer", [(True, False), (False, False), (False, True)])
+def test_windows_question_waits_for_new_controls_without_broadening_permissions(pictures, steer, monkeypatch):
+    as_brain_host(monkeypatch, "windows")
+
+    async def run():
+        pipe = Pipe()
+        model = FakeProvider(script=['say "输入哪一个词？"\npress #1', 'type #1 "example"\ndone "filled"'])
+        model.supports_images = True
+        job = asyncio.create_task(run_session(lambda: model, pictures, pipes=pipe))
+        try:
+            capabilities = ["ax.elements"] + (["task.steer"] if steer else []) + ["task.questions"]
+            pipe.put("session.create", dict(CREATE, capabilities=capabilities))
+            pipe.sid = (await pipe.next("session.created"))["session"]
+            if pictures:
+                pipe.inbox.put_nowait(HEADER.pack(1, 0.1, 1) + jpeg())
+            pipe.put("ax.elements", TABLE)
+            pipe.put("input.text.append", {"text": "在空白框填入关键词"})
+            q = await pipe.next("task.question")
+            assert q["prompt"] == "输入哪一个词？" and len(model.calls) == 1
+            pipe.put("task.answer", dict(task_id=q["task_id"], question_id=q["question_id"], answer="example"))
+            if pictures:
+                pipe.inbox.put_nowait(HEADER.pack(1, 0.2, 2) + jpeg())
+            await asyncio.sleep(.04)
+            assert len(model.calls) == 1
+            pipe.put("ax.elements", dict(TABLE, frame_seq=2, table="v2", elements=[dict(FIELD, title="New field")]))
+            for expected in ['type #1 "example"', 'done "filled"']:
+                cmd, = (await pipe.next("computer.commands"))["cmds"]
+                assert cmd["line"] == expected and cmd["frame_seq"] == 2
+                if expected.startswith("type"):
+                    assert cmd["element"] == {"n": 1, "table": "v2"}
+                pipe.put("computer.command.results", {"results": [{"cmd_id": cmd["cmd_id"], "ok": True, "at": 0.5}]})
+            while (update := await pipe.next("task.updated"))["state"] == "active":
+                pass
+            assert update["state"] == "done" and str(update["task_id"]) == q["task_id"]
+            assert len(model.calls) == 2 and bool(model.calls[1]["images"]) == pictures
+            assert "New field" in model.calls[1]["messages"][-1].content
+        finally:
+            pipe.inbox.put_nowait(None)
+            await job
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("pictures", [False, True])
 def test_bound_request_runs_on_shared_session_and_has_no_phantom_image(pictures, monkeypatch):
     as_brain_host(monkeypatch, "windows")

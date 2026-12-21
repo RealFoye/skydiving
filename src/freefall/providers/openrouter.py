@@ -19,10 +19,17 @@ class OpenRouterProvider(OpenAICompatibleProvider):
         h["x-title"] = "Skydiving"
         return h
 
-    def payload(self, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
+    def payload(
+        self,
+        messages: list[Message],
+        images: Sequence[Frame],
+        max_tokens: int,
+        *,
+        thinking: str | None = None,
+    ) -> dict:
         p = super().payload(messages, images, max_tokens)
-        # Keep latency low: no reasoning tokens unless the model requires them.
-        p["reasoning"] = {"enabled": False}
+        # Keep latency low for routine turns; enable low effort only on harder turns.
+        p["reasoning"] = {"effort": "low"} if thinking == "low" else {"enabled": False}
         p["usage"] = {"include": True}
         return p
 

@@ -97,6 +97,7 @@ final class FakeSink: PCMSink {
         var cfg = SessionConfig()
         cfg.mode = .guide
         let s = ClientSession(config: cfg)
+        s.confirmContextProvider = { ConfirmContext(frontmostApp: "Fixture") }
         s.latest = m
         var done: [(String, ExecOutcome)] = []
         var marks: [GuideMark] = []
@@ -214,6 +215,7 @@ final class FakeSink: PCMSink {
 
     @MainActor @Test func liveSessionsDoNotDoubleSpeak() throws {
         let s = ClientSession(config: SessionConfig())
+        s.captureStarter = {}
         let fake = FakeSpeech()
         s.speaker = fake
         s.handle(Envelope(type: EventType.liveState, ts: 0, data: ["on": true, "provider": "fake:x"]))

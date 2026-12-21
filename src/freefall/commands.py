@@ -1,6 +1,7 @@
 """Line-command grammar, incremental parser and validation.
 
-One command per line; a line is executed as soon as its newline arrives.
+One command per line. Native drawing clients can group adjacent strokes
+before execution. Other commands normally stream as each newline arrives.
 
     move X Y            click X Y [left|right|middle] [xN]     double X Y
     drag X1 Y1 X2 Y2 [X3 Y3 ...]  (more points: one gesture along the polyline)
@@ -35,11 +36,12 @@ not start with a verb are ignored (kept in `LineParser.prose`).
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, field
 from typing import Any, Union
 
-from . import draw
+from . import draw, pen_geometry, pen_script
 from .act.keys import MODIFIERS, normalize_key, parse_combo
 
 # Every drawing verb (draw.py); the `ink ` prefix takes any of them.
@@ -63,6 +65,7 @@ VERBS = {
     "point",
     "focus",
     "open",
+    "tile",
     "ink",
     "copy",
 } | INK_VERBS
@@ -85,7 +88,9 @@ VERB_ALIASES = {
 # Element commands (internal verbs; the wire line is `press #N`, `type #N "..."`,
 # `focus #N`). They act on an accessibility element by its id in the table.
 ELEMENT_VERBS = {"el_press", "el_type", "el_focus"}
-MUTATING = {"click", "double", "drag", "type", "press", "hold", "scroll", "open", "copy"} | ELEMENT_VERBS
+MUTATING = {"click", "double", "drag", "type", "press", "hold", "scroll", "open", "tile", "copy"} | ELEMENT_VERBS
+TILE_POSITIONS = {"left", "right", "top", "bottom", "max", "center"}
+TILE_ALIASES = {"maximize": "max", "full": "max", "fullscreen": "max"}
 # A drag line may carry a whole pen stroke; a turn may draw a whole figure.
 MAX_DRAG_POINTS = 200
 MAX_PEN_PATHS = 40
@@ -505,6 +510,35 @@ def parse_line(
             return bad("copy region starts outside screenshot")
         return Command("copy", {"x": v[0], "y": v[1], "w": v[2], "h": v[3]}, raw, index)
 
+    if verb == "tile":
+        pos_aliases = TILE_POSITIONS | set(TILE_ALIASES)
+        if rest and rest[0] in "\"'":
+            q = rest[0]
+            i = 1
+            while i < len(rest):
+                if rest[i] == "\\":
+                    i += 2
+                    continue
+                if rest[i] == q:
+                    break
+                i += 1
+            if i >= len(rest) or rest[i] != q:
+                return bad("unterminated quoted string")
+            target = _unquote(rest[: i + 1])
+            tail = rest[i + 1 :].strip().lower()
+            pos = TILE_ALIASES.get(tail, tail)
+            if not (target.strip() and len(target) <= MAX_OPEN_CHARS and target.isprintable()):
+                return bad(f"tile needs an app name (1-{MAX_OPEN_CHARS} printable chars)")
+            if pos not in TILE_POSITIONS:
+                return bad('tile "App" needs left|right|top|bottom|max|center')
+            return Command("tile", {"target": target, "position": pos}, f"tile {quote(target)} {pos}", index)
+        if len(tokens) == 1 and tokens[0].lower() in pos_aliases:
+            pos = TILE_ALIASES.get(tokens[0].lower(), tokens[0].lower())
+            return Command("tile", {"position": pos}, f"tile {pos}", index)
+        if verb_word[0].isupper():
+            return None
+        return bad('tile needs left|right|top|bottom|max|center or tile "App" <position>')
+
     if verb == "press":
         if not tokens:
             return bad("press needs KEY[+KEY]")
@@ -599,6 +633,8 @@ def format_command(cmd: Command) -> str:
         return f"scroll {a['x']} {a['y']} {a['dx']} {a['dy']}"
     if cmd.verb in RECT_VERBS:
         return f"{cmd.verb} {a['x']} {a['y']} {a['w']} {a['h']}"
+    if cmd.verb == "tile":
+        return f"tile {quote(a['target'])} {a['position']}" if a.get("target") else f"tile {a['position']}"
     if cmd.verb == "point_at":
         return f"point {a['x']} {a['y']}" + (f" {quote(a['label'])}" if a.get("label") else "")
     if cmd.verb == "circle":
@@ -655,7 +691,17 @@ class LineParser:
     # The client draws a whole polyline from one `drag` line (capability
     # `drag.path`). Without it, a penpath becomes one straight drag per segment.
     path_drag: bool = True
+    stroke_midpoint: bool = False
     _paths: int = 0
+    batch_pen: bool = False
+    join_edges: bool = True
+    round_outlines: bool = True
+    _batch: list[Command] = field(default_factory=list, init=False)
+    _held_moves: list[Command] = field(default_factory=list, init=False)
+    _discard_tail: bool = field(default=False, init=False)
+    _in_script: bool = field(default=False, init=False)
+    _script_lines: list[str] = field(default_factory=list, init=False)
+    _script_chars: int = field(default=0, init=False)
 
     def __post_init__(self) -> None:
         if self.space not in COORDINATE_SPACES:
@@ -670,12 +716,165 @@ class LineParser:
         out: list[Parsed] = []
         while "\n" in self.buffer:
             line, self.buffer = self.buffer.split("\n", 1)
-            out.extend(self._line(line))
+            out.extend(self._accept(line))
         return out
 
     def flush(self) -> list[Parsed]:
         line, self.buffer = self.buffer, ""
-        return self._line(line) if line.strip() else []
+        out = self._accept(line) if line.strip() else []
+        return out + self._finish_batch()
+
+    def _bad_batch(self, reason: str) -> list[Parsed]:
+        # A stream ending mid-gesture must not post a mouse-down, run the
+        # prefix of the drawing, or forward a stale "done" from its tail.
+        self._batch.clear()
+        self._held_moves.clear()
+        self._in_script = False
+        self._script_lines.clear()
+        self._script_chars = 0
+        self._discard_tail = True
+        return [Rejected("drawing batch", reason + ". Replan with complete penpath lines.", self.count)]
+
+    def _finish_batch(self) -> list[Parsed]:
+        if self._in_script:
+            return self._bad_batch("unterminated penscript")
+        if self._held_moves:
+            return self._bad_batch("incomplete mouse stroke")
+        batch, self._batch = self._batch, []
+        out: list[Parsed] = []
+        i = 0
+        while i < len(batch):
+            first = batch[i]
+            i += 1
+            edge = self._edge(first)
+            if edge is None:
+                out.append(first)
+                continue
+            points = list(edge)
+            # Never bridge gaps, cross a pen lift at a closed loop, or turn
+            # a single UI drag (e.g. a shape tool's bounding box) into ink.
+            while i < len(batch) and points[-1] != points[0]:
+                nxt = self._edge(batch[i])
+                if not nxt or nxt[0] != points[-1]:
+                    break
+                if len(points) >= MAX_DRAG_POINTS:
+                    return self._bad_batch("too many connected vertices")
+                points.append(nxt[1])
+                i += 1
+            if len(points) == 2:
+                out.append(first)
+                continue
+            box = pen_geometry.ellipse_box(points) if self.round_outlines else None
+            line = ("penellipse " + " ".join(map(str, box)) if box else
+                    "penpath " + " ".join(f"{x} {y}" for x, y in points))
+            stroke, = self._stroke(line)
+            if isinstance(stroke, Rejected):
+                return self._bad_batch(stroke.reason)
+            out.append(stroke)
+        return out
+
+    @staticmethod
+    def _edge(cmd: Command) -> tuple[pen_geometry.Point, pen_geometry.Point] | None:
+        if cmd.verb != "drag" or cmd.pen_path or cmd.args.get("points"):
+            return None
+        # The original grid positions must match, not just rounded pixels.
+        original = parse_line(cmd.source) if cmd.source else cmd
+        if not isinstance(original, Command):
+            return None
+        a = original.args
+        start, end = (a["x1"], a["y1"]), (a["x2"], a["y2"])
+        return (start, end) if start != end else None
+
+    def _accept(self, line: str) -> list[Parsed]:
+        if self._discard_tail:
+            return []
+        can_batch = self.batch_pen and self.native_pen and self.path_drag and self.stroke_midpoint
+        stripped = line.strip()
+        marker = stripped.strip("`").strip().lower()
+        if self._in_script:
+            if marker in {"endscript", "end_penscript"}:
+                self._in_script = False
+                script_lines, self._script_lines, self._script_chars = self._script_lines, [], 0
+                body = "\n".join(s for s in script_lines if not s.strip().startswith("```"))
+                w = GRID + 1 if self.space == NORM1000 else (self.width or 0)
+                h = GRID + 1 if self.space == NORM1000 else (self.height or 0)
+                try:
+                    strokes = pen_script.evaluate_pen_script(
+                        body,
+                        width=w,
+                        height=h,
+                        max_strokes=max(1, MAX_PEN_PATHS - self._paths),
+                        max_points=MAX_DRAG_POINTS,
+                    )
+                except pen_script.PenScriptError as exc:
+                    return self._bad_batch(str(exc))
+                for pts in strokes:
+                    parsed_stroke = self._stroke("penpath " + " ".join(f"{x} {y}" for x, y in pts))
+                    if not parsed_stroke or isinstance(parsed_stroke[0], Rejected):
+                        reason = parsed_stroke[0].reason if parsed_stroke else "invalid penscript stroke"
+                        return self._bad_batch(reason)
+                    self._batch.extend(parsed_stroke)
+                return self._finish_batch()
+            self._script_chars += len(line) + 1
+            if self._script_chars > pen_script.MAX_SOURCE_CHARS:
+                return self._bad_batch("penscript too long")
+            self._script_lines.append(line)
+            return []
+        if can_batch and marker in {"penscript", "begin_penscript"}:
+            if self._held_moves:
+                return self._bad_batch("unexpected penscript inside a mouse stroke")
+            self._in_script = True
+            self._script_lines.clear()
+            self._script_chars = 0
+            return []
+        parsed = self._line(line)
+        if not can_batch:
+            return parsed
+        if not parsed:
+            if self._held_moves and line.strip():
+                return self._bad_batch("unexpected line inside a mouse stroke")
+            return []
+        cmd, = parsed
+        if isinstance(cmd, Rejected):
+            if self._batch or self._held_moves or line.lstrip().startswith(("penpath", "penellipse", "penbezier", "drag ")):
+                return self._bad_batch(cmd.reason)
+            return parsed
+        mouse = cmd.verb in ("hold", "release") and cmd.args["key"] == "mouse"
+        if self._held_moves:
+            if cmd.verb == "move" and len(self._held_moves) < MAX_DRAG_POINTS:
+                self._held_moves.append(cmd)
+                return []
+            if not (mouse and cmd.verb == "release" and cmd.args["button"] == "left"):
+                return self._bad_batch("expected points and release mouse")
+            # Use the original coordinate space. _stroke validates the entire
+            # path, applies the common limits, and maps the grid exactly once.
+            vertices: list[str] = []
+            for move in self._held_moves:
+                fields = re.split(r"[\s,]+", move.as_written)
+                point = _nums(fields[1:], 2)
+                if len(fields) != 3 or not point:
+                    return self._bad_batch("invalid mouse vertex")
+                vertices.extend(map(str, point))
+            stroke, = self._stroke("penpath " + " ".join(vertices))
+            if isinstance(stroke, Rejected):
+                return self._bad_batch(stroke.reason)
+            self._held_moves.clear()
+            self._batch.append(stroke)
+            return []
+        if mouse:
+            if (cmd.verb != "hold" or cmd.args["button"] != "left"
+                    or not self._batch or self._batch[-1].verb != "move"):
+                return self._bad_batch("expected a fresh stroke start and left mouse button")
+            self._held_moves.append(self._batch.pop())
+            return []
+        if cmd.verb == "move" or cmd.pen_path or (self.join_edges and self._edge(cmd)):
+            self._batch.append(cmd)
+            return []
+        # A tool action, question or completion is a boundary, never part
+        # of a pen gesture. Each emitted stroke still goes through the gate.
+        self.join_edges = False  # tool, modifier or context change: wait for a new observation
+        pending = self._finish_batch()
+        return pending if self._discard_tail else pending + parsed
 
     def _stroke(self, line: str) -> list[Parsed]:
         # Planner shorthand for one pen stroke: a single `drag` along the
@@ -686,24 +885,60 @@ class LineParser:
                 or not all(re.fullmatch(r"[0-9]{1,5}", n) for n in coords)):
             return [Rejected(line, f"penpath requires 2-{MAX_DRAG_POINTS} points, up to {MAX_PEN_PATHS} paths a turn",
                              self.count)]
-        points = list(zip(coords[::2], coords[1::2]))
+        points = [(int(x), int(y)) for x, y in zip(coords[::2], coords[1::2])]
         limits = (GRID + 1, GRID + 1) if self.space == NORM1000 else (self.width, self.height)
-        if not all(size and int(n) < size for point in points for n, size in zip(point, limits)):
+        if not all(size and n < size for point in points for n, size in zip(point, limits)):
             return [Rejected(line, "penpath outside frame", self.count)]
+        verb = line.split(maxsplit=1)[0]
+        if verb == "penbezier":
+            if len(coords) != 8:
+                return [Rejected(line, "penbezier needs start, two handles and end", self.count)]
+            points = pen_geometry.cubic(points, MAX_DRAG_POINTS)
+            if len(points) < 3:
+                return [Rejected(line, "empty or too short penbezier", self.count)]
+        elif verb == "penellipse":
+            if len(coords) != 4:
+                return [Rejected(line, "penellipse needs two opposite corners", self.count)]
+            left, top, right, bottom = map(int, coords)
+            if right - left < 2 or bottom - top < 2:
+                return [Rejected(line, "penellipse needs a nonempty box from top left to bottom right", self.count)]
+            # Work in the model's coordinate space. Every point stays inside
+            # the validated box and follows the same conversion as penpath.
+            points = []
+            count = min(128, max(24, math.ceil(math.pi * max(right - left, bottom - top) / 7)))
+            for i in range(count):
+                angle = math.tau * i / count
+                p = (round((left + right + (right - left) * math.cos(angle)) / 2),
+                     round((top + bottom + (bottom - top) * math.sin(angle)) / 2))
+                if not points or p != points[-1]:
+                    points.append(p)
+            if points[-1] != points[0]:
+                points.append(points[0])
+        elif self.stroke_midpoint and self.path_drag and len(points) == 2:
+            # A normal two-point drag must never inherit drawing consent.
+            # Add the midpoint only for a validated, explicit penpath, before
+            # the safety check so the confirmed and executed lines agree.
+            x1, y1, x2, y2 = map(int, coords)
+            points.insert(1, ((x1 + x2) // 2, (y1 + y2) // 2))
         self._paths += 1
         if self.path_drag:
             parts = ["drag " + " ".join(f"{x} {y}" for x, y in points)]
         else:
             parts = [f"drag {a[0]} {a[1]} {b[0]} {b[1]}" for a, b in zip(points, points[1:])]
-        commands = [command for part in parts for command in self._line(part)]
-        if not commands or not all(isinstance(c, Command) and c.verb == "drag" for c in commands):
+        commands: list[Command] = []
+        for part in parts:
+            for cmd in self._line(part):
+                if not isinstance(cmd, Command) or cmd.verb != "drag":
+                    return [Rejected(line, "invalid penpath", self.count)]
+                commands.append(cmd)
+        if not commands:
             return [Rejected(line, "invalid penpath", self.count)]
         first = commands[0].args
         path = (tuple(first["points"]) if first.get("points")
                 else ((first["x1"], first["y1"]), *((c.args["x2"], c.args["y2"]) for c in commands)))
         for cmd in commands:
             cmd.pen_path = path
-        return commands
+        return list(commands)
 
     def _line(self, line: str) -> list[Parsed]:
         stripped = line.strip()
@@ -714,7 +949,7 @@ class LineParser:
             if not rest or re.fullmatch(r"[A-Za-z0-9_-]+", rest) and rest.lower() not in VERBS:
                 return []
             line = rest
-        if self.native_pen and line.strip().startswith("penpath "):
+        if self.native_pen and re.match(r"^\s*(penpath|penellipse|penbezier)(?:\s|$)", line):
             return self._stroke(line.strip())
         if self.space == NORM1000:
             # Validate on the grid (0..1000 inclusive), then convert.

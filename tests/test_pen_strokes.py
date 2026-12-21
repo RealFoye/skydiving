@@ -22,7 +22,7 @@ from freefall.server.pen import ink_visible
 from freefall.server.session import HEADER, Session
 from freefall.types import Frame
 from brain_host import as_brain_host
-from test_protocol_spec import FakeWS, client_says, jpeg
+from test_protocol_spec import FakeWS, client_says
 
 # A closed outline, two eyes, a snout and two nostrils.
 PIG_PATHS = (
@@ -139,14 +139,15 @@ def test_a_stroke_is_checked_once_for_app_and_screen_not_for_time_or_ink(monkeyp
 
 
 async def _draw(monkeypatch, scripts, *, ink=True, ink_after_click=False, approve=True, error_on=None,
-                full_authority=False,
+                full_authority=False, swift=False,
                 capabilities=("draw", "drag.path"), request="在无边记里用画笔画一只小猪"):
     """Run one drawing task against a fake client that inks each stroke it is sent."""
     as_brain_host(monkeypatch, "macos")
     ws = FakeWS()
     s = Session(Config(provider="offline-test", decider="fake", app_response_timeout_s=0.05), ws)
     await s.create(dict(mode="drive", drive_consent=True, modes=["drive"], platform="macos",
-                        capabilities=list(capabilities), full_authority=full_authority))
+                        capabilities=list(capabilities), full_authority=full_authority,
+                        **({"client": "Skydiving.app/0.1.0-alpha"} if swift else {})))
     s.state["frontmost_app"] = "Freeform"
     provider = FakeProvider(script=scripts)
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: provider)
@@ -220,7 +221,7 @@ def test_strokes_that_leave_no_ink_ask_the_planner_to_select_the_pen(monkeypatch
             monkeypatch, [PIG + '\ndone "画好了"', "click 30 30\n" + PIG + '\ndone "画好了"'],
             ink=False, ink_after_click=True, full_authority=True)
         assert len(provider.calls) == 2  # the first done is not taken: nothing changed on the canvas
-        assert "no drawing tool was active" in provider.calls[1]["messages"][1].content
+        assert "no drawing tool was active" in provider.calls[1]["messages"][-1].content
         assert lines.count(drag_line(PIG_PATHS[0])) == 2
         assert state == "done"
     asyncio.run(run())
@@ -231,7 +232,7 @@ def test_a_refused_stroke_goes_back_to_the_planner_instead_of_ending_the_drawing
         provider, lines, _, state, failures = await _draw(
             monkeypatch, [PIG + '\ndone "画好了"', PIG + '\ndone "画好了"'], error_on=1, full_authority=True)
         assert len(provider.calls) == 2
-        assert "did not run (stale_target)" in provider.calls[1]["messages"][1].content
+        assert "did not run (stale_target)" in provider.calls[1]["messages"][-1].content
         assert "drawing_interrupted" not in failures
         assert state == "done"
     asyncio.run(run())
@@ -242,7 +243,7 @@ def test_a_progress_report_continues_the_drawing_and_a_question_hands_back(monke
         provider, lines, _, state, _ = await _draw(
             monkeypatch, ["\n".join(PIG.splitlines()[:3]) + '\nsay "还没画完，先画了轮廓。"',
                           "\n".join(PIG.splitlines()[3:]) + '\ndone "画好了"'], full_authority=True)
-        assert len(provider.calls) == 2 and "pen strokes so far" in provider.calls[1]["messages"][1].content
+        assert len(provider.calls) == 2 and "pen strokes so far" in provider.calls[1]["messages"][-1].content
         assert len(lines) == len(PIG_PATHS) and state == "done"
         provider, _, _, state, _ = await _draw(
             monkeypatch, [PIG.splitlines()[0] + '\nsay "还没画完，要继续吗？"'], full_authority=True)
@@ -258,3 +259,157 @@ def test_an_old_client_draws_each_segment_as_a_straight_drag(monkeypatch):
         assert lines == [f"drag {a[0]} {a[1]} {b[0]} {b[1]}" for a, b in zip(path, path[1:])]
         assert state == "done"
     asyncio.run(run())
+
+
+def legacy_pen(path):
+    first, *rest = path
+    return "\n".join([f"move {first[0]} {first[1]}", "hold mouse",
+                      *(f"move {x} {y}" for x, y in rest), "release mouse"])
+
+
+RAW_PIG = "\n".join(legacy_pen(path) for path in PIG_PATHS)
+
+
+@pytest.mark.parametrize("full", [False, True])
+def test_swift_app_plans_all_six_pig_strokes_together_and_then_reviews(monkeypatch, full):
+    model, lines, asked, state, failures = asyncio.run(_draw(
+        monkeypatch, [RAW_PIG, 'done "猪画好了"'], swift=True, full_authority=full))
+    assert len(lines) == 6 and all(line.startswith("drag ") for line in lines)
+    for line, path in zip(lines, PIG_PATHS, strict=True):
+        coords = [int(x) for x in line.split()[1:]]
+        actual = list(zip(coords[::2], coords[1::2]))
+        assert actual == (list(path) if len(path) > 2 else [path[0], (path[0][0], 109), path[-1]])
+    assert state == "done" and not failures and len(asked) == (0 if full else 1)
+    assert len(model.calls) == 2
+    prompt = model.calls[0]["messages"][0].content
+    assert "penpath X1" in prompt and "ONE turn" in prompt
+    assert "hold mouse [" not in prompt and "one stroke per line" in prompt
+
+
+def test_denied_mac_batch_never_posts_a_vertex(monkeypatch):
+    _, lines, asked, state, _ = asyncio.run(_draw(monkeypatch, [RAW_PIG], swift=True, approve=False))
+    assert not lines and len(asked) == 1 and state == "stopped"
+
+
+def batch_parser(**kwargs):
+    return LineParser(width=800, height=600, native_pen=True, stroke_midpoint=True, batch_pen=True, **kwargs)
+
+
+@pytest.mark.parametrize("space", ["pixels", "norm1000"])
+def test_streaming_batches_preserve_vertices_and_do_not_post_partial_paths(space):
+    first = ((530, 420), (525, 390), (530, 360), (545, 337), (565, 322), (590, 316),
+             (615, 320), (637, 333), (653, 355), (662, 385))
+    second = ((550, 320), (570, 300), (600, 290), (640, 290), (680, 300), (710, 320),
+              (730, 350), (740, 390), (735, 430), (720, 460), (690, 480), (650, 490),
+              (610, 490), (570, 480), (540, 460), (525, 430))
+    raw = legacy_pen(first) + "\n" + legacy_pen(second) + "\n"
+    parser = batch_parser(space=space)
+    for token in raw:
+        assert parser.feed(token) == []
+    strokes = parser.flush()
+    assert len(strokes) == 2
+    for cmd, path in zip(strokes, (first, second), strict=True):
+        expected, = LineParser(width=800, height=600, native_pen=True, space=space).feed(
+            drag_line(path).replace("drag ", "penpath ") + "\n")
+        assert cmd.pen_path == expected.pen_path and cmd.raw == expected.raw
+
+
+@pytest.mark.parametrize("bad", [
+    "move 2 4\nhold mouse\nmove 10 10", "hold mouse\nmove 5 3\nrelease mouse",
+    "move 2 4\nhold mouse right\nmove 10 10\nrelease mouse",
+    "move 2 4\nhold mouse\nmove 10 10\nclick 5 6\nrelease mouse",
+    "move 2 4\nhold mouse\nmove 10 10 50 50\nrelease mouse",
+    "move 2 4\nhold mouse\nmove 900 60\nrelease mouse",
+    "move 2 4\nhold mouse\n" + "move 10 10\n" * MAX_DRAG_POINTS + "release mouse",
+    "penpath 1 1 40 40\n" * MAX_PEN_PATHS,
+])
+def test_malformed_batch_cannot_leak_earlier_strokes_or_done(bad):
+    p = batch_parser()
+    rejected, = p.feed('penpath 2 3 45 67\n' + bad + '\ndone "incorrect"\n') + p.flush()
+    assert isinstance(rejected, Rejected)
+
+
+def test_only_the_native_whole_stroke_mode_coalesces_mouse_input():
+    for p in [LineParser(), LineParser(native_pen=True), LineParser(batch_pen=True),
+              LineParser(native_pen=True, path_drag=False, stroke_midpoint=True, batch_pen=True)]:
+        assert [c.verb for c in p.feed("move 1 2\nhold mouse\nmove 5 6\nrelease mouse\n")] == [
+            "move", "hold", "move", "release"]
+    parser = batch_parser()
+    click, drag = parser.feed("click 3 4\ndrag 10 20 30 40\n")
+    assert click.verb == "click" and drag.verb == "drag" and not drag.pen_path
+
+
+# The successful edges of the two outlines from the 09:37 Freeform run.
+FACE_EDGES = ((470, 300), (500, 260), (560, 230), (650, 220), (730, 240), (780, 280),
+              (800, 350), (780, 420), (730, 460), (650, 480), (560, 470), (490, 440),
+              (455, 390), (450, 340), (470, 300))
+NOSE_EDGES = ((580, 360), (595, 345), (650, 345), (670, 360), (670, 385), (650, 400),
+              (595, 400), (580, 385), (580, 360))
+
+
+def edges(points):
+    return "".join(drag_line((a, b)) + "\n" for a, b in zip(points, points[1:]))
+
+
+@pytest.mark.parametrize("space", ["pixels", "norm1000"])
+def test_segmented_round_outlines_are_two_smooth_closed_strokes(space):
+    parser = LineParser(width=1000, height=650, native_pen=True, stroke_midpoint=True,
+                        batch_pen=True, space=space)
+    for char in edges(FACE_EDGES) + edges(NOSE_EDGES):
+        assert parser.feed(char) == []
+    face, nose = parser.flush()
+    for stroke, box in [(face, "450 220 800 480"), (nose, "580 345 670 400")]:
+        expected, = LineParser(width=1000, height=650, native_pen=True, space=space).feed("penellipse " + box + "\n")
+        assert stroke.raw == expected.raw and stroke.pen_path == expected.pen_path
+        assert 40 <= len(stroke.pen_path) <= MAX_DRAG_POINTS
+        assert stroke.pen_path[0] == stroke.pen_path[-1]
+
+
+@pytest.mark.parametrize("path", [
+    ((80, 95), (90, 35), (120, 80), (80, 95)),
+    ((5, 5), (40, 5), (40, 40), (5, 40), (5, 5)),
+    ((5, 5), (25, 5), (40, 5), (40, 20), (40, 40), (20, 40), (5, 40), (5, 20), (5, 5)),
+    NOSE_EDGES[:-1], NOSE_EDGES[:4] + ((620, 372),) + NOSE_EDGES[5:],
+])
+def test_joined_edges_preserve_corners_and_open_paths(path):
+    p = batch_parser()
+    cmd, = p.feed(edges(path)) + p.flush()
+    assert cmd.pen_path == path
+
+
+def test_segment_boundaries_and_invalid_tail_cannot_join_across_actions():
+    p = batch_parser()
+    cmds = p.feed("drag 1 1 2 2\nwait 50\ndrag 2 2 3 3\ndrag 3 3 7 7\n") + p.flush()
+    assert [c.verb for c in cmds] == ["drag", "wait", "drag", "drag"]
+    assert all(not c.pen_path for c in cmds)
+    p = batch_parser()
+    cmds = p.feed('drag 1 1 2 2\ndrag 2 2 3 3\ndrag 50 50 70 70\n') + p.flush()
+    assert len(cmds) == 2 and len(cmds[0].pen_path) == 3 and not cmds[1].pen_path
+    for bad in ["drag 2 2 900 100", "penbezier 1 2 3 4", "penbezier 1 2 800 20 20 10 30 50"]:
+        p = batch_parser()
+        rejected, = p.feed(edges(NOSE_EDGES) + bad + '\ndone "wrong"\n') + p.flush()
+        assert isinstance(rejected, Rejected)
+
+
+def test_bezier_uses_both_handles_and_stays_within_control_box():
+    p = batch_parser()
+    c, = p.feed("penbezier 10 100 10 20 110 20 110 100\n") + p.flush()
+    assert c.pen_path[0] == (10, 100) and c.pen_path[-1] == (110, 100)
+    assert 20 <= len(c.pen_path) <= MAX_DRAG_POINTS
+    assert (60, 40) in c.pen_path
+    assert all(10 <= x <= 110 and 40 <= y <= 100 for x, y in c.pen_path)
+
+
+def test_mac_planner_joins_edges_without_rounding_a_requested_octagon(monkeypatch):
+    outline = tuple((x - 535, y - 290) for x, y in NOSE_EDGES)
+    for task, rounded in [("在无边记画一只小猪", True), ("画一个八边形", False)]:
+        model, lines, asked, state, failures = asyncio.run(_draw(
+            monkeypatch, [edges(outline), 'done "画好了"'], swift=True, request=task))
+        assert state == "done" and not failures and len(asked) == 1
+        line, = lines
+        if rounded:
+            assert len(line.split()) > 80
+        else:
+            assert line == drag_line(outline)
+        prompt = model.calls[0]["messages"][0].content
+        assert "penbezier" in prompt and "\ndrag X1 Y1 X2 Y2\n" not in prompt

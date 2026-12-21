@@ -71,7 +71,7 @@ def test_visual_stall_guard_stops_oscillating_actions_when_screen_never_changes(
     assert result.turns == 3
     assert "3 consecutive acting turns" in (result.error or "")
     # Warned before the 3rd turn
-    assert "did not change after your last 2 acting turns" in provider.calls[2]["messages"][1].content
+    assert "did not change after your last 2 acting turns" in provider.calls[2]["messages"][-1].content
 
 
 def test_visual_stall_guard_resets_when_screen_changes(monkeypatch):

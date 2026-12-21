@@ -3,7 +3,7 @@
 //! silently switch planners or replay an operation after a lost receipt.
 use super::*;
 use freefall_client_core::{
-    lines::{self, Line},
+    lines::Line,
     protocol::{Mode as WireMode, WireCommand},
     session::window::{Guide, LaneTag, Update, WindowClient},
 };
@@ -18,6 +18,11 @@ use freefall_windows::{
 use windows::Win32::UI::WindowsAndMessaging::{GUITHREADINFO, GetGUIThreadInfo, GetWindowThreadProcessId};
 
 type Link = WindowClient<SessionWorker>;
+
+// The private session uses the same planner as Mac 37e. The older
+// proposal-by-proposal compatibility endpoint has its own negotiated limits.
+const SESSION_ACTIONS: usize = 60;
+pub(super) const SESSION_DURATION: Duration = Duration::from_secs(900);
 
 struct Observation {
     ax: WinAx,
@@ -263,6 +268,7 @@ impl Request {
                 let detail = match g {
                     Gesture::Point([x, y]) => format!("{} ({x}, {y})", tr("点击", "Click")),
                     Gesture::Drag([x, y], [u, v]) => format!("{} ({x}, {y}) → ({u}, {v})", tr("拖动", "Drag")),
+                    Gesture::Stroke(path) => format!("{} · {}", tr("连续一笔，点数", "One stroke, points"), path.len()),
                     Gesture::Scroll([x, y], dy) => format!("{} ({x}, {y}) · {dy}", tr("滚动", "Scroll")),
                     Gesture::Key(_) => return Err(Issue::InvalidPlan),
                 };
@@ -430,8 +436,16 @@ impl Request {
             let window = format!("{}-{}-{}", self.t.pid, self.t.window, self.t.created);
             let tag = LaneTag::new(lane.id(), &self.t.image, lane.group(), &window).map_err(|_| Issue::InvalidPlan)?;
             WindowClient::begin_lane(pipe, tag)
-        } else if self.steer.is_some() {
-            WindowClient::begin_steering(pipe, &self.t.image)
+        } else if pictures
+            && self.takeover
+            && self.mode != Mode::Guide
+            && self.steer.is_none()
+            && self.citation.is_none()
+            && Link::painting_request(&self.t.image, goal)
+        {
+            WindowClient::begin_painting(pipe, &self.t.image)
+        } else if self.mode != Mode::Guide {
+            WindowClient::begin_interactive(pipe, &self.t.image, pictures, self.steer.is_some())
         } else if self.mode == Mode::Guide && !self.takeover {
             WindowClient::begin_guide(pipe, &self.t.image, pictures)
         } else {
@@ -444,6 +458,17 @@ impl Request {
     }
 
     fn drive_session(&mut self, client: &mut Link, goal: &str, pictures: bool) -> Outcome {
+        let nonce = self.citation.as_ref().map(|_| citation::nonce()).transpose()?;
+        if nonce.is_some()
+            && (self.lane.is_some()
+                || self.mode == Mode::Guide
+                || self.steer.is_some()
+                || self.source.is_some()
+                || self.read_after
+                || self.citation != CitedDocument::parse(goal))
+        {
+            return Err(Issue::InvalidPlan);
+        }
         let start = Instant::now();
         let mut last = Instant::now();
         let mut obs = None;
@@ -470,7 +495,7 @@ impl Request {
                 last = Instant::now();
             }
             self.lane_checkpoint()?;
-            if start.elapsed() > Duration::from_secs(440) || last.elapsed() > Duration::from_secs(55) {
+            if start.elapsed() > SESSION_DURATION || last.elapsed() > Duration::from_secs(55) {
                 return Err(Issue::Timeout);
             }
             if self.since.elapsed() > Duration::from_secs(4) {
@@ -510,6 +535,9 @@ impl Request {
                     "read_only" => Issue::ReadOnly,
                     "duplicate_destination" => Issue::DuplicateDestination,
                     "missing_effect" => Issue::MissingEffect,
+                    "source_missing" => Issue::SourceMissing,
+                    "question_timeout" => Issue::Timeout,
+                    "question_cancelled" => Issue::Stale,
                     _ => Issue::Model,
                 })?
             else {
@@ -524,17 +552,44 @@ impl Request {
             match event {
                 Update::Ready => {
                     obs = Some(self.publish(client, pictures)?);
-                    client.task(goal).map_err(|_| Issue::InvalidPlan)?;
+                    if let (Some(cite), Some(id)) = (&self.citation, &nonce) {
+                        client.lookup(&cite.lookup, id).map_err(|_| Issue::InvalidPlan)?;
+                    } else {
+                        client.task(goal).map_err(|_| Issue::InvalidPlan)?;
+                    }
                     self.progress(tr("正在分析任务…", "Analyzing the task…"))?;
                 }
                 Update::Progress => {}
                 Update::Say(text) => self.show_session_text(&text)?,
+                Update::Question(q) => {
+                    if self.lane.is_some() || self.mode == Mode::Guide || approval.is_some() || obs.is_none() {
+                        return Err(Issue::InvalidPlan);
+                    }
+                    // Dispose of the old view before pausing. A channel made
+                    // just for this prompt cannot answer a later approval.
+                    drop(obs.take());
+                    let waiting = Instant::now();
+                    let deadline = client.answer_deadline(&q).ok_or(Issue::Stale)?;
+                    let reply = self.ask_detail(&q.prompt, q.timeout_s, start, deadline)?;
+                    client.answer(&q, &reply).map_err(|_| Issue::Stale)?;
+                    self.answered_after(waiting.elapsed())?;
+                    obs = Some(self.publish(client, pictures)?);
+                    self.progress(tr(
+                        "已收到回答，已重新检查窗口。",
+                        "Reply received. Window checked again.",
+                    ))?;
+                    last = Instant::now();
+                }
                 Update::Review(r) => {
+                    if self.mode == Mode::Guide {
+                        return Err(Issue::ReadOnly);
+                    }
                     let source = obs.as_ref().ok_or(Issue::Stale)?;
-                    let line = lines::parse(r.operation.as_deref().ok_or(Issue::InvalidPlan)?)
+                    let line = client
+                        .operation(r.operation.as_deref().ok_or(Issue::InvalidPlan)?)
                         .map_err(|_| Issue::InvalidPlan)?;
                     let action = source.view.resolve(&line)?;
-                    if completed.len() >= agent::MAX_STEPS {
+                    if completed.len() >= SESSION_ACTIONS {
                         return Err(Issue::Limit);
                     }
                     if completed.contains(&action) {
@@ -577,6 +632,7 @@ impl Request {
                                 self.point(current, &command)?
                             }
                             if verb == "done"
+                                && self.citation.is_none()
                                 && let Some((_, tail)) = command.line.split_once(' ')
                                 && let Ok(s) = serde_json::from_str::<String>(tail.trim())
                             {
@@ -596,7 +652,7 @@ impl Request {
                             refresh = true;
                         }
                         _ => {
-                            if self.mode == Mode::Guide || completed.len() >= agent::MAX_STEPS {
+                            if self.mode == Mode::Guide || completed.len() >= SESSION_ACTIONS {
                                 return Err(Issue::Limit);
                             }
                             let action = current.view.resolve(&line)?;
@@ -642,6 +698,13 @@ impl Request {
                 }
                 Update::Done => {
                     guides.finish(self)?;
+                    if let Some(id) = nonce {
+                        let current = obs.ok_or(Issue::Stale)?;
+                        if approval.is_some() || self.context()? != current.view.context {
+                            return Err(Issue::Stale);
+                        }
+                        return self.save_citation(&id, client.source_excerpt().ok_or(Issue::SourceMissing)?);
+                    }
                     return Ok(tr(
                         "共享会话已结束，请核对上方记录。",
                         "Session ended. Check the record above.",

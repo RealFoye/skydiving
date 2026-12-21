@@ -2,6 +2,26 @@
 
 ## Unreleased · 未发布
 
+### v40–v71 · 2026-12-21
+
+汇总本地 `v40–v71` 对 macOS、Windows 与共享大脑的升级与修复：
+- **安全纯数学绘图与连笔提速**：新增受限 AST 沙盒 `penscript`（无 `exec/eval/compile`，带步数/循环/节点/边界硬预算）以及 `penellipse`、`penbezier` 平滑曲线原语；`LineParser` 在 `endscript` 校验通过后立即发笔，Mac 客户端对 `.stroke` 仅按窗口几何变化判定过期（不再因自身落墨、光标或工具栏刷新误杀 `stale_target`），`runDraw` 叠加层绘制记录自身区域以防止 `box` 后紧跟的 `click` 误判过期；同时压缩无边记（Freeform）开场找画笔提示词。
+- **ChatGPT 订阅通道（`chatgpt:`）修复与提速**：`MAX_LINES_PER_CALL` 提至 `80`，`penscript ... endscript` 块内保留 Python 前导缩进；标记 `supports_turn_history = False` 消除每轮新建临时 Codex 线程时的历史膨胀，并收紧工具返回后的结束提示，保持 `requires_stream_completion = True`。
+- **任务级低档思考与云端前缀缓存**：新增 `task_thinking = "auto"`（`auto`/`off`/`low`）按任务复杂度与阶段开启低档思考并支持 HTTP 400 单次降级重试；稳定 `system` 前缀并接入 `Anthropic` `cache_control: ephemeral`、`OpenAI Responses` `prompt_cache_key` 及缓存命中统计。
+- **Mac 窗口分屏、语音预热与任务安全**：新增一等 `tile ["App"] left|right|top|bottom|max|center` 窗口分屏命令（Guide 与跨 `targetApp` 拒绝）；按住说话时提前预热按需截屏，并将非核对自动发送等待从 `1250 ms` 缩短至 `350 ms`（保留人工核对、中途改口与模糊联系人门禁）；补齐任务追问面板、画布身份守护、原文摘录与操作回执核验。
+- **Windows（v40–v69 源码）**：完善云密钥记住偏好（`session_only`）、悬浮窗听写直达桌面路由、微软商店版画图启动与进程绑定、单实例保护及随包规划器打包检查。
+- 保持原有默认任务预算不变（`60/60/60` 轮、`900 s`、`4096` token、连续 `10` 轮无进展上限），以及密码框、高风险确认、范围锁与连按两次 Esc 停止保护。
+
+### v40–v71 (English)
+
+Consolidated local `v40–v71` upgrades and fixes across macOS, Windows, and the shared Python brain:
+- **Sandboxed math drawing and stroke reliability**: added a pure-AST `penscript` sandbox (no `exec`/`eval`/`compile`, with strict AST/step/loop/bounds budgets) plus `penellipse` and `penbezier` curve primitives; `LineParser` now emits validated `penscript` strokes immediately at `endscript`; the Mac client checks `.stroke` staleness against window geometry only (preventing self-ink, cursor, and toolbar dirty-rect `stale_target` cancellations) and records overlay ink from `runDraw`; tightened Freeform drawing-tool setup guidance.
+- **ChatGPT plan provider (`chatgpt:`) fixes and speedups**: raised `MAX_LINES_PER_CALL` to `80`, preserved Python indentation inside `penscript ... endscript` blocks, added `supports_turn_history = False` to avoid bloating fresh ephemeral Codex threads, and tightened the post-tool completion instruction while keeping `requires_stream_completion = True`.
+- **Task-adaptive low thinking and cloud prefix caching**: added `task_thinking = "auto"` (`auto`/`off`/`low`) with single-retry fallback on HTTP 400; stabilized the system prompt and added `Anthropic` `cache_control: ephemeral`, `OpenAI Responses` `prompt_cache_key`, and cache token timing fields.
+- **macOS window tiling, faster dictation, and task safeguards**: added first-class `tile ["App"] left|right|top|bottom|max|center` (refused in Guide and across `targetApp`); pre-warmed on-demand capture during push-to-talk and lowered non-reviewed auto-send delay from `1250 ms` to `350 ms` (preserving review, correction, and ambiguous-contact gates); added task clarification panels, canvas identity checks, source-grounded excerpts, and action receipts.
+- **Windows source (`v40–v69`)**: improved cloud key persistence preferences (`session_only`), floating dictation routing, Microsoft Store Paint launch/binding, single-instance protection, and bundled planner packaging checks.
+- Preserved default task budgets (`60/60/60` turns, `900 s`, `4096` tokens, `10` failed turns in a row) along with password-field, risky-action, scope, and double-Esc protections.
+
 ### v39 · 2026-12-19
 
 作者用 v38 实测：画图能画了，但画不完，停在“连续 6 轮失败”。

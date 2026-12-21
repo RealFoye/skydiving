@@ -30,6 +30,7 @@ SCRIPTS = {"demo": DEMO_SCRIPT}
 
 
 class FakeProvider:
+    requires_stream_completion = False
     supports_images = True
     supports_audio_in = False
 

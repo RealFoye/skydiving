@@ -153,6 +153,7 @@ extension AppState {
             }
         }
         if (localBusy && !continuing) || live || listening || transcribing || demo == .running || !pendingText.isEmpty ||
+            session?.providingGuidance == true ||
             TaskBook.activeIndex(session: brainSession, in: tasks) != nil || overlay.model.confirm != nil {
             return tr("请先结束当前任务。", "Finish the current task first.")
         }

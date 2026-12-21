@@ -13,6 +13,9 @@ Adapter conventions (all providers, including the OpenAI ones):
   the brain can split transport time from inference time. Optional: the brain
   falls back to first-token time if it is missing.
 - Use httpx directly. No vendor SDKs.
+- Leave `requires_stream_completion` true (the default) if an end
+  record must be validated. Plain-text adapters may opt into ending the
+  read shortly after a complete terminal command. Usage may be absent.
 - Never log or raise with the API key in the message.
 """
 
@@ -55,6 +58,8 @@ class StreamTiming:
     done_at: float | None = None
     input_tokens: int | None = None
     output_tokens: int | None = None
+    cache_read_tokens: int | None = None
+    cache_creation_tokens: int | None = None
 
     def mark_headers(self) -> None:
         if self.headers_at is None:

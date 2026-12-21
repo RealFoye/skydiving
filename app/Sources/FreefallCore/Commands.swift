@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 /// Line-command grammar, mirror of `freefall/commands.py`.
@@ -21,6 +22,49 @@ import Foundation
 ///
 /// Lenient like the Python parser: bullets, numbering, backticks, commas,
 /// `click(10, 20)` and smart quotes are accepted; prose returns nil.
+/// Where `tile` snaps a window within its screen's visible frame.
+public enum TilePosition: String, Codable, Sendable, Equatable {
+    case left, right, top, bottom, max, center
+
+    public init?(alias: String) {
+        switch alias.lowercased() {
+        case "left": self = .left
+        case "right": self = .right
+        case "top": self = .top
+        case "bottom": self = .bottom
+        case "max", "maximize", "full", "fullscreen": self = .max
+        case "center": self = .center
+        default: return nil
+        }
+    }
+
+    public func frame(in visible: CGRect) -> CGRect {
+        switch self {
+        case .left:
+            return CGRect(x: visible.minX, y: visible.minY, width: visible.width / 2, height: visible.height)
+        case .right:
+            let w = visible.width / 2
+            return CGRect(x: visible.minX + w, y: visible.minY, width: visible.width - w, height: visible.height)
+        case .top:
+            return CGRect(x: visible.minX, y: visible.minY, width: visible.width, height: visible.height / 2)
+        case .bottom:
+            let h = visible.height / 2
+            return CGRect(x: visible.minX, y: visible.minY + h, width: visible.width, height: visible.height - h)
+        case .max:
+            return visible
+        case .center:
+            let w = (visible.width * 0.75).rounded()
+            let h = (visible.height * 0.80).rounded()
+            return CGRect(
+                x: visible.minX + ((visible.width - w) / 2).rounded(),
+                y: visible.minY + ((visible.height - h) / 2).rounded(),
+                width: w,
+                height: h
+            )
+        }
+    }
+}
+
 public enum MouseButton: String, Codable, Sendable { case left, right, middle }
 
 /// One point of a pen stroke, in screenshot pixels.
@@ -60,6 +104,8 @@ public enum Command: Equatable, Sendable {
     /// Open (or bring forward) an app, or open a folder, by name. No OS events,
     /// but it acts: refused in Guide.
     case open(target: String)
+    /// Snap the frontmost or named app window to a standard layout region.
+    case tile(target: String?, position: TilePosition)
     /// Copy that part of the screenshot to the clipboard as a picture. The
     /// brain cuts it from the frame and sends it with the command; the client
     /// only writes the clipboard. No OS events, but it acts: refused in Guide.
@@ -122,6 +168,7 @@ public enum Command: Equatable, Sendable {
         case .typeElement: return "type"
         case .focusElement: return "focus"
         case .open: return "open"
+        case .tile: return "tile"
         case .copyRegion: return "copy"
         case .pointAt, .pointElement: return "point"
         case .draw(let d): return d.shape.rawValue
@@ -130,7 +177,7 @@ public enum Command: Equatable, Sendable {
     }
 
     /// Commands that change the outside world.
-    public var isMutating: Bool { ["click", "double", "drag", "type", "press", "hold", "scroll", "focus", "open", "copy"].contains(verb) }
+    public var isMutating: Bool { ["click", "double", "drag", "type", "press", "hold", "scroll", "focus", "open", "tile", "copy"].contains(verb) }
 
     /// The screenshot point a pointer command acts on (first point for drag).
     public var point: (x: Int, y: Int)? {
@@ -165,7 +212,7 @@ public enum CommandParser {
     static let inkVerbs: Set<String> = DrawParser.verbs
     static let verbs: Set<String> = Set([
         "move", "click", "double", "drag", "scroll", "type", "press", "hold", "release",
-        "wait", "inspect", "say", "done", "task", "note", "focus", "open", "point", "ink", "copy",
+        "wait", "inspect", "say", "done", "task", "note", "focus", "open", "tile", "point", "ink", "copy",
     ]).union(inkVerbs)
     public static let maxElementID = 100_000
     public static let maxOpenChars = 200
@@ -374,6 +421,35 @@ public enum CommandParser {
             if v[2] < 8 || v[3] < 8 { return bad("copy needs W and H of at least 8") }
             if !inBounds(v[0], v[1]) { return bad("copy region starts outside screenshot") }
             return ok(.copyRegion(x: v[0], y: v[1], w: v[2], h: v[3]))
+        case "tile":
+            if let q = rest.first, q == "\"" || q == "'" {
+                let chars = Array(rest)
+                var i = 1
+                while i < chars.count {
+                    if chars[i] == "\\" {
+                        i += 2
+                        continue
+                    }
+                    if chars[i] == q { break }
+                    i += 1
+                }
+                guard i < chars.count, chars[i] == q else { return bad("unterminated quoted string") }
+                let target = unquote(String(chars[0...i]))
+                let tail = String(chars[(i + 1)...]).trimmingCharacters(in: .whitespaces)
+                let printable = !target.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) }
+                guard !target.trimmingCharacters(in: .whitespaces).isEmpty, target.count <= maxOpenChars, printable else {
+                    return bad("tile needs an app name (1-\(maxOpenChars) printable chars)")
+                }
+                guard let pos = TilePosition(alias: tail) else {
+                    return bad("tile \"App\" needs left|right|top|bottom|max|center")
+                }
+                return ok(.tile(target: target, position: pos))
+            }
+            if tokens.count == 1, let pos = TilePosition(alias: tokens[0]) {
+                return ok(.tile(target: nil, position: pos))
+            }
+            if verbWord.first?.isUppercase == true { return nil }
+            return bad("tile needs left|right|top|bottom|max|center or tile \"App\" <position>")
         case "press":
             guard let first = tokens.first else { return bad("press needs KEY[+KEY]") }
             let combo = rest.contains("+") ? Keys.parseCombo(rest.replacingOccurrences(of: " ", with: "")) : Keys.parseCombo(first)

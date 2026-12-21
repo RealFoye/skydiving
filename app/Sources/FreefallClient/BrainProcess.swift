@@ -25,9 +25,11 @@ public final class BrainProcess {
     private var stdinPipe: Pipe?
     public var startTimeout: TimeInterval = 25
     /// Overrides for tests; the app uses the defaults.
-    public var install: BrainLaunch.Install? = BrainProcess.readInstall()
+    // Test sessions and the isolated self-test inject their dependencies
+    // before use. Constructing a client must not open a previous installation.
+    public lazy var install: BrainLaunch.Install? = BrainProcess.readInstall()
     public var bundlePath = Bundle.main.bundlePath
-    public var logURL = BrainProcess.defaultLogURL
+    public lazy var logURL = BrainProcess.defaultLogURL
     public var baseEnvironment = ProcessInfo.processInfo.environment
     let queue = DispatchQueue(label: "ai.freefall.brain")
 
@@ -35,7 +37,7 @@ public final class BrainProcess {
         let dir = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Logs/Skydiving")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("brain.log")
+        return dir.appendingPathComponent(BrainLaunch.localBuildID == nil ? "brain.log" : "brain-local.log")
     }
 
     /// ~/Library/Application Support/Skydiving/brain.json, written by `make app`.
@@ -45,6 +47,7 @@ public final class BrainProcess {
     }
 
     public static func readInstall() -> BrainLaunch.Install? {
+        if BrainLaunch.localBuildID != nil { return nil }
         guard let d = try? Data(contentsOf: installURL) else { return nil }
         return try? JSONDecoder().decode(BrainLaunch.Install.self, from: d)
     }
@@ -99,6 +102,12 @@ public final class BrainProcess {
             }
             if Self.listening(host: ep.host, port: ep.port) {
                 let mine = running
+                if !mine && BrainLaunch.localBuildID != nil {
+                    DispatchQueue.main.async {
+                        done(.failed(tr("本地端口正在使用。请先退出旧版 Skydiving，再重试。", "The local port is in use. Quit the other copy of Skydiving and try again.")))
+                    }
+                    return
+                }
                 DispatchQueue.main.async { done(mine ? .started : .alreadyRunning) }
                 return
             }
@@ -117,6 +126,9 @@ public final class BrainProcess {
                 host: host, port: port, providerSpec: providerSpec, extraArguments: arguments,
                 exists: { FileManager.default.fileExists(atPath: $0) })
         } catch {
+            if BrainLaunch.localBuildID != nil {
+                return .failed(tr("找不到配套的本地服务。请在新源码目录运行 sh scripts/build-local-mac.sh。", "Local checkout missing. Run sh scripts/build-local-mac.sh in the new source folder."))
+            }
             return .failed(BrainLaunch.notInstalledMessage)
         }
         lastCommand = cmd

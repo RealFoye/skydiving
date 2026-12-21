@@ -23,7 +23,7 @@
   },
   "x-modes": ["dry-run", "background", "drive", "guide"],
   "x-default-mode": "dry-run",
-  "x-capabilities": ["ax.query", "ax.elements", "live", "voice.out", "draw", "draw.visible", "dictation.review", "writing.draft"],
+  "x-capabilities": ["ax.query", "ax.elements", "live", "voice.out", "draw", "draw.visible", "dictation.review", "writing.draft", "task.questions"],
   "x-client-errors": ["stale_target", "no_frame_mapping", "no_target_app", "off_target_window", "off_target_element", "element_disabled", "bad_command", "draw_limit", "draw_secure_field", "draw_paused"],
   "x-observed-via": ["ax-press", "ax-focus", "ax-insert", "ax-value", "ax-confirm", "pid-events", "hid-events", "dry-run", "noop", "overlay"],
   "x-draw": {
@@ -72,7 +72,7 @@
       "properties": {
         "type": {"enum": [
           "session.create", "writing.request", "writing.result", "input.text.append", "input.audio.end", "computer.command.results", "computer.input.nack",
-          "task.activate", "task.dismiss", "task.finish", "confirm.reply", "client.state", "media.frame.meta",
+          "task.activate", "task.dismiss", "task.finish", "task.question", "task.answer", "confirm.reply", "client.state", "media.frame.meta",
           "live.start", "live.stop", "ax.result", "ax.elements", "memory.set", "answer.insert", "draw.event",
           "session.created", "computer.label.updated", "computer.commands", "computer.safety.started",
           "computer.safety.finished", "confirm.request", "ink.draw", "say", "task.updated", "clock.report", "error",
@@ -93,6 +93,8 @@
         {"if": {"properties": {"type": {"const": "computer.input.nack"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/InputNack"}}}},
         {"if": {"properties": {"type": {"enum": ["task.activate", "task.dismiss", "task.finish"]}}}, "then": {"properties": {"data": {"$ref": "#/$defs/TaskAction"}}}},
         {"if": {"properties": {"type": {"const": "confirm.reply"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/ConfirmReply"}}}},
+        {"if": {"properties": {"type": {"const": "task.question"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/TaskQuestion"}}}},
+        {"if": {"properties": {"type": {"const": "task.answer"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/TaskAnswer"}}}},
         {"if": {"properties": {"type": {"const": "client.state"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/ClientState"}}}},
         {"if": {"properties": {"type": {"const": "media.frame.meta"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/FrameMeta"}}}},
         {"if": {"properties": {"type": {"const": "live.start"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/LiveStart"}}}},
@@ -207,6 +209,7 @@
       "properties": {
         "text": {"type": "string"},
         "pointer": {"$ref": "#/$defs/ReleasePointer"},
+        "source_request": {"type": "string", "pattern": "^[0-9a-f]{32}$", "description": "One direct public lookup. Correlation only, never file authorization."},
         "revision_id": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"},
         "replay": {"type": "boolean", "description": "true: a History replay. The title may be model text, so the task starts with origin model and is never remembered. Absent or false: typed by the user."}
       },
@@ -479,6 +482,29 @@
       "properties": {"text": {"type": "string"}},
       "examples": [{"text": "This is a dry run."}]
     },
+    "TaskQuestion": {
+      "x-events": ["task.question"], "x-direction": "brain-to-client", "x-swift": "TaskQuestion",
+      "description": "task.questions only. Pause on an active task for one clarification. Never a confirmation or permission grant.",
+      "type": "object", "required": ["task_id", "question_id", "prompt", "timeout_s"], "additionalProperties": false,
+      "properties": {
+        "task_id": {"type": "string", "pattern": "^[1-9][0-9]*$"},
+        "question_id": {"type": "string", "pattern": "^[a-f0-9]{32}$"},
+        "prompt": {"type": "string", "minLength": 1, "maxLength": 1000},
+        "timeout_s": {"type": "integer", "minimum": 1, "maximum": 180}
+      },
+      "examples": [{"task_id":"4","question_id":"a5b5c5d5e5f56789a5b5c5d5e5f56789","prompt":"Which board?","timeout_s":180}]
+    },
+    "TaskAnswer": {
+      "x-events": ["task.answer"], "x-direction": "client-to-brain", "x-swift": "TaskAnswer",
+      "description": "One answer on the same session and active task. Cancel uses computer.input.nack.",
+      "type": "object", "required": ["task_id", "question_id", "answer"], "additionalProperties": false,
+      "properties": {
+        "task_id": {"type": "string", "pattern": "^[1-9][0-9]*$"},
+        "question_id": {"type": "string", "pattern": "^[a-f0-9]{32}$"},
+        "answer": {"type": "string", "minLength": 1, "maxLength": 1000}
+      },
+      "examples": [{"task_id":"4","question_id":"a5b5c5d5e5f56789a5b5c5d5e5f56789","answer":"The draft"}]
+    },
     "TaskUpdated": {
       "x-events": ["task.updated"], "x-direction": "brain-to-client", "x-swift": "TaskUpdated",
       "type": "object", "required": ["task_id", "state", "title"], "additionalProperties": false,
@@ -489,6 +515,10 @@
         "task_id": {"type": ["integer", "string"]},
         "revision_id": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"},
         "task_steering": {"type": "boolean", "description": "False revokes steering for this task even when the session supports it. Cannot grant authority."},
+        "stop_reason": {"enum": ["user-input", "escape", "permission"], "description": "A client stop, separate from a failed or unverified action."},
+        "source_request": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+        "source_excerpt": {"type": "string", "maxLength": 256, "description": "Untrusted proposed answer and verbatim excerpt. The client checks the current page independently."},
+        "canvas_target": {"enum": ["freeform", "photoshop"], "description": "A current-canvas drawing task. The client compares window and document identity locally, never sending the identifier back."},
         "state": {"enum": ["active", "queued", "done", "stopped"]},
         "title": {"type": "string"},
         "notes": {"oneOf": [{"type": "array", "items": {"type": "string"}}, {"type": "string"}]},

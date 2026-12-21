@@ -22,6 +22,8 @@
 
 pub mod agent;
 pub mod background;
+#[cfg(any(windows, test))]
+pub mod citation;
 pub mod desktop;
 pub mod document;
 mod docx;

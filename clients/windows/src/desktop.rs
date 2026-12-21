@@ -3,6 +3,7 @@
 pub mod content;
 pub mod gesture;
 pub mod guide;
+pub mod guide_request;
 pub mod lanes;
 #[cfg(any(windows, test))]
 pub(crate) mod launch;
@@ -10,6 +11,7 @@ pub mod ocr;
 pub mod policy;
 pub mod readiness;
 pub mod recovery;
+pub mod reply;
 pub mod route;
 pub mod session;
 #[cfg(any(windows, test))]
@@ -172,6 +174,8 @@ pub enum Issue {
     Unconfirmed,
     NoTransition,
     SourceChanged,
+    SourceMissing,
+    FileUnverified,
     CannotTransfer,
     NoContent,
     Timeout,
@@ -200,37 +204,118 @@ pub fn eligible(password: Option<bool>, enabled: bool, offscreen: bool, same_pro
 #[derive(Default)]
 pub struct Gate(std::sync::atomic::AtomicU8);
 impl Gate {
-    pub fn submitted(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::Acquire) == 1
-    }
-    pub fn waiting(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::Acquire) == 0
-    }
-    pub fn claim(&self) -> Result<(), Issue> {
+    const READY: u8 = 0;
+    const SUBMITTED: u8 = 1;
+    const CANCELLED: u8 = 2;
+    // A question is reserved by the worker before its UI event is queued.
+    // During this pause neither a new input claim nor a dictation interrupt
+    // can succeed. Stop still sets the same cancellation bit as usual.
+    const QUESTION: u8 = 4;
+
+    fn transition(&self, from: u8, to: u8, failure: Issue) -> Result<(), Issue> {
         use std::sync::atomic::Ordering;
         self.0
-            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire)
             .map(|_| ())
-            .map_err(|_| Issue::Stale)
+            .map_err(|_| failure)
+    }
+    pub fn submitted(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire) == Self::SUBMITTED
+    }
+    pub fn waiting(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire) == Self::READY
+    }
+    pub fn reserve_question(&self) -> Result<(), Issue> {
+        self.transition(Self::READY, Self::QUESTION, Issue::Stale)
+    }
+    pub fn question_pending(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire) == Self::QUESTION
+    }
+    pub fn resume_after_reply(&self) -> Result<(), Issue> {
+        self.transition(Self::QUESTION, Self::READY, Issue::Stale)
+    }
+    /// An ordinary voice interruption cancels this task. A question and
+    /// voice interruption must never both win while the UI is catching up.
+    pub fn cancel_for_voice(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        self.0
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                (state & Self::QUESTION == 0).then_some(state | Self::CANCELLED)
+            })
+            .is_ok()
+    }
+    pub fn claim(&self) -> Result<(), Issue> {
+        self.transition(Self::READY, Self::SUBMITTED, Issue::Stale)
     }
     // Only the executor calls this after receiving a receipt. Cancellation
     // during the COM call must not unlock another step.
     pub fn received(&self) -> Result<(), Issue> {
-        use std::sync::atomic::Ordering;
-        self.0
-            .compare_exchange(1, 0, Ordering::AcqRel, Ordering::Acquire)
-            .map(|_| ())
-            .map_err(|_| Issue::Unconfirmed)
+        self.transition(Self::SUBMITTED, Self::READY, Issue::Unconfirmed)
     }
     pub fn cancel(&self) -> bool {
         use std::sync::atomic::Ordering;
-        matches!(self.0.fetch_or(2, Ordering::AcqRel), 1 | 3)
+        self.0.fetch_or(Self::CANCELLED, Ordering::AcqRel) & Self::SUBMITTED != 0
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pending_question_blocks_voice_and_input_but_never_stop() {
+        let gate = Gate::default();
+        assert!(gate.resume_after_reply().is_err());
+        gate.reserve_question().unwrap();
+        assert!(gate.reserve_question().is_err());
+        assert!(!gate.cancel_for_voice());
+        assert!(gate.question_pending());
+        assert!(!gate.waiting() && !gate.submitted());
+        assert!(gate.claim().is_err() && gate.received().is_err());
+        gate.resume_after_reply().unwrap();
+        assert!(gate.waiting() && gate.resume_after_reply().is_err());
+        gate.reserve_question().unwrap();
+        assert!(!gate.cancel());
+        assert!(!gate.question_pending());
+        assert!(gate.resume_after_reply().is_err());
+        assert!(gate.claim().is_err());
+    }
+
+    #[test]
+    fn ordinary_voice_interrupt_cannot_race_a_late_question_or_erase_a_submission() {
+        for submitted in [false, true] {
+            let gate = Gate::default();
+            if submitted {
+                gate.claim().unwrap();
+                assert!(gate.reserve_question().is_err());
+            }
+            assert!(gate.cancel_for_voice());
+            assert!(gate.reserve_question().is_err());
+            assert!(!gate.waiting());
+            assert_eq!(gate.cancel(), submitted);
+            assert!(gate.received().is_err());
+        }
+    }
+
+    #[test]
+    fn worker_question_and_voice_hotkey_have_one_winner() {
+        for _ in 0..8 {
+            let gate = Gate::default();
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|threads| {
+                let question = threads.spawn(|| {
+                    start.wait();
+                    gate.reserve_question().is_ok()
+                });
+                start.wait();
+                let voice = gate.cancel_for_voice();
+                let reserved = question.join().unwrap();
+                assert_ne!(voice, reserved);
+                assert_eq!(gate.question_pending(), reserved);
+                assert!(gate.claim().is_err());
+            });
+        }
+    }
+
     #[test]
     fn cancelled_work_cannot_resume_and_submitted_work_cannot_retry() {
         let gate = Gate::default();

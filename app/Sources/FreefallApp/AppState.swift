@@ -20,19 +20,21 @@ struct Step: Identifiable, Codable, Equatable {
     static func safeFailureCode(_ raw: String?) -> String? {
         guard let code = raw?.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).first else { return nil }
         switch code {
-        case "stale_target", "target_changed", "no_frame_mapping", "off_target_app", "off_target_element",
+        case "stale_target", "target_changed", "canvas_changed", "no_frame_mapping", "off_target_app", "off_target_element",
              "no_target_app", "open_not_found", "mode_unavailable", "element_disabled", "post_failed",
-             "bad_command", "ax_focus_failed": return String(code)
+             "bad_command", "ax_focus_failed", "guide_mode": return String(code)
         default: return nil
         }
     }
     var failureText: String {
         switch failureCode {
         case "stale_target", "target_changed": return tr("画面或目标已变化，已跳过这一步", "Screen or target changed. Step skipped.")
+        case "canvas_changed": return tr("无法确认原画布，已停止", "Stopped because the original canvas could not be confirmed.")
         case "no_frame_mapping": return tr("无法定位画面中的位置", "Could not locate the point on screen.")
         case "no_target_app", "open_not_found": return tr("未找到目标应用或窗口", "Could not find the target app or window.")
         case "off_target_app", "off_target_element": return tr("操作超出所选应用范围", "Action outside the selected app.")
         case "mode_unavailable": return tr("当前模式不能执行这一步", "Action unavailable in this mode.")
+        case "guide_mode": return tr("仅提供指引，已拒绝操作。", "Instructions only. Action refused.")
         case "element_disabled", "ax_focus_failed": return tr("控件不可用或无法聚焦", "Control unavailable or could not be focused.")
         case "post_failed": return tr("未能提交操作，请先核对应用状态", "Could not post input. Check the app first.")
         case "bad_command": return tr("无法识别这一步操作", "Invalid action.")
@@ -41,6 +43,8 @@ struct Step: Identifiable, Codable, Equatable {
     }
     var see: Double?, send: Double?, think: Double?, act: Double?, app: Double?, check: Double?
     var waitedMs: Double?  // confirmation wait inside Act
+    var elapsedMs: Int?  // monotonic time from task activation to this receipt
+    var frontAppCode: String?  // allowlisted app category only, never a window title
     var totalMs: Double { [see, send, think, act, app, check].compactMap { $0 }.reduce(0, +) }
 }
 
@@ -58,10 +62,33 @@ struct TaskRecord: Identifiable, Codable, Equatable {
     var mode: String
     var notes: [String] = []
     var steps: [Step] = []
+    var stopReason: String?
+    var questionWaitMs: Double?
+    /// A one-off teaching request does not change the saved session mode.
+    var guidanceOnly: Bool?
+    /// A local result cannot be overwritten by a later list of server tasks.
+    var localFileReceipt: Bool?
+    var userStopped: Bool { state == "stopped" && ["user-input", "escape"].contains(stopReason ?? "") }
+    static func recognizedStop(_ value: String?) -> String? {
+        guard let value, ["user-input", "escape", "permission"].contains(value) else { return nil }
+        return value
+    }
     var isRehearsal: Bool { mode == InputMode.dryRun.rawValue }
     var resultNote: String {
+        if state == "stopped" {
+            if let reason = sessionEnd { return reason.note }
+            switch stopReason {
+            case "user-input": return tr("检测到你接管了键盘或鼠标，任务已停止。请核对最后一步。", "Stopped when you took over the keyboard or mouse. Check the last step.")
+            case "escape": return tr("你已停止任务。已完成的操作仍保留。", "You stopped this task. Earlier actions are unchanged.")
+            case "permission": return tr("缺少执行权限，任务已停止。", "Stopped because a permission was unavailable.")
+            default: break
+            }
+        }
         if isRehearsal && state == "done" {
             return tr("仅演练，未实际执行。要执行请选后台或接管。", "Preview only. Select Background or Take over to act.")
+        }
+        if guidanceOnly == true && state == "done" {
+            return tr("本次仅提供指引，未代你操作应用。", "Instructions only. No action was taken in the app.")
         }
         return notes.joined(separator: " ")
     }
@@ -75,15 +102,37 @@ struct TaskRecord: Identifiable, Codable, Equatable {
     }
     var duration: Double { (ended ?? Date()).timeIntervalSince(started) }
     var landed: Bool { state == "done" }
+
+    /// These two reasons are assigned locally. Never accept them, or a
+    /// transport error containing addresses or other details, from task notes.
+    enum SessionEnd: String {
+        case disconnected = "connection-lost"
+        case closed = "session-closed"
+
+        var note: String {
+            switch self {
+            case .disconnected:
+                return tr("连接中断，任务已停止。请核对最后一步，未自动重试。", "Connection lost. Task stopped. Check the last step before retrying.")
+            case .closed:
+                return tr("会话已关闭，任务已停止。请核对最后一步，未自动重试。", "Session closed. Task stopped. Check the last step before retrying.")
+            }
+        }
+    }
+    var sessionEnd: SessionEnd? {
+        guard state == "stopped", let stopReason else { return nil }
+        return SessionEnd(rawValue: stopReason)
+    }
 }
 
 /// A request waiting for the brain. A string literal is a typed request.
 struct PendingText: Equatable, ExpressibleByStringLiteral {
     var text: String
     var replay = false
-    init(text: String, replay: Bool = false) {
+    var source: SourceDocument?
+    init(text: String, replay: Bool = false, source: SourceDocument? = nil) {
         self.text = text
         self.replay = replay
+        self.source = source
     }
     init(stringLiteral value: String) { self.init(text: value) }
 }
@@ -97,21 +146,45 @@ enum TaskBook {
     static func update(_ t: TaskUpdated, session: String?, mode: String, in tasks: inout [TaskRecord], now: Date = Date()) {
         let key = run(session: session, task: t.task_id)
         if let i = tasks.firstIndex(where: { $0.run == key }) {
+            guard tasks[i].localFileReceipt == nil, tasks[i].sessionEnd == nil else { return }
             tasks[i].state = t.state
+            tasks[i].stopReason = TaskRecord.recognizedStop(t.stop_reason)
             tasks[i].title = t.title
             if let n = t.notes { tasks[i].notes = n }
             if t.state == "done" || t.state == "stopped" { tasks[i].ended = tasks[i].ended ?? now }
         } else {
             let ended: Date? = t.state == "done" || t.state == "stopped" ? now : nil
             tasks.insert(TaskRecord(id: UUID().uuidString, run: key, title: t.title, state: t.state, started: now, ended: ended,
-                                    mode: mode, notes: t.notes ?? []), at: 0)
+                                    mode: mode, notes: t.notes ?? [], stopReason: TaskRecord.recognizedStop(t.stop_reason)), at: 0)
         }
     }
 
     /// The active task of this session (never a stale record from history).
     static func activeIndex(session: String?, in tasks: [TaskRecord]) -> Int? {
+        guard let session, !session.isEmpty else { return nil }
         let prefix = run(session: session, task: "")
         return tasks.firstIndex { $0.state == "active" && ($0.run?.hasPrefix(prefix) ?? false) }
+    }
+
+    /// Closing a socket can prevent its final task list from arriving. Finish
+    /// only that session's outstanding rows and keep every existing receipt.
+    static func endSession(_ session: String?, reason: TaskRecord.SessionEnd, source: SourceBinding?,
+                           in tasks: inout [TaskRecord], now: Date = Date()) -> Bool {
+        guard let session, !session.isEmpty else { return false }
+        let prefix = run(session: session, task: "")
+        var changed = false
+        for i in tasks.indices where tasks[i].run?.hasPrefix(prefix) == true {
+            guard tasks[i].state == "active" || tasks[i].state == "queued" else { continue }
+            tasks[i].state = "stopped"
+            tasks[i].ended = now
+            tasks[i].stopReason = reason.rawValue
+            if let source, source.session == session, let task = source.taskID,
+               tasks[i].run == prefix + task, tasks[i].localFileReceipt == nil {
+                tasks[i].localFileReceipt = false
+            }
+            changed = true
+        }
+        return changed
     }
 
     /// Records a finished command as a step of the active task, matching
@@ -124,6 +197,7 @@ enum TaskBook {
     /// The step a clock report belongs to: command ids restart with each
     /// brain session, so only this session's records are searched.
     static func stepIndex(cmd: String, session: String?, in tasks: [TaskRecord]) -> (Int, Int)? {
+        guard let session, !session.isEmpty else { return nil }
         let prefix = run(session: session, task: "")
         for i in tasks.indices where tasks[i].run?.hasPrefix(prefix) ?? false {
             if let j = tasks[i].steps.firstIndex(where: { $0.id == cmd }) { return (i, j) }
@@ -165,15 +239,27 @@ final class AppState: ObservableObject {
     @Published var mode: InputMode {
         didSet {
             defaults.set(mode.rawValue, forKey: "mode")
-            if mode != oldValue { stopSpecialTasks(); awaitingTaskStart = false; wordTarget = nil; cancelLocalAction(); cancelDictation() }
-            if mode != oldValue, let active = session {
-                active.close()
-                session = nil
-                status = .off
-                // Live sends no request that would reconnect: without a new
-                // session its open mic would stream to nothing.
-                if live { connect() }
+            guard mode != oldValue else { return }
+            // A request queued for a dry run must not later execute in a
+            // different mode, even if the first socket does not yet exist.
+            let cancelRequest = !pendingText.isEmpty || demo == .running
+            let reconnectLive = live && (session != nil || cancelRequest)
+            if cancelRequest {
+                connectionAttempt = UUID()
+                if status == .connecting { status = .off; brainNote = nil }
             }
+            closeDesktopSession()
+            stopSpecialTasks()
+            awaitingTaskStart = false
+            wordTarget = nil
+            cancelLocalAction()
+            cancelDictation()
+            if cancelRequest {
+                failPending(tr("模式已切换，原请求已取消。请核对后重新提交。", "Mode changed. Review and resubmit the cancelled request."))
+            }
+            // Live sends no request that would reconnect: without a new
+            // session its open mic would stream to nothing.
+            if reconnectLive { connect() }
         }
     }
     @Published var brainURL: String {
@@ -200,7 +286,7 @@ final class AppState: ObservableObject {
     @Published private(set) var confirmRisky = true
     var canChangeConfirmation: Bool {
         searchBoard == nil && laneBoard == nil && !listening && !transcribing && !live && overlay.model.confirm == nil &&
-            pendingText.isEmpty && TaskBook.activeIndex(session: brainSession, in: tasks) == nil
+            !insertPending && session?.providingGuidance != true && pendingText.isEmpty && TaskBook.activeIndex(session: brainSession, in: tasks) == nil
             && demo != .running && !localBusy
     }
     /// Full authority: the user's explicit choice to never be asked during a
@@ -471,9 +557,15 @@ final class AppState: ObservableObject {
     @Published var draft = ""
     @Published var pendingCorrection: String?
     @Published var steeringReview: SteeringReview?
+    @Published private(set) var question: TaskQuestion?
+    private(set) var questionStarted: Date?
+    var questionChanged: (() -> Void)?
     @Published var heldCorrection: String?
     var dictationIsCorrection = false
     var awaitingTaskStart = false
+    /// A lost connection cannot carry a correction into a new socket. Keep
+    /// no request text or ticket here, just the need for a complete request.
+    private var lostTaskContext = false
     @Published var listening = false
     @Published var transcribing = false
     @Published var speechCaption: SpeechCaption? {
@@ -489,6 +581,7 @@ final class AppState: ObservableObject {
     var captionPointer: ClientState.Point?
     /// Off by default: the final text is shown briefly, then sent. Esc or
     /// Cancel stops it. Similar names and corrections are always held.
+    var autoSendDelayMS: Int = 350
     @Published var reviewSpeech = false {
         didSet {
             defaults.set(reviewSpeech, forKey: "reviewSpeech")
@@ -554,6 +647,11 @@ final class AppState: ObservableObject {
     enum DemoState: Equatable { case idle, running, done(planned: Int, said: String), failed(String) }
 
     let defaults: UserDefaults
+    let history: HistoryStore.Access
+    /// Disclosure checks need the current recipient list, including during
+    /// legacy consent migration. Fixtures supply their own by-value inputs.
+    private let keyExists: (String) -> Bool
+    private let localEndpoint: () -> String?
     let overlay = OverlayController()
     let brain = BrainProcess()
     /// Keychain read for the brain we start; `--self-test` reads nothing.
@@ -567,6 +665,7 @@ final class AppState: ObservableObject {
     /// permission, records nothing, draws nothing on screen and stays silent.
     var quietSessions = false
     var pendingText: [PendingText] = []
+    var sourceBinding: SourceBinding?
     var forcedMode: InputMode?
     var session: ClientSession?
     let mic = MicStreamer()
@@ -577,8 +676,14 @@ final class AppState: ObservableObject {
 
     /// `store`: where settings persist (default: `AppState.store`, read once here).
     init(store: UserDefaults = AppState.store, memory: MemoryStore = MemoryStore(),
-         loginItem: LaunchAtLogin = LaunchAtLogin(), microphones: AudioInputListing = CoreAudioInputs()) {
+         loginItem: LaunchAtLogin = LaunchAtLogin(), microphones: AudioInputListing = CoreAudioInputs(),
+         history: HistoryStore.Access = .disk,
+         keyExists: @escaping (String) -> Bool = { KeychainStore.has(account: $0) },
+         localEndpoint: @escaping () -> String? = AppState.configuredLocalEndpoint) {
         self.defaults = store
+        self.history = history
+        self.keyExists = keyExists
+        self.localEndpoint = localEndpoint
         self.memory = memory
         self.loginItem = loginItem
         self.microphones = microphones
@@ -639,7 +744,7 @@ final class AppState: ObservableObject {
         voiceName = d.string(forKey: "voiceName") ?? ""
         voiceRate = d.object(forKey: "voiceRate") as? Double ?? 0.5
         pointerTolerance = PointerTolerance(rawValue: d.string(forKey: "pointerTolerance") ?? "") ?? .standard
-        tasks = HistoryStore.load()
+        tasks = history.load()
         // Before the set existed a plain flag was stored. An old `true`
         // counts as accepted for the current recipients (Live off): turning
         // Live on, or a new company, asks again.
@@ -718,12 +823,14 @@ final class AppState: ObservableObject {
     /// safety check).
     func recipients(includeLive: Bool) -> [String] {
         Disclosure.recipients(provider: provider, model: model, liveProvider: includeLive ? LiveProviders.forApp(liveProvider) : nil,
-                              openAIKey: KeychainStore.has(account: "OPENAI_API_KEY"), localBaseURL: localBaseURL,
+                              openAIKey: keyExists("OPENAI_API_KEY"), localBaseURL: localBaseURL,
                               voiceLocal: voiceStaysLocal)
     }
 
     /// Where the Local (Ollama) model runs, as the brain will read it.
-    var localBaseURL: String? {
+    var localBaseURL: String? { localEndpoint() }
+
+    private static func configuredLocalEndpoint() -> String? {
         let config = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/freefall/config.toml")
         return Disclosure.ollamaBaseURL(env: ProcessInfo.processInfo.environment,
                                         configText: try? String(contentsOf: config, encoding: .utf8))
@@ -813,13 +920,13 @@ final class AppState: ObservableObject {
     var externalBrainNote: String {
         let account = BrainLaunch.provider(named: provider).keyAccount
         return BrainLaunch.externalBrainNote(brainURL: brainURL, provider: provider,
-                                             keySaved: account.map { KeychainStore.has(account: $0) } ?? false)
+                                             keySaved: account.map(keyExists) ?? false)
     }
 
     /// Plain-words check before a real run: does the picked provider have a key?
     var missingKey: String? {
         let p = BrainLaunch.provider(named: provider)
-        guard let account = p.keyAccount, !KeychainStore.has(account: account) else { return nil }
+        guard let account = p.keyAccount, !keyExists(account) else { return nil }
         return tr("\(p.name) 需要密钥。请在“设置”的“模型”页填写。", "\(p.name) needs a key. Paste it in Settings > Models.")
     }
 
@@ -831,6 +938,7 @@ final class AppState: ObservableObject {
     private var connectionAttempt = UUID()
 
     func stopSpecialTasks() {
+        sourceBinding = nil
         laneBoard?.stopAll()
         searchBoard?.cancel()
     }
@@ -878,9 +986,7 @@ final class AppState: ObservableObject {
 
     private func suspendDesktopSession() {
         connectionAttempt = UUID()
-        session?.close()
-        session = nil
-        brainSession = nil
+        closeDesktopSession()
         status = .off
         label = .idle
         floatingNotice = nil
@@ -890,16 +996,48 @@ final class AppState: ObservableObject {
         overlay.setVisibleToCapture(false)
     }
 
+    /// A deliberate close (mode change, reconnect or quit) and a lost socket
+    /// both retire its tasks. An ordinary Stop must still wait for the server's
+    /// acknowledgement on the same session, particularly during a correction.
+    func closeDesktopSession(_ reason: TaskRecord.SessionEnd = .closed, now: Date = Date()) {
+        guard let current = session else { return }
+        let pending = awaitingTaskStart || current.busy || question != nil || insertPending || overlay.model.confirm != nil
+        // Attribute the wait to the original run before discarding its ID.
+        updateQuestion(nil, now: now)
+        let ended = TaskBook.endSession(brainSession, reason: reason, source: sourceBinding, in: &tasks, now: now)
+        if reason == .disconnected && (pending || ended) { lostTaskContext = true }
+        current.close()
+        session = nil
+        brainSession = nil
+        brainReportsVoiceLocal = nil
+        status = .off
+        label = .idle
+        awaitingTaskStart = false
+        workflowStatus = nil
+        sourceBinding = nil
+        confirmStarted.removeAll()
+        cancelInsert()
+        if !macMandarin { cancelDictation(notify: false) }
+        if writingSent { writingUnavailable() }
+        if ended { history.save(tasks) }
+        // Local recordings and independent document/chat writes do not belong
+        // to the socket. Keep their status and any previously claimed write.
+        guard !localBusy, !listening, !transcribing else { return }
+        if ended || pending {
+            overlay.model.showError(reason.note)
+        } else if [.thinking, .working, .waiting, .listening].contains(overlay.model.state) {
+            overlay.model.set(state: .idle)
+        }
+    }
+
     /// Start the local brain if needed (and allowed), then open the session.
     func connect() {
         guard searchBoard == nil, laneBoard == nil else { return }
-        awaitingTaskStart = false
-        if writingSent { writingUnavailable() }
         cancelDictation()
         let attempt = UUID()
         connectionAttempt = attempt
-        session?.close()
-        session = nil
+        closeDesktopSession()
+        awaitingTaskStart = false
         brainReportsVoiceLocal = nil  // the next brain says for itself
         // Nothing is captured or sent before the user accepted the disclosure.
         guard disclosureAccepted else {
@@ -972,9 +1110,18 @@ final class AppState: ObservableObject {
         case .reconnect:
             connect()  // re-apply the effective mode (Demo = dry run)
         case .restart:
+            // Retire the old socket before killing its service. An expected
+            // close must not be mistaken for a failure of the new session.
+            closeDesktopSession()
+            let attempt = UUID()
+            connectionAttempt = attempt
+            status = .connecting
             DispatchQueue.global().async { [self] in
                 brain.stop()
-                DispatchQueue.main.async { self.connect() }
+                DispatchQueue.main.async {
+                    guard self.connectionAttempt == attempt else { return }
+                    self.connect()
+                }
             }
         }
     }
@@ -1000,6 +1147,7 @@ final class AppState: ObservableObject {
     }
 
     func failPending(_ why: String) {
+        sourceBinding = nil
         writingUnavailable()
         if !pendingText.isEmpty && !transcribing && overlay.model.confirm == nil {
             overlay.model.showError(why)
@@ -1013,7 +1161,6 @@ final class AppState: ObservableObject {
 
     func openSession(at url: URL) {
         guard searchBoard == nil, laneBoard == nil else { return }
-        session?.close()
         var cfg = SessionConfig()
         cfg.brainURL = url
         cfg.reviewDictation = true
@@ -1046,9 +1193,18 @@ final class AppState: ObservableObject {
             cfg.speechKey = { nil }
         }
         let s = ClientSession(config: cfg, overlay: overlay)
+        bindSession(s)
+        s.start()
+    }
+
+    /// Wire callbacks before starting the socket. A fixture can exercise this
+    /// same path without opening a connection, input tap or capture stream.
+    func bindSession(_ s: ClientSession) {
+        closeDesktopSession()
         s.events.microphoneOpen = { [weak self] in self?.listening == true || self?.live == true }
         s.events.cancelDictation = { [weak self, weak s] notify in
             guard let self, let s, self.session === s else { return }
+            self.cancelInsert()
             self.cancelLocalAction()
             self.cancelDictation(notify: notify)
             if notify { self.discardCorrection() }
@@ -1064,7 +1220,7 @@ final class AppState: ObservableObject {
             let queued = self.pendingText
             self.pendingText.removeAll()
             self.awaitingTaskStart = !queued.isEmpty
-            queued.forEach { self.session?.sendText($0.text, replay: $0.replay) }
+            queued.forEach { self.sendDesktopRequest($0, session: s) }
             self.sendWritingIfReady()
             // A reconnect keeps Live on, unless the voice now stays on this Mac.
             if self.live && !self.voiceKeptLocal && !self.voiceStaysLocal {
@@ -1076,10 +1232,8 @@ final class AppState: ObservableObject {
         s.events.disconnected = { [weak self, weak s] why in
             // A session we closed on purpose (reconnect, demo) reports late; ignore it.
             guard let self, let s, self.session === s else { return }
-            if !self.macMandarin { self.cancelDictation(notify: false) }
+            self.closeDesktopSession(.disconnected)
             self.status = .unreachable(why)
-            self.awaitingTaskStart = false
-            self.workflowStatus = nil
             self.failPending(why)
             if self.live { self.endLive(notify: false) }
         }
@@ -1104,7 +1258,10 @@ final class AppState: ObservableObject {
         s.events.label = { [weak self, weak s] l in
             guard let self, let s, self.session === s else { return }
             self.label = BuddyState(label: l.label)
-            if l.label == "Paused" { self.awaitingTaskStart = false }
+            if l.label == "Paused" {
+                self.awaitingTaskStart = false
+                self.cancelInsert()
+            }
             if let phase = self.phaseLabel(l.detail) { self.workflowStatus = phase }
             if ["Listening", "Idle", "Paused"].contains(l.label) { self.workflowStatus = nil }
             if l.label == "Listening" && self.listening && self.overlay.model.confirm == nil {
@@ -1117,9 +1274,14 @@ final class AppState: ObservableObject {
             guard let s, self?.session === s else { return }
             self?.taskUpdated(t)
         }
-        s.events.commandDone = { [weak self] c, out in
-            if c.line.hasPrefix("type ") { self?.insertFinished(ok: out.ok, dryRun: c.mode == InputMode.dryRun.rawValue) }
-            self?.commandDone(c, out)
+        s.events.question = { [weak self, weak s] question in
+            guard let self, let s, self.session === s else { return }
+            self.updateQuestion(question)
+        }
+        s.events.commandDone = { [weak self, weak s] c, out in
+            guard let self, let s, self.session === s else { return }
+            if c.line.hasPrefix("type ") { self.insertFinished(ok: out.ok, dryRun: c.mode == InputMode.dryRun.rawValue) }
+            self.commandDone(c, out)
         }
         s.events.error = { [weak self, weak s] e in
             guard let self, let s, self.session === s else { return }
@@ -1133,11 +1295,19 @@ final class AppState: ObservableObject {
             }
             if e.code == "insert" || e.code == "bad_event" { self.insertFinished(ok: false, dryRun: false) }
         }
-        s.events.clock = { [weak self] c in self?.clock(c) }
+        s.events.clock = { [weak self, weak s] c in
+            guard let self, let s, self.session === s else { return }
+            self.clock(c)
+        }
         s.events.log = { NSLog("Skydiving: %@", $0) }
         status = .connecting
         session = s
-        s.start()
+    }
+
+    /// A teaching request can narrow an acting session, never upgrade a
+    /// preview or change the user's mode, target, sharing or authority.
+    func wantsGuidance(_ text: String) -> Bool {
+        forcedMode == nil && (effectiveMode == .background || effectiveMode == .drive) && GuideRequest.matches(text)
     }
 
     /// `replay`: History's "Replay in Dry-run". The title may have been written
@@ -1145,12 +1315,14 @@ final class AppState: ObservableObject {
     /// (origin "model") and it never becomes a remembered task or preference.
     func ask(_ text: String, replay: Bool = false, preserveDraft: Bool = false, pointer: ClientState.Point? = nil) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard question == nil else { questionChanged?(); return }
         guard !t.isEmpty, !localBusy, searchBoard == nil, laneBoard == nil else { return }
+        let teaching = !replay && wantsGuidance(t)
         let interruptingSpeech = dictationIsCorrection
         if dictationID != nil { cancelDictation() }
-        if !replay && forcedMode == nil && !live && !writeLocked &&
+        if !replay && forcedMode == nil && (!live || teaching) && !writeLocked &&
             (interruptingSpeech || pendingCorrection != nil || activeDesktopTask ||
-             ((!pendingText.isEmpty || session?.stopped == true) && Self.explicitCorrection(t))) {
+             (!teaching && (lostTaskContext || !pendingText.isEmpty || session?.stopped == true) && Self.explicitCorrection(t))) {
             holdCorrection(t)
             if !preserveDraft { draft = "" }
             return
@@ -1160,6 +1332,19 @@ final class AppState: ObservableObject {
             draftProblem(tr("上次写入的结果尚未核实。请先检查目标应用，关闭原草稿后再下新指令。", "Check the previous write in the target app and dismiss that draft before a new request."))
             return
         }
+        if !pendingText.isEmpty {
+            // Never flush a queued action and an instruction-only request
+            // together. A new no-action instruction supersedes unsent work.
+            if teaching {
+                pendingText.removeAll()
+            } else if pendingText.contains(where: { wantsGuidance($0.text) }) {
+                let why = tr("指引正在等待连接。请先停止或等指引结束再提交。", "Instructions are waiting for a connection. Stop or wait for them before submitting another request.")
+                floatingNotice = .failure(why)
+                voiceFeedback = why
+                return
+            }
+        }
+        if !replay { lostTaskContext = false }
         speechRetry = false
         if !preserveDraft { recognitionElapsedMS = nil }
         writeReadyMS = nil
@@ -1168,16 +1353,16 @@ final class AppState: ObservableObject {
         floatingNotice = nil
         lastDocument = nil
         if !preserveDraft { voiceFeedback = nil }
-        // A search is an ordinary task: the agent drives the real browser,
-        // then Word or TextEdit, itself. The public-search panel opens only
-        // from its own button, never in place of a request.
-        let lanes = !replay && forcedMode == nil && !live && effectiveMode == .background ? LanePlan.allocation(t) : nil
+        // Searches still use the real browser, never the optional search
+        // panel. A specific request for a cited new file can finish locally.
+        let lanes = !teaching && !replay && forcedMode == nil && !live && effectiveMode == .background ? LanePlan.allocation(t) : nil
         if let goals = lanes {
             openLanes(goals: goals)
             if laneBoard != nil, !preserveDraft { draft = "" }
             return
         }
-        if !replay && forcedMode == nil && routeDraft(t) {
+        let source = !teaching && !replay && sourceRouteAvailable ? SourceDocument.parse(t) : nil
+        if !teaching && source == nil && !replay && forcedMode == nil && routeDraft(t) {
             reviewInput = preserveDraft ? t : nil
             if !preserveDraft { draft = "" }
             // Word, TXT and Notes requests run at once; composed text is
@@ -1192,12 +1377,13 @@ final class AppState: ObservableObject {
             return
         }
         discardDraft()
+        let request = PendingText(text: t, replay: replay, source: source)
         if let session, status == .connected, disclosureAccepted {
             awaitingTaskStart = true
-            session.sendText(t, replay: replay, pointer: pointer)  // also resumes input after a stop
+            sendDesktopRequest(request, session: session, pointer: pointer)
         } else {
             // Sent once the session is up (the brain may take a few seconds to start).
-            pendingText.append(PendingText(text: t, replay: replay))
+            pendingText.append(request)
             if status != .connecting { connect() }
         }
         if !preserveDraft { draft = "" }
@@ -1261,8 +1447,25 @@ final class AppState: ObservableObject {
         connect()
     }
 
+    func updateQuestion(_ next: TaskQuestion?, now: Date = Date()) {
+        guard question != next else { return }
+        if let previous = question, let began = questionStarted,
+           let index = tasks.firstIndex(where: { $0.run == TaskBook.run(session: brainSession, task: previous.task_id) }) {
+            tasks[index].questionWaitMs = (tasks[index].questionWaitMs ?? 0) + max(0, now.timeIntervalSince(began) * 1000)
+        }
+        if next != nil {
+            answer = nil
+            answerNote = nil
+            floatingNotice = nil
+        }
+        questionStarted = next == nil ? nil : now
+        question = next
+        questionChanged?()
+    }
+
     func stop() {
         stopSpecialTasks()
+        cancelInsert()
         awaitingTaskStart = false
         pendingCorrection = nil
         steeringReview = nil
@@ -1271,8 +1474,10 @@ final class AppState: ObservableObject {
         cancelLocalAction()
         overlay.model.hideCursor()
         cancelDictation(notify: false)
+        session?.endDictationCaptureWarm()
         pendingText.removeAll()  // a request still waiting for the brain is dropped too
         session?.userStop()
+        updateQuestion(nil)
     }
 
     // MARK: - Live
@@ -1280,6 +1485,8 @@ final class AppState: ObservableObject {
     /// Live on: the mic streams continuously to the live model, which watches
     /// the screen and acts through the same safety gate and modes.
     func setLive(_ on: Bool) {
+        guard !on || (question == nil && session?.providingGuidance != true &&
+                      !pendingText.contains(where: { wantsGuidance($0.text) })) else { return }
         if on == live || (on && (localBusy || writeLocked || pendingCorrection != nil || session?.steeringInProgress == true || searchBoard != nil || laneBoard != nil)) { return }
         if !on { wantsLive = false; endLive(notify: true); return }
         // Live streams the mic to its model: refused while the voice stays on
@@ -1351,24 +1558,57 @@ final class AppState: ObservableObject {
     /// current mode (Dry run only shows it). The popover closes first so
     /// focus goes back to that app.
     func insertAnswer(after delay: TimeInterval = 0.35) {
-        guard searchBoard == nil, laneBoard == nil, let answer else { return }
+        guard let submit = prepareInsert() else { return }
+        NSApp.deactivate()
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { submit() }
+    }
+
+    /// Reserve the delay between closing the panel and restoring focus. A
+    /// late callback must not call resumeInput() after Stop, or post twice.
+    func prepareInsert() -> (() -> Void)? {
+        guard searchBoard == nil, laneBoard == nil, question == nil, pendingCorrection == nil,
+              !insertPending, !localBusy, !writeLocked, !live, !listening, !transcribing, let answer else { return nil }
         guard let session, status == .connected else {
             answerNote = tr("未连接模型服务。", "Not connected to the brain.")
-            return
+            return nil
         }
-        NSApp.deactivate()
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self, self.session === session else { return }
+        guard !activeDesktopTask else {
+            answerNote = tr("请先结束当前任务。", "Finish the current task first.")
+            return nil
+        }
+        let ticket = UUID()
+        insertTicket = ticket
+        insertPending = true
+        answerNote = tr("正在插入", "Inserting")
+        return { [weak self, weak session] in
+            guard let self, self.insertTicket == ticket else { return }
+            guard let session, self.session === session, self.status == .connected, self.answer == answer,
+                  self.question == nil, self.pendingCorrection == nil, !self.localBusy, !self.writeLocked,
+                  !self.live, !self.listening, !self.transcribing, !self.awaitingTaskStart,
+                  self.overlay.model.confirm == nil, TaskBook.activeIndex(session: self.brainSession, in: self.tasks) == nil
+            else { self.cancelInsert(); return }
+            self.insertTicket = nil
             self.insertPending = session.insertAnswer(answer)
-            self.answerNote = self.insertPending ? tr("正在插入", "Inserting") : tr("没有可插入的内容", "Nothing to insert")
+            if !self.insertPending { self.answerNote = tr("没有可插入的内容", "Nothing to insert") }
         }
     }
 
-    /// An Insert waits for its `type` command or for the brain's error.
-    var insertPending = false
+    /// A ticket exists only before handoff. Afterwards the absence of a
+    /// receipt cannot prove whether the target already accepted the input.
+    private var insertTicket: UUID?
+    @Published private(set) var insertPending = false
+
+    private func cancelInsert() {
+        guard insertPending else { return }
+        answerNote = insertTicket == nil
+            ? tr("插入结果未核实，请检查目标应用。", "Insert unverified. Check the target app.")
+            : tr("已取消插入。", "Insert cancelled.")
+        insertTicket = nil
+        insertPending = false
+    }
 
     func insertFinished(ok: Bool, dryRun: Bool) {
-        guard insertPending else { return }
+        guard insertPending, insertTicket == nil else { return }
         insertPending = false
         answerNote = !ok ? tr("未执行插入操作", "Insert did not run") : dryRun ? tr("演练结束，未输入文字", "Dry run: planned, nothing typed") : tr("已插入", "Inserted")
     }
@@ -1410,6 +1650,23 @@ final class AppState: ObservableObject {
     func taskUpdated(_ t: TaskUpdated) {
         if t.state == "active" { awaitingTaskStart = false }
         TaskBook.update(t, session: brainSession, mode: effectiveMode.rawValue, in: &tasks)
+        let run = TaskBook.run(session: brainSession, task: t.task_id)
+        if let index = tasks.firstIndex(where: { $0.run == run }) {
+            if t.state == "active", session?.providingGuidance == true { tasks[index].guidanceOnly = true }
+            if tasks[index].guidanceOnly == true {
+                // Explanations are not standing instructions or authority to
+                // hand off to the native file-delivery route.
+                rememberedTaskIDs.insert(t.task_id)
+                history.save(tasks)
+                return
+            }
+        }
+        if t.source_request != nil || (sourceBinding?.document.lookup == t.title && t.startedByUser) {
+            rememberedTaskIDs.insert(t.task_id)
+            updateSourceDocument(t)
+            history.save(tasks)
+            return
+        }
         // Corrections are not standalone instructions for future memory.
         if t.revision_id != nil { rememberedTaskIDs.insert(t.task_id) }
         // Task ids restart with each brain session; this set is cleared on connect.
@@ -1417,12 +1674,17 @@ final class AppState: ObservableObject {
            rememberedTaskIDs.insert(t.task_id).inserted {
             remember(task: t.title)
         }
-        HistoryStore.save(tasks)
+        history.save(tasks)
         demoProgress(t)
     }
 
     func commandDone(_ c: WireCommand, _ out: ExecOutcome) {
         var s = Step(id: c.cmd_id, line: c.line, text: out.ok ? Step.words(for: c.line) : tr("操作失败", "Action failed"), status: out.ok ? .done : .failed, ok: out.ok, via: out.via)
+        s.elapsedMs = session?.taskElapsedMs
+        if let config = session?.config, config.mode == .drive, config.driveConsent, config.captureEnabled,
+           !config.blankFrames, config.captureMode == .screen, !config.isPrivate, c.mode != InputMode.dryRun.rawValue {
+            s.frontAppCode = ReceiptApp.known(Apps.frontmost?.bundleIdentifier)?.rawValue
+        }
         if !out.ok {
             s.failureCode = Step.safeFailureCode(out.error)
             s.text = s.failureText
@@ -1439,7 +1701,7 @@ final class AppState: ObservableObject {
         tasks[i].steps[j].act = c.disp
         tasks[i].steps[j].app = c.app
         tasks[i].steps[j].check = c.fb
-        HistoryStore.save(tasks)
+        history.save(tasks)
     }
 }
 
@@ -1464,6 +1726,9 @@ extension Step {
         case .typeElement(_, let t): return tr("输入了“\(t)”", "Typed \"\(t)\"")
         case .focusElement: return tr("聚焦", "Focused")
         case .open(let name): return tr("打开了 \(name)", "Opened \(name)")
+        case .tile(let name, let pos):
+            if let name { return tr("调整了 \(name) 窗口位置（\(pos.rawValue)）", "Arranged \(name) (\(pos.rawValue))") }
+            return tr("调整了窗口位置（\(pos.rawValue)）", "Arranged window (\(pos.rawValue))")
         case .pointAt(_, _, let l), .pointElement(_, let l): return l.isEmpty ? tr("指向目标", "Pointed") : tr("指向“\(l)”", "Pointed at \"\(l)\"")
         case .draw(let d): return DrawWords.done(d)
         case .clearInk: return tr("清除标注", "Cleared the drawings")
@@ -1473,6 +1738,15 @@ extension Step {
 }
 
 enum HistoryStore {
+    /// A fixture can replay actual session events without reading or
+    /// overwriting history.json, even when other tests run concurrently.
+    struct Access {
+        var load: () -> [TaskRecord]
+        var save: ([TaskRecord]) -> Void
+        static let disk = Access(load: HistoryStore.load, save: HistoryStore.save)
+        static let transient = Access(load: { [] }, save: { _ in })
+    }
+
     /// Off for `--self-test`: its dry run never reads or joins the user's history.
     static var enabled = true
     static var url: URL {

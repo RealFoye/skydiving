@@ -46,6 +46,12 @@ make_app() {
     cp "$icon" "$app/Contents/Resources/$(basename "$icon")"
   fi
   if [ "$name" = Skydiving ]; then
+    if [ -n "${SKYDIVING_LOCAL_BUILD_ID:-}" ]; then
+      [ "${FREEFALL_BUILD_NAME:-}" = "skydiving-local-$SKYDIVING_LOCAL_BUILD_ID" ] || exit 2
+      case "${SKYDIVING_LOCAL_VERSION:-}" in ''|0*|.*|*.|*..*|*[!0-9.]*) exit 2 ;; esac
+      plutil -replace CFBundleVersion -string "$SKYDIVING_LOCAL_VERSION" "$app/Contents/Info.plist"
+      plutil -insert SkydivingLocalBuildID -string "$SKYDIVING_LOCAL_BUILD_ID" "$app/Contents/Info.plist"
+    fi
     # Localized permission prompts and names: en.lproj, zh-Hans.lproj.
     cp -R Resources/Localized/. "$app/Contents/Resources/"
     cp ../LICENSE ../THIRD_PARTY_NOTICES.md "$app/Contents/Resources/"

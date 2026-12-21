@@ -175,7 +175,10 @@ pub fn needs_confirmation(
     if cross_window {
         return true;
     }
-    if matches!(action, Action::Gesture(Gesture::Point(_) | Gesture::Drag(_, _))) {
+    if matches!(
+        action,
+        Action::Gesture(Gesture::Point(_) | Gesture::Drag(_, _) | Gesture::Stroke(_))
+    ) {
         return true;
     }
     if let Action::Click(name) = action

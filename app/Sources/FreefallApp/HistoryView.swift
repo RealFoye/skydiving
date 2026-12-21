@@ -60,7 +60,12 @@ struct HistoryView: View {
 
     func row(_ t: TaskRecord) -> some View {
         HStack(spacing: 8) {
-            StepGlyph(status: t.state == "active" ? .active : t.landed ? .done : .failed)
+            if t.userStopped {
+                Image(systemName: "pause.circle").foregroundStyle(P.ink2)
+                    .accessibilityLabel(tr("你已停止", "Stopped by you"))
+            } else {
+                StepGlyph(status: t.state == "active" ? .active : t.landed ? .done : .failed)
+            }
             VStack(alignment: .leading, spacing: 1) {
                 Text(t.title).font(T.body).lineLimit(1)
                 Text(t.started.formatted(date: .omitted, time: .shortened)).font(T.caption).foregroundStyle(P.ink3)
@@ -103,6 +108,11 @@ struct HistoryView: View {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(log, forType: .string)
                     }.buttonStyle(SecondaryButton())
+                    Button(tr("复制简报", "Copy summary")) {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(t.receiptSummary, forType: .string)
+                    }.buttonStyle(SecondaryButton())
+                        .help(tr("只复制操作类型、耗时、已知应用和结果。不含任务原文、窗口标题或输入内容。", "Only action types, elapsed times, known apps and results. Excludes requests, titles and typed text."))
                 }
             }
             .padding(20)
@@ -115,8 +125,13 @@ struct HistoryView: View {
         let cal = Calendar.current
         let day = cal.isDateInToday(t.started) ? tr("今天", "Today") : cal.isDateInYesterday(t.started) ? tr("昨天", "Yesterday")
             : t.started.formatted(.dateTime.day().month(.abbreviated))
-        var s = "\(day) \(t.started.formatted(date: .omitted, time: .shortened)) · \(InputMode(rawValue: t.mode)?.title ?? t.mode) · \(t.steps.count) \(tr("项操作", "actions")) · \(String(format: "%.1f s", t.duration))"
+        let mode = t.guidanceOnly == true ? tr("本次仅指引", "Instructions only") : InputMode(rawValue: t.mode)?.title ?? t.mode
+        let count = t.guidanceOnly == true ? tr("条回执", "receipts") : tr("项操作", "actions")
+        var s = "\(day) \(t.started.formatted(date: .omitted, time: .shortened)) · \(mode) · \(t.steps.count) \(count) · \(String(format: "%.1f s", t.duration))"
         if waited > 0 { s += String(format: tr("，其中等待确认 %.1f 秒", ", %.1f s of it waiting for you"), waited / 1000) }
+        if let ms = t.questionWaitMs, ms > 0 {
+            s += String(format: tr("，等待回答 %.1f 秒", ", %.1f s waiting for a reply"), ms / 1000)
+        }
         return s
     }
 
@@ -147,6 +162,10 @@ struct HistoryView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(rehearsal && s.line.hasPrefix("done ") ? tr("结束演练", "End preview") : s.line).font(T.mono).foregroundStyle(P.ink).lineLimit(1)
                 Text(caption).font(T.caption).foregroundStyle(P.ink3).lineLimit(1)
+                if !s.receiptStamp.isEmpty {
+                    Text(s.receiptStamp).font(T.caption).foregroundStyle(P.ink2).lineLimit(1)
+                        .help(tr("收到回执时距任务开始的时间和前台应用。", "Elapsed time and foreground app at receipt."))
+                }
             }
             .frame(width: 170, alignment: .leading)
             Image(systemName: s.ok ? "checkmark" : "xmark").font(.system(size: 9, weight: .bold)).foregroundStyle(s.ok ? P.canopy : P.cutaway)
@@ -169,7 +188,7 @@ struct HistoryView: View {
                 }
                 .frame(width: width, height: 10, alignment: .leading)
                 if let waited = s.waitedMs, waited > 0 {
-                    Text(String(format: "waited %.1f s for you", waited / 1000)).font(.system(size: 9.5)).foregroundStyle(P.hold)
+                    Text(String(format: tr("等待确认 %.1f 秒", "waited %.1f s for you"), waited / 1000)).font(.system(size: 9.5)).foregroundStyle(P.hold)
                 }
             }
             .help(zip(Self.clockNames, values).map { "\($0) \(Int($1)) ms" }.joined(separator: "  "))

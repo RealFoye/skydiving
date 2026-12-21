@@ -146,6 +146,16 @@ pub enum Record {
     Sleep { ms: u64 },
 }
 
+/// Losing the selected canvas or receiving Stop interrupts the next batch.
+/// A cleanup release must still get through even with no live target.
+pub fn stroke_batch(records: &[Record], live: bool, mut post: impl FnMut(&[Record]) -> usize) -> usize {
+    if live || matches!(records, [Record::Mouse { flags: 0x0004, .. }]) {
+        post(records)
+    } else {
+        0
+    }
+}
+
 /// The virtual desktop: `[x, y, width, height]` in physical pixels.
 pub type VirtualScreen = [i32; 4];
 
@@ -450,6 +460,38 @@ pub fn records_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interruption_while_drawing_releases_the_button_without_another_move() {
+        use PlannedEvent::*;
+        let events = [
+            MouseMove { x: 10., y: 10. },
+            MouseDown { button: Button::Left },
+            Sleep { ms: 5 },
+            MouseMove { x: 20., y: 20. },
+            MouseUp { button: Button::Left },
+        ];
+        let mut sent = Vec::new();
+        let mut held = Held::default();
+        let live = std::cell::Cell::new(true);
+        let result = drive(
+            &events,
+            [0, 0, 100, 100],
+            &|_| None,
+            &mut held,
+            &mut |batch| {
+                stroke_batch(batch, live.get(), |items| {
+                    sent.extend_from_slice(items);
+                    items.len()
+                })
+            },
+            &mut |_| live.set(false),
+        );
+        assert!(result.is_err());
+        assert_eq!(sent.len(), 3);
+        assert!(matches!(sent[2], Record::Mouse { flags: 4, .. }));
+        assert!(held.names().is_empty());
+    }
 
     #[test]
     fn named_letters_function_and_layout_keys() {

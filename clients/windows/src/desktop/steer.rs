@@ -1,6 +1,6 @@
 //! The desktop worker and the native button contend for the same transition.
 //! The lock never spans a call into Win32, a provider or a transport.
-use super::{Gate, Issue, Target, lanes, policy, route};
+use super::{Gate, Issue, Target, guide_request, lanes, policy, route};
 use std::sync::{
     Arc, Mutex, MutexGuard,
     atomic::{AtomicIsize, Ordering},
@@ -16,6 +16,8 @@ pub fn suitable(text: &str) -> bool {
         && lanes::independent_with_limit(text, 1800)
         && !text.chars().any(|c| matches!(c, '\u{2060}'..='\u{206f}'))
         && !route::requested_open(text)
+        && !guide_request::requested(text)
+        && !guide_request::unbound_follow_up(text)
         && !policy::is_high_risk_label(text)
         && lanes::control_allowed(text, "")
         && crate::research::suggest(text).is_none()
@@ -281,6 +283,21 @@ mod tests {
         assert_ne!(c.status().1, id);
         assert!(c.request(id).is_err());
         assert!(!c.gate.waiting());
+    }
+
+    #[test]
+    fn a_request_for_guidance_cannot_resume_an_action_session() {
+        for delta in ["教我怎么保存", "只给我步骤", "Draw a circle, do not operate."] {
+            let (c, id) = offered();
+            c.request(id).unwrap();
+            c.stopped().unwrap();
+            assert!(c.review(id, delta.into()).is_err());
+            assert!(c.approve(id, delta).is_err());
+            assert!(c.take_approved().is_err());
+            assert!(c.before_input().is_err());
+            assert!(!c.gate.waiting());
+        }
+        assert!(suitable("输入「教我怎么保存」"));
     }
 
     #[test]

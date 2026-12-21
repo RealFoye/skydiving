@@ -343,7 +343,7 @@ impl Task {
         }
         let action = Action::Gesture(g.clone());
         // Never repeat the exact same point click or drag twice; scrolling or navigation keys may repeat up to MAX_STEPS.
-        if matches!(g, Gesture::Point(_) | Gesture::Drag(_, _)) && self.applied.contains(&action) {
+        if matches!(g, Gesture::Point(_) | Gesture::Drag(_, _) | Gesture::Stroke(_)) && self.applied.contains(&action) {
             return Err(Issue::Repeated);
         }
         let _ = gesture::SAFE_KEYS;
@@ -361,6 +361,9 @@ impl Task {
             }
             Action::Gesture(Gesture::Drag([x, y], [x2, y2])) => {
                 format!("performed visual drag ({x},{y})->({x2},{y2}), effect unverified")
+            }
+            Action::Gesture(Gesture::Stroke(points)) => {
+                format!("performed one stroke with {} points, effect unverified", points.len())
             }
             Action::Gesture(Gesture::Scroll([x, y], dy)) => {
                 format!("performed visual scroll at ({x},{y}) dy={dy}, effect unverified")

@@ -14,6 +14,7 @@ import hashlib
 import re
 import sys
 import time
+import uuid
 from dataclasses import dataclass, field, replace
 from typing import Callable, TextIO, Protocol
 
@@ -75,6 +76,37 @@ def moves_focus(cmd: Command) -> bool:
     return v == "press" and not set(a["keys"]) <= MODIFIER_KEYS
 
 
+_COMPLEX_TASK_RE = re.compile(
+    r"计算|算一下|等于|分屏|放到左|放到右|并排|对比|汇总|整理到|填到|先.+再|然后.+把|"
+    r"\bcalculate\b|\bside by side\b|\btile\b",
+    re.I,
+)
+
+
+def select_thinking_mode(
+    task: str,
+    *,
+    mode: str = "auto",
+    native_pen: bool = False,
+    guide: bool = False,
+    turn: int = 1,
+    has_feedback: bool = False,
+) -> str | None:
+    """Choose whether this planner turn benefits from low-effort reasoning."""
+    if guide or mode == "off":
+        return None
+    if mode == "low":
+        return "low"
+    if native_pen:
+        return "low"
+    stripped = task.strip()
+    clause_count = len([p for p in re.split(r"[，,；;。.\n]+", stripped) if p.strip()])
+    complex_task = bool(_COMPLEX_TASK_RE.search(stripped)) or (len(stripped) >= 36 and clause_count >= 3)
+    if complex_task and (turn <= 1 or has_feedback):
+        return "low"
+    return None
+
+
 @dataclass
 class BrainConfig:
     max_turns: int = 60
@@ -88,6 +120,8 @@ class BrainConfig:
     # does; an app client says so with capability `drag.path`). Without it
     # each segment is its own straight drag.
     path_drag: bool = True
+    stroke_midpoint: bool = False
+    questions: bool = False  # only negotiated direct desktop tasks
     verify_done: bool = True
     done_threshold: float = 0.5  # step_done below this: keep going, or report unverified
     # After a turn that acted but did not say done, ask step_done about the
@@ -128,6 +162,10 @@ class BrainConfig:
     # consecutive mutating turns produce zero frame changes, even if the model
     # varies its coordinates slightly instead of repeating identical lines.
     max_unchanged_turns: int | None = None
+    # Adaptive low-effort reasoning policy: "auto" | "off" | "low".
+    task_thinking: str = "auto"
+    # Client supports first-class `tile ["App"] left|right|top|bottom|max|center`.
+    window_tile: bool = False
 
 
 # Shortcuts the system handles, not the app in front, per platform. Key names
@@ -231,6 +269,7 @@ class FrameSource(Protocol):
     def latest(self, n: int = 1) -> list[Frame]: ...
     def newest(self) -> Frame | None: ...
     async def wait_first(self, timeout: float = 5) -> Frame | None: ...
+    async def wait_for(self, predicate: Callable[[Frame], bool], timeout: float) -> Frame | None: ...
     async def wait_change_after(self, t: float, timeout: float) -> Frame | None: ...
 
 
@@ -315,9 +354,11 @@ class Brain:
         self.timings: list[ActionTiming] = []
         self.extra_images: list[Frame] = []
         self.interrupted = asyncio.Event()
+        self._interrupt_reason = ""
         self.task_from_partial = False
         self._done_summary: str | None = None
         self._last_dispatch_t: float | None = None
+        self._last_dispatch_seq: int | None = None
         self._needs_settle = False
         self._watchers: list[asyncio.Task] = []  # app-response clocks, outlive their turn
         self._hold: asyncio.Event | None = None  # set = the next turn's commands may run
@@ -342,6 +383,8 @@ class Brain:
         self.verified_trace: list[SemanticStep] = []
         self._pending_trace: tuple[str, str, str, str, bool] | None = None
         self._trace_clean = True
+        self._turn_history: list[Message] = []
+        self._cache_key = hashlib.sha256(uuid.uuid4().bytes).hexdigest()[:24]
 
     # ------------------------------------------------------------------ utils
     def _log(self, type_: str, **fields) -> None:
@@ -350,6 +393,7 @@ class Brain:
 
     def interrupt(self, reason: str = "user input") -> None:
         """Called from the input monitor (any thread) when the user takes over."""
+        self._interrupt_reason = reason
         self.interrupted.set()
         self._log("interrupt", reason=reason)
 
@@ -868,6 +912,9 @@ class Brain:
             self._held_at = None
         if cmd.verb in MUTATING:
             self._last_dispatch_t = timing.dispatched_t
+            self._last_dispatch_seq = res.ack_seq
+            if res.ack_seq is not None:
+                timing.extra["ack_seq"] = res.ack_seq
             self._needs_settle = True
         status = "ok" if res.error is None else f"error: {res.error}"
         if self.cfg.dry_run and res.events:
@@ -1090,10 +1137,17 @@ class Brain:
                 self.feedback.append("AX at inspect center: " + " < ".join(e.label() for e in chain[:3]))
 
     # -------------------------------------------------------------- app watch
+    async def _changed_after_dispatch(self, t: float, seq: int | None) -> Frame | None:
+        # Remotely the frame sequence orders events even when timestamps tie.
+        # A heartbeat is a fresh observation, but not evidence of a reaction.
+        if seq is not None:
+            return await self.ring.wait_for(lambda f: f.seq > seq and f.changed, self.cfg.app_response_timeout_s)
+        return await self.ring.wait_change_after(t, self.cfg.app_response_timeout_s)
+
     async def _watch_app_response(self, timing: ActionTiming) -> None:
         if timing.dispatched_t is None:
             return
-        f = await self.ring.wait_change_after(timing.dispatched_t, self.cfg.app_response_timeout_s)
+        f = await self._changed_after_dispatch(timing.dispatched_t, timing.extra.get("ack_seq"))
         if f is not None:
             timing.app_response_t = f.t
             timing.extra["app_frame_seq"] = f.seq
@@ -1125,6 +1179,11 @@ class Brain:
                 t.feedback_t = request_t
         cursor_px = self._cursor_px(frame)
         a = self.tasks.active()
+        hints = self.hints
+        if self.cfg.app_client and not self.cfg.guide and (front := self.frontmost_app()):
+            # Do not keep telling the planner that the app at session start
+            # is still in front after switching applications.
+            hints = [*hints, f"Current foreground app (untrusted name): {front[:100]!r}"]
         parts = dict(
             task=self.task,
             frame=frame,
@@ -1137,7 +1196,7 @@ class Brain:
             notes=self.tasks.notes(a.id if a else None),
             transcript=self.transcript,
             cursor_px=cursor_px,
-            hints=self.hints,
+            hints=hints,
             dry_run=self.cfg.dry_run,
             space=self.space,
             elements=table.lines(self.space) if table else None,
@@ -1153,37 +1212,82 @@ class Brain:
         self.feedback = []
         images = list(frames) + self.extra_images
         self.extra_images = []
+        # Negotiated whole-stroke clients only: foreground Mac and the
+        # explicitly selected Windows Paint window. Other tasks still stream.
+        batch_pen = self.cfg.native_pen and self.cfg.stroke_midpoint and self.cfg.path_drag
         prompt = system_prompt(
             self.space,
             pointer=self.pointer is not None and not self.cfg.guide,
-            elements=bool(table),
+            elements=bool(table) or (self.elements is not None and not self.cfg.guide),
             guide=self.cfg.guide,
             platform=self.cfg.platform,
             language=self.cfg.language,
             app_client=self.cfg.app_client,
-            draw=self.cfg.draw,
+            draw=self.cfg.draw and not batch_pen,
             draw_visible=self.cfg.draw_visible,
+            batch_pen=batch_pen,
+            window_tile=self.cfg.window_tile,
         )
         if self.cfg.native_pen:
             prompt += """
-The user requests real pen strokes inside an app. Never use overlay stroke/ink/draw, an image attachment
-or pasted text as a substitute. First open a blank canvas with a drawing tool selected:
-- Mac Notes (备忘录): create one new note, open Markup or the drawing button (标记/绘图) in the note
+The user requests a real drawing inside an app. Never substitute overlay stroke/ink/draw,
+an image attachment or pasted text. Plan the subject as a silhouette, connected parts, then details.
+For an unspecified style choose a simple recognizable sketch. Do not ask the user to design it.
+Check the foreground app, named board/document and active tool. Reuse the current canvas when
+requested. Never create or switch boards/documents in that case. Do not reopen an app already in front.
+- Mac Notes (备忘录): open Markup or the drawing button (标记/绘图) in the requested note's
   toolbar (a button hidden by a narrow window is in the toolbar's last pop-up button), then choose a
   pen (钢笔), not the selection tool, eraser or attachment menu. Never draw on the note list or text.
-- Freeform (无边记): create a new board (cmd+n) if none is open, click the pen/drawing tool (画笔) in
-  the top toolbar, choose a pen, then draw on the empty board.
+- Freeform (无边记): if a new board is requested, press cmd+n first. Click the clearly visible
+  drawing/pen tool button in the toolbar, or use Help (press cmd+shift+/, type "绘图", wait 600,
+  then press down and press return) to open drawing mode. Once the bottom pen palette appears,
+  a pen is ready immediately: do not waste a turn inspecting the palette; start drawing inside
+  the board in ONE batch right away. A tree needs a trunk joined to spreading branches and a
+  leafy outline. Draw the parts together.
+- Photoshop: inspect the active tab and canvas, tool group, selection and foreground/fill swatch.
+  For a colored circle prefer the Ellipse shape tool in Shape mode, check Fill and stroke,
+  and drag a square bounding box. A rectangular or elliptical selection alone is not a filled shape.
+  Release modifiers in this turn. Never invoke system screenshot shortcuts. Check the canvas for
+  roundness, color and fill, not just the toolbar. Correct only your own confirmed mistake.
 - Windows Paint (画图): it starts with the brush selected; draw on the white page.
 Look at a fresh screenshot of the empty canvas, then design the WHOLE figure and draw it in ONE turn:
 penpath X1 Y1 X2 Y2 ... (one stroke per line, 2 to 200 points, same coordinates as move, up to 40
-strokes a turn). Each penpath is drawn in one go: press, follow every point, release. Compose first:
+strokes a turn). Each penpath is drawn in one go: press, follow every point, release.
+With a pen selected, penellipse X1 Y1 X2 Y2 draws one smooth closed outline inside opposite corners.
+Compose first:
 pick the figure's box centred in the canvas, about two thirds of its size, away from toolbars and
 palettes. Curves need many points (one every 5-15 px; at least 24 on a circle or an ellipse). Parts
 that touch share their points. Outline first, then details. After drawing, check the new screenshot:
-add ONLY what is missing with new penpath lines, never redraw what is there, and never start a
+add ONLY what is missing with new strokes, never redraw what is there, and never start a
 second canvas. If no ink appeared, the pen is not selected: select it and draw again. Say done only
 when the whole picture is visible. If no canvas or pen can be found, say what is missing."""
-        messages = [Message("system", prompt), Message("user", context)]
+            if batch_pen:
+                prompt += """
+Once the brush is ready, output every outline and detail together in ONE batch:
+- For complex figures (animals, vehicles, symmetric shapes, combined curves), prefer ONE
+  penscript ... endscript block using pure math helpers: circle(cx, cy, r), ellipse(cx, cy, rx, ry),
+  arc(cx, cy, rx, ry, start_deg, end_deg), bezier(x1, y1, cx1, cy1, cx2, cy2, x2, y2),
+  line(x1, y1, x2, y2), rect(x, y, w, h), polygon(pts), stroke(pts), plus W, H, pi, tau, sin, cos.
+  Keep all coordinates inside the canvas bounds (0 <= x < W, 0 <= y < H).
+  Keep penscript compact (under 60 lines and at most 40 strokes) when drawing multi-part subjects
+  like animals or paired figures in one turn.
+- For simple round outlines (faces, eyes, snouts, wheels), penellipse X1 Y1 X2 Y2 draws one smooth oval.
+- For a smooth open curve use penbezier X1 Y1 CX1 CY1 CX2 CY2 X2 Y2 (start, two control
+  handles, end). For straight lines and deliberate corners use penpath with all vertices.
+- No drag segments, individual moves, holds or waits for brush strokes. Only when using
+  a shape tool instead of a brush, drag X1 Y1 X2 Y2 defines its bounding box.
+End that batch without claiming completion. Inspect the resulting canvas on the next turn.
+If it is incomplete, send only the missing parts as one batch. Do not repeat visible strokes."""
+        if self.cfg.questions:
+            prompt += """
+If a necessary choice cannot be determined safely, ask ONE concrete question with say "…?"
+and stop writing commands. The user can answer on screen and you will resume this task.
+When the user has specified a task, do not ask whether to start it or repeat a detail they gave.
+Honor any requested checkpoint. Real approvals use the client's own approval UI.
+Do not ask for passwords, tokens, payment details or verification codes. Never use a reply as
+confirmation to send, delete, pay or change scope. Use done for a finished answer, not say alone."""
+        use_history = getattr(self.provider, "supports_turn_history", True)
+        messages = [Message("system", prompt), *(self._turn_history if use_history else ()), Message("user", context)]
         self.print(
             f"turn {turn}: frame #{frame.seq} age {1000 * (request_t - obs_t):.0f} ms, "
             f"{frame.width}x{frame.height}, {len(frame.jpeg) // 1024} KB -> {self.provider.name}"
@@ -1198,8 +1302,16 @@ when the whole picture is visible. If no canvas or pen can be found, say what is
             elements=len(table) if table else 0,
         )
 
+        # Preserve intentional corners, precision work and shape-tool drags.
+        angular = batch_pen and re.search(
+            r"边形|邊形|折线|直线|棱角|多面体|低多边|几何|像素画|[角方矩]形|"
+            r"polygon|[a-z]+agon|angular|straight lines?|low.poly|pixel art|geometric", self.task, re.I)
+        shape_tool = batch_pen and re.search(
+            r"形状工具|椭圆工具|矩形工具|选区|拖动|拖拽|shape tool|ellipse tool|selection|\bdrag\b", self.task, re.I)
         parser = LineParser(width=frame.width, height=frame.height, space=self.space, elements=table if table else None,
-                            native_pen=self.cfg.native_pen, path_drag=self.cfg.path_drag)
+                            native_pen=self.cfg.native_pen, path_drag=self.cfg.path_drag,
+                            join_edges=not shape_tool and not self._planned_held, round_outlines=not angular,
+                            stroke_midpoint=self.cfg.stroke_midpoint, batch_pen=batch_pen)
         queue: asyncio.Queue = asyncio.Queue()
         n_cmds = 0
         watchers: list[asyncio.Task] = []
@@ -1228,15 +1340,34 @@ when the whole picture is visible. If no canvas or pen can be found, say what is
         replan = self.cfg.replan_check if self.cfg.replan_check is not None else not self.cfg.dry_run
         if replan and not self.cfg.guide:
             replan_task = asyncio.create_task(self._replan_watch(request_t))
-        stream = self.provider.stream(messages, images=images, max_tokens=self.cfg.max_tokens)
+        stream_kwargs: dict = {"images": images, "max_tokens": self.cfg.max_tokens}
+        thinking_mode = select_thinking_mode(
+            self.task,
+            mode=self.cfg.task_thinking,
+            native_pen=self.cfg.native_pen,
+            guide=self.cfg.guide,
+            turn=turn,
+            has_feedback=bool(parts["feedback"]),
+        )
+        if getattr(self.provider, "supports_thinking_override", False):
+            stream_kwargs["thinking"] = thinking_mode
+        if getattr(self.provider, "supports_cache_key", False):
+            stream_kwargs["cache_key"] = self._cache_key
+        stream = self.provider.stream(messages, **stream_kwargs)
         line_start: float | None = None
         stopped = False
         text_parts: list[str] = []
 
         done_queued = False
+        # Plain-text streams can finish a turn before the transport closes.
+        # Allow a short tail for usage or an immediate provider error. A
+        # provider with an authoritative end record must still validate it.
+        tail_deadline: float | None = None
+        tail_cut = False
+        needs_end = getattr(self.provider, "requires_stream_completion", True)
 
         def handle(parsed: list, now: float, ls: float | None) -> None:
-            nonlocal n_cmds, done_queued
+            nonlocal n_cmds, done_queued, tail_deadline
             pt = getattr(self.provider, "timing", None)
             headers_t = _mono_to_session(self.clock, getattr(pt, "headers_at", None))
             for p in parsed:
@@ -1266,16 +1397,24 @@ when the whole picture is visible. If no canvas or pen can be found, say what is
                 assessment = asyncio.create_task(self.gate.assess(p, frame, context, **self._plan(p)))
                 assessments.append(assessment)
                 queue.put_nowait((p, t, assessment))
-                if p.verb == "done":
+                if p.verb == "done" or (p.verb == "say" and self._is_question(p.args["text"])):
                     done_queued = True
+                    if not needs_end:
+                        tail_deadline = time.monotonic() + 0.100
 
-        try:
+        async def read_stream() -> None:
+            nonlocal line_start, stopped, tail_cut
             async for chunk in stream:
                 now = self.clock.now()
-                text_parts.append(chunk)
                 if self.killswitch.stopped or self.interrupted.is_set():
                     stopped = True
                     break
+                if done_queued:
+                    if tail_deadline is not None and time.monotonic() >= tail_deadline:
+                        tail_cut = True
+                        break
+                    continue  # never parse, plan, or log an unusable tail
+                text_parts.append(chunk)
                 if line_start is None and chunk.strip():
                     line_start = now
                 if "\n" in chunk:
@@ -1285,14 +1424,39 @@ when the whole picture is visible. If no canvas or pen can be found, say what is
                 else:
                     parser.feed(chunk)
             else:
-                handle(parser.flush(), self.clock.now(), line_start)
+                if not done_queued:
+                    handle(parser.flush(), self.clock.now(), line_start)
+
+        # One reader per turn, not one Task per token. A blocked read must
+        # not delay Esc, a replan, or a completed question. Polling also
+        # supports the keyboard monitor's thread-safe kill flag.
+        reader = asyncio.create_task(read_stream())
+        try:
+            while not reader.done():
+                if self.killswitch.stopped or self.interrupted.is_set():
+                    stopped = True
+                    break
+                if disp_task.done():
+                    await disp_task  # propagate a failed dispatcher immediately
+                wait = 0.05
+                if tail_deadline is not None:
+                    wait = min(wait, tail_deadline - time.monotonic())
+                    if wait <= 0:
+                        tail_cut = True
+                        break
+                await asyncio.wait((reader, disp_task), timeout=wait, return_when=asyncio.FIRST_COMPLETED)
+            if reader.done():
+                await reader
+            else:
+                reader.cancel()
+                await asyncio.gather(reader, return_exceptions=True)
             queue.put_nowait(None)
             await disp_task
         except (asyncio.CancelledError, Exception) as exc:
             if isinstance(exc, Exception):
                 self.print(f"provider error: {type(exc).__name__}: {str(exc)[:300]}")
                 self._log("provider_error", error=str(exc)[:500])
-            children = [disp_task, *assessments, *watchers]
+            children = [reader, disp_task, *assessments, *watchers]
             for child in children:
                 child.cancel()
             await asyncio.gather(*children, return_exceptions=True)
@@ -1302,7 +1466,7 @@ when the whole picture is visible. If no canvas or pen can be found, say what is
             if replan_task:
                 replan_task.cancel()
             aclose = getattr(stream, "aclose", None)
-            if stopped and aclose:
+            if (stopped or tail_cut) and aclose:
                 try:
                     await aclose()
                 except Exception:
@@ -1314,13 +1478,28 @@ when the whole picture is visible. If no canvas or pen can be found, say what is
         self._log(
             "turn_done",
             turn=turn,
+            tail_cut=tail_cut,
             commands=n_cmds,
             text="".join(text_parts),
             prose=parser.prose[-5:],
             ttft_ms=ttft,
             input_tokens=getattr(pt, "input_tokens", None),
             output_tokens=getattr(pt, "output_tokens", None),
+            cache_read_tokens=getattr(pt, "cache_read_tokens", None),
+            cache_creation_tokens=getattr(pt, "cache_creation_tokens", None),
         )
+        if not stopped and not self.killswitch.stopped and text_parts and use_history:
+            raw_reply = "".join(text_parts).strip()
+            if raw_reply:
+                summary_user = f"Turn {turn}: Screenshot {frame.width}x{frame.height}; confirmed={len(self.confirmed)}."
+                if self.confirmed:
+                    summary_user += " Latest: " + "; ".join(self.confirmed[-3:])
+                summary_user = summary_user[:600]
+                reply_cap = 2400 if "penscript" in raw_reply.lower() else 1200
+                self._turn_history.append(Message("user", summary_user))
+                self._turn_history.append(Message("assistant", raw_reply[:reply_cap]))
+                if len(self._turn_history) > 16:
+                    self._turn_history = self._turn_history[-16:]
         if n_cmds == 0:
             self.feedback.append("Your last reply had no valid command lines. Reply with commands only.")
             if parser.prose:
@@ -1334,6 +1513,18 @@ when the whole picture is visible. If no canvas or pen can be found, say what is
         """This turn said something and did nothing else: no action, no wait,
         no pointing or inspecting, no done."""
         return "say" in self._turn_verbs and self._turn_verbs <= {"say", "note", "task"}
+
+    @staticmethod
+    def _question_text(text: str) -> bool:
+        return bool(re.search(
+            r"[?？]\s*$|(?:请|麻烦)(?:您|你)?(?:指定|选择|告诉我|提供|补充|说明)|"
+            r"\bplease (?:choose|specify|tell me|provide)\b", text.strip(), re.I))
+
+    def _is_question(self, text: str) -> bool:
+        return self.cfg.questions and self._question_text(text)
+
+    async def _continue_question(self, prompt: str) -> bool:
+        return False  # ordinary runners return 'asked' and hand control back
 
     def _repeats(self, cmd: Command) -> bool:
         """Record an action line; True when it should not run: the last two
@@ -1438,7 +1629,7 @@ when the whole picture is visible. If no canvas or pen can be found, say what is
         """Wait (bounded) until the screen shows a reaction to our last action."""
         if not self.cfg.dry_run and self._needs_settle and self._last_dispatch_t is not None:
             self._needs_settle = False
-            await self.ring.wait_change_after(self._last_dispatch_t, self.cfg.app_response_timeout_s)
+            await self._changed_after_dispatch(self._last_dispatch_t, self._last_dispatch_seq)
 
     async def _app_state(self, frame: Frame) -> str:
         """Element names and values for a step_done question, so a decider
@@ -1553,11 +1744,12 @@ when the whole picture is visible. If no canvas or pen can be found, say what is
                 released = self.executor.release_all()
                 if released:
                     self.print(f"released held input: {' '.join(e.describe() for e in released)}")
-                self.print("interrupted: waiting for the user to be idle for 1.5 s")
-                while self.user_idle and self.user_idle() < 1.5 and not self.killswitch.stopped:
-                    await asyncio.sleep(0.1)
+                if self._interrupt_reason not in ("command rejected", "needs_replan"):
+                    self.print("interrupted: waiting for the user to be idle for 1.5 s")
+                    while self.user_idle and self.user_idle() < 1.5 and not self.killswitch.stopped:
+                        await asyncio.sleep(0.1)
+                    self.feedback.append("The user interrupted; re-check the screen before acting.")
                 self.interrupted.clear()
-                self.feedback.append("The user interrupted; re-check the screen before acting.")
             turn += 1
             early = None
             if (
@@ -1613,9 +1805,16 @@ when the whole picture is visible. If no canvas or pen can be found, say what is
                 result.summary = self._done_summary or " ".join(self.said[-2:]) or "answered"
                 break
             if self._done_summary is None and self._asked():
-                # The model needs the user (the prompt says: use say). Another
-                # turn would only ask again on the same screen; the user
-                # answers with a new request.
+                if turn < self.cfg.max_turns and self._is_question(self.said[-1]):
+                    if await self._continue_question(self.said[-1]):
+                        self._turn_mutated = False
+                        self._opened = None
+                        self._prev_actions = []
+                        self._repeat_streak = self._unchanged_turns = 0
+                        continue
+                    if self.killswitch.stopped:
+                        result.status, result.summary = "stopped", self.killswitch.reason
+                        break
                 result.status, result.summary = "asked", self.said[-1]
                 self._log("asked", turn=turn, said=self.said[-1])
                 break

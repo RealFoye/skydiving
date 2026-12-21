@@ -209,6 +209,58 @@ fn layout_fn(layout: HKL) -> impl Fn(char) -> Option<i16> {
 
 impl WinInput {
     fn drive(&mut self, events: &[PlannedEvent], target: Option<TargetBinding>) -> Result<&'static str, String> {
+        self.drive_with(events, target, &mut send)
+    }
+
+    /// Screen-space positions have already been mapped from the selected
+    /// window. Check its root HWND too, including other windows of this PID.
+    pub fn stroke(
+        &mut self,
+        events: &[PlannedEvent],
+        target: TargetBinding,
+        window: isize,
+        live: impl Fn() -> bool,
+    ) -> Result<&'static str, String> {
+        use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor};
+        let expected = probe::hwnd(window);
+        if !live()
+            || !events.iter().all(|event| match event {
+                PlannedEvent::MouseMove { x, y } => {
+                    // SAFETY: query only, without taking focus.
+                    let root = unsafe {
+                        GetAncestor(
+                            WindowFromPoint(POINT {
+                                x: *x as i32,
+                                y: *y as i32,
+                            }),
+                            GA_ROOT,
+                        )
+                    };
+                    root == expected
+                }
+                PlannedEvent::MouseDown {
+                    button: freefall_client_core::lines::Button::Left,
+                }
+                | PlannedEvent::MouseUp {
+                    button: freefall_client_core::lines::Button::Left,
+                }
+                | PlannedEvent::Sleep { .. } => true,
+                _ => false,
+            })
+        {
+            return Err("off_target_window".into());
+        }
+        self.drive_with(events, Some(target), &mut |batch| {
+            keys::stroke_batch(batch, live(), send)
+        })
+    }
+
+    fn drive_with(
+        &mut self,
+        events: &[PlannedEvent],
+        target: Option<TargetBinding>,
+        post: &mut dyn FnMut(&[Record]) -> usize,
+    ) -> Result<&'static str, String> {
         // SAFETY: GetAsyncKeyState only reads key state.
         keys::modifier_guard(
             &|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0,
@@ -243,14 +295,9 @@ impl WinInput {
             )?;
         }
         let (screen, layout) = screen_and_layout();
-        keys::drive(
-            events,
-            screen,
-            &layout_fn(layout),
-            &mut self.held,
-            &mut send,
-            &mut |ms| std::thread::sleep(Duration::from_millis(ms)),
-        )?;
+        keys::drive(events, screen, &layout_fn(layout), &mut self.held, post, &mut |ms| {
+            std::thread::sleep(Duration::from_millis(ms))
+        })?;
         Ok("hid-events")
     }
 }

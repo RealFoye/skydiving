@@ -185,6 +185,7 @@ impl Job {
             Event::Guide(_)
             | Event::Mark(..)
             | Event::Preview(_)
+            | Event::Question(_)
             | Event::LanePreview(..)
             | Event::Contents(..)
             | Event::LocalOcr(_) => self.cancel(issue(Issue::InvalidPlan)),
@@ -379,6 +380,7 @@ fn prepare(owner: isize, assignment: Assignment, handle: &LaneHandle) -> (Reques
     let (events, rx) = mpsc::channel();
     let (reply, answers) = mpsc::channel();
     let request = Request {
+        citation: None,
         steer: None,
         lane: Some(handle.clone()),
         auto_actions: false,
@@ -392,6 +394,7 @@ fn prepare(owner: isize, assignment: Assignment, handle: &LaneHandle) -> (Reques
         owner,
         t: assignment.target.clone(),
         gate: handle.gate().clone(),
+        started_at: Instant::now(),
         since: Instant::now(),
         events,
         reply: answers,

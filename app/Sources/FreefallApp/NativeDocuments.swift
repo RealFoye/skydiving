@@ -97,6 +97,20 @@ enum NativeDocument {
         return url
     }
 
+    /// No user-supplied path or model-selected filename. Build and check the
+    /// package before the last cancellation/target check, then create once.
+    static func saveSource(_ document: SourceDocument, body: String, directory: URL,
+                           claim: () throws -> Void) throws -> URL {
+        let attributes = try directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+        guard directory.isFileURL, attributes.isDirectory == true, attributes.isSymbolicLink == false,
+              !body.isEmpty else { throw Problem.unavailable }
+        let url = directory.appendingPathComponent(document.filename)
+        let data = document.plain ? Data(body.utf8) : try docx(body)
+        try claim()
+        try writeVerified(data, to: url)
+        return url
+    }
+
     @MainActor static func picture() throws -> Data {
         let r = ImageRenderer(content: PigDrawing().frame(width: 640, height: 520))
         r.scale = 2

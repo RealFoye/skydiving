@@ -51,13 +51,14 @@ from .. import __version__
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 TOOL_NAME = "freefall_commands"
-MAX_LINES_PER_CALL = 24
+MAX_LINES_PER_CALL = 80
 MAX_LINE_CHARS = 2000
 
 TOOL_DESCRIPTION = (
     "Hand Skydiving the next command lines to run on the user's Mac. Each string is one command in the "
     'Skydiving grammar from your instructions (for example: press cmd+t, click 412 230, type "hello", '
-    'done "summary"). Skydiving checks every line with its safety gate before anything happens.'
+    'done "summary"). A penscript ... endscript block may be passed as lines in lines (indentation is '
+    "preserved inside the block). Skydiving checks every line with its safety gate before anything happens."
 )
 TOOL_SPEC: dict[str, Any] = {
     "type": "function",
@@ -81,8 +82,9 @@ TOOL_SPEC: dict[str, Any] = {
 
 TOOL_PREAMBLE = (
     "You are running inside Skydiving through the Codex CLI. You have exactly one tool, "
-    f"{TOOL_NAME}. Deliver this turn's command lines by calling {TOOL_NAME} once with all of them, "
-    "then end your turn. Do not write the commands as chat text and do not use any other tool.\n\n"
+    f"{TOOL_NAME}. Deliver this turn's command lines by calling {TOOL_NAME} once with all of them. "
+    "After the tool call returns, reply 'ok' only with no explanation or extra reasoning, and end your "
+    "turn immediately. Do not write the commands as chat text and do not use any other tool.\n\n"
 )
 
 # Codex features turned off for the Freefall process, when this Codex version
@@ -689,20 +691,38 @@ async def close_all() -> None:
 
 # ------------------------------------------------------------------------ provider
 def split_lines(raw: Any) -> list[str]:
-    """Tool arguments -> clean command lines (strings only, no blank lines, capped)."""
+    """Tool arguments -> clean command lines (strings only, no blank lines, capped).
+
+    Indentation is preserved inside `penscript ... endscript` blocks so loops
+    and helper functions parse cleanly.
+    """
     items = raw.get("lines") if isinstance(raw, dict) else raw
     if isinstance(items, str):
         items = [items]
     if not isinstance(items, list):
         return []
     out: list[str] = []
+    in_script = False
     for item in items[:MAX_LINES_PER_CALL]:
         if not isinstance(item, str):
             continue
         for line in item.replace("\r", "\n").split("\n"):
-            line = line.strip()
-            if line:
-                out.append(line[:MAX_LINE_CHARS])
+            stripped = line.strip()
+            if not stripped:
+                continue
+            marker = stripped.strip("`").strip().lower()
+            if in_script:
+                if marker in {"endscript", "end_penscript"}:
+                    in_script = False
+                    out.append(stripped[:MAX_LINE_CHARS])
+                else:
+                    out.append(line.rstrip()[:MAX_LINE_CHARS])
+            else:
+                if marker in {"penscript", "begin_penscript"}:
+                    in_script = True
+                out.append(stripped[:MAX_LINE_CHARS])
+            if len(out) >= MAX_LINES_PER_CALL:
+                return out[:MAX_LINES_PER_CALL]
     return out[:MAX_LINES_PER_CALL]
 
 
@@ -724,6 +744,8 @@ def build_input(messages: Sequence[Message], images: Sequence[Frame]) -> tuple[s
 class ChatGPTProvider:
     """Plans with the user's ChatGPT plan through their own Codex CLI."""
 
+    requires_stream_completion = True  # validate tool requests and turn/completed
+    supports_turn_history = False  # each stream() opens a fresh ephemeral thread
     supports_images = True
     supports_audio_in = False
     coordinate_space = "pixels"
@@ -837,8 +859,7 @@ class ChatGPTProvider:
                                 "contentItems": [
                                     {
                                         "type": "inputText",
-                                        "text": f"Skydiving received {len(lines)} line(s). Each one goes through its safety "
-                                        "gate; you will see the result in the next screenshot. End your turn now.",
+                                        "text": f"Skydiving received {len(lines)} line(s). Reply 'ok' and end your turn immediately without reasoning.",
                                     }
                                 ],
                             },

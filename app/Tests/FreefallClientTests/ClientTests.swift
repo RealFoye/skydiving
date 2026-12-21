@@ -130,6 +130,24 @@ import Testing
         #expect(s.backend(for: WireCommand(cmdID: "c", line: "press #1", mode: "dry-run"))?.targetApp == "FixtureApp")
     }
 
+    @Test func currentCanvasIsOnlyForDirectForegroundTasks() {
+        var config = SessionConfig()
+        #expect(!ClientSession(config: config).capabilities.contains("canvas.identity"))
+        config.mode = .drive
+        config.driveConsent = true
+        #expect(ClientSession(config: config).capabilities.contains("canvas.identity"))
+        config.captureMode = .app
+        #expect(!ClientSession(config: config).capabilities.contains("canvas.identity"))
+        var task = TaskUpdated(taskID: "1", state: "active", title: "draw", origin: "user")
+        task.canvas_target = "freeform"
+        #expect(CanvasPin(task) != nil)
+        task.origin = "model"
+        #expect(CanvasPin(task) == nil)
+        task.origin = "user"
+        task.canvas_target = "unknown"
+        #expect(CanvasPin(task) == nil)
+    }
+
     @Test func failedChordReleasesPostedModifier() {
         final class FailingPoster: EventPoster {
             var sent = [OSEvent]()
@@ -142,6 +160,39 @@ import Testing
         let ex = Executor(mode: .drive, poster: poster)
         #expect(!ex.execute(.press(keys: ["cmd", "a"]), mapping: nil).ok)
         #expect(poster.sent.map(\.kind) == [.keyDown, .keyUp])
+        #expect(ex.held.isEmpty)
+    }
+
+    @Test func interruptedStrokeLiftsWithoutClosingTheShape() {
+        for changeOwner in [false, true] {
+            let poster = RecordingPoster()
+            let ex = Executor(mode: .drive, poster: poster)
+            ex.frontmostPID = { changeOwner && poster.log.count >= 2 ? 456 : 123 }
+            let events = [OSEvent(.mouseDown, x: 10, y: 20), OSEvent(.mouseDrag, x: 30, y: 40),
+                          OSEvent(.mouseDrag, x: 50, y: 60), OSEvent(.mouseUp, x: 50, y: 60)]
+            do {
+                try ex.postPlan(events, for: .stroke(points: []), to: .system) {
+                    changeOwner || poster.log.count < 2
+                }
+                Issue.record("the tail of the stroke was not cancelled")
+            } catch {
+                #expect(String(describing: error) == "stale_target")
+            }
+            #expect(poster.log.map { $0.0.kind } == [.mouseDown, .mouseDrag, .mouseUp])
+            #expect(poster.log.last?.0.x == nil)
+            #expect(ex.held.isEmpty)
+            #expect(ex.releaseAll().isEmpty)
+        }
+    }
+
+    @Test func backgroundStrokeStaysWithItsProcessWhenFocusChanges() throws {
+        let poster = RecordingPoster()
+        let ex = Executor(mode: .background, poster: poster)
+        ex.frontmostPID = { Issue.record("background input must not depend on foreground"); return nil }
+        let events = [OSEvent(.mouseDown, x: 10, y: 20), OSEvent(.mouseDrag, x: 30, y: 40), OSEvent(.mouseUp, x: 30, y: 40)]
+        try ex.postPlan(events, for: .stroke(points: []), to: .process(123), continuing: { true })
+        #expect(poster.log.map { $0.0 } == events)
+        #expect(poster.log.allSatisfy { $0.1 == .process(123) })
         #expect(ex.held.isEmpty)
     }
 
@@ -354,6 +405,7 @@ import Testing
 
     @MainActor @Test func stopCancelsWaitAndQueue() async throws {
         let s = ClientSession(config: SessionConfig())
+        s.confirmContextProvider = { ConfirmContext(frontmostApp: "Fixture") }
         var results = [String]()
         s.events.commandDone = { cmd, _ in results.append(cmd.cmd_id) }
         s.queue = [

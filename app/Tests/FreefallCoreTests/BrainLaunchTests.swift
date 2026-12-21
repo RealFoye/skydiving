@@ -3,6 +3,15 @@ import Testing
 @testable import FreefallCore
 
 @Suite struct BrainLaunchTests {
+    @Test func localRevisionComesFromTheRunningLocalBundleOnly() {
+        let id = UUID().uuidString
+        #expect(BrainLaunch.localRevision(["SkydivingLocalBuildID": id, "CFBundleVersion": "66"]) == "v66")
+        #expect(BrainLaunch.localRevision(["SkydivingLocalBuildID": id, "CFBundleVersion": "66.1"]) == "v66")
+        #expect(BrainLaunch.localRevision(["SkydivingLocalBuildID": id, "CFBundleVersion": "67"]) == "v67")
+        #expect(BrainLaunch.localRevision(["CFBundleVersion": "6"]) == nil)
+        #expect(BrainLaunch.localRevision(["SkydivingLocalBuildID": "invalid", "CFBundleVersion": "66"]) == nil)
+        #expect(BrainLaunch.localRevision(["SkydivingLocalBuildID": id, "CFBundleVersion": "0.1.0"]) == nil)
+    }
     static let fake = "sk-or-v1-" + String(repeating: "x", count: 16)  // synthetic, built at runtime
     @Test func providerSpecUsesModelOrDefault() {
         #expect(BrainLaunch.spec(provider: "OpenRouter", model: "google/gemini-3.1-flash-lite") == "openrouter:google/gemini-3.1-flash-lite")
@@ -110,6 +119,28 @@ import Testing
         #expect(recorded.arguments == ["-m", "freefall.cli", "serve", "--host", "127.0.0.1", "--port", "8765", "--provider", "fake:demo"])
         let near = try command(nil, files: ["/src/freefall/pyproject.toml", "/src/freefall/.venv/bin/python"])
         #expect(near.executable == "/src/freefall/.venv/bin/python")
+    }
+
+    @Test func localBuildUsesOnlyItsMatchingCheckout() throws {
+        let id = UUID().uuidString
+        let root = "/src/side by side"
+        let bundle = root + "/app/build/skydiving-local-\(id)/Skydiving.app"
+        let marker = root + "/.venv/.skydiving-local-\(id)"
+        let available: Set<String> = [marker, root + "/.venv/bin/python", root + "/pyproject.toml",
+                                      root + "/src/freefall/__init__.py", "/old/py", "/old/pyproject.toml",
+                                      "/usr/bin/uv", BrainLaunch.bundledPython(bundlePath: bundle)]
+        func run(_ path: String, _ token: String, _ files: Set<String>) throws -> BrainLaunch.Command {
+            try BrainLaunch.pythonCommand(["-m", "freefall.cli"], install: .init(python: "/old/py", root: "/old"),
+                                          bundlePath: path, uvCandidates: ["/usr/bin/uv"], localID: token, exists: files.contains)
+        }
+        let local = try run(bundle, id, available)
+        #expect(local.executable == root + "/.venv/bin/python")
+        #expect(local.arguments == ["-I", "-B", "-u", "-m", "freefall.cli"])
+        for item in [marker, root + "/.venv/bin/python", root + "/src/freefall/__init__.py", root + "/pyproject.toml"] {
+            #expect(throws: BrainLaunch.LaunchError.notInstalled) { try run(bundle, id, available.subtracting([item])) }
+        }
+        #expect(throws: BrainLaunch.LaunchError.notInstalled) { try run("/Applications/Skydiving.app", id, available) }
+        #expect(throws: BrainLaunch.LaunchError.notInstalled) { try run(bundle, "../old", available) }
     }
 
     @Test func prefersTheBrainBundledInTheApp() throws {

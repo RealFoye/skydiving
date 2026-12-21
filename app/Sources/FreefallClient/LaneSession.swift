@@ -98,7 +98,7 @@ public final class LaneSession {
     private var now: Double { client.clock.now() }
     private var live: Bool { !progress.ended && gate.ticket(lane.id) != nil }
 
-    public func start() { start(using: { $0.connectLane() }) }
+    public func start() { start(using: { $0.connectOnce() }) }
 
     func start(using open: (BrainConnection) -> Void) {
         guard live, timer == nil else { return }

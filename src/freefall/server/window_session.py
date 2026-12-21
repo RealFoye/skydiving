@@ -21,9 +21,10 @@ from .session import Session
 
 _LIMIT = 3_100_000
 _BINARY = 1 << 31
+_CANVASES = {"mspaint.exe", "photoshop.exe", "krita.exe", "paintdotnet.exe", "inkscape.exe", "whiteboard.exe"}
 _EVENTS = frozenset({
     "ax.elements", "media.frame.meta", "client.state", "computer.command.results",
-    "confirm.reply", "input.text.append", "computer.input.nack", "ax.result",
+    "confirm.reply", "input.text.append", "computer.input.nack", "ax.result", "task.answer",
 })
 
 
@@ -131,6 +132,11 @@ class WindowSession(Session):
             allowed.append(["ax.elements", "draw"])
         if not self.lane and self.controls_only and data.get("mode") == "background":
             allowed.append(["ax.elements", "task.steer"])
+        if not self.lane and data.get("mode") == "background":
+            allowed += [features + ["task.questions"] for features in allowed]
+            if (not self.controls_only and data.get("client") == "freefall-windows/gui"
+                    and isinstance(app, str) and app.lower() in _CANVASES):
+                allowed.append(["ax.elements", "drag.path", "task.questions"])
         if self.lane and (not self.controls_only or (self._factory and self.lane.platform != "windows")):
             raise ValueError("lane requires a control-only connection")
         if (data.get("capture") != "app" or not isinstance(app, str) or not app.strip()
@@ -141,6 +147,7 @@ class WindowSession(Session):
                 or data.get("full_authority", False) is not False):
             raise ValueError("only one bound target is allowed")
         await super().create(data)
+        self.window_strokes = "drag.path" in self.capabilities
 
     async def receive(self, msg):
         if isinstance(msg, bytes):
@@ -152,6 +159,9 @@ class WindowSession(Session):
         data = event["data"]
         if kind not in _EVENTS or not isinstance(data, dict) or event.get("session") != self.id:
             raise ValueError("event outside the window session")
+        if kind == "task.answer" and (self.lane or self.mode != "background"
+                                      or "task.questions" not in self.capabilities):
+            raise ValueError("question not negotiated for this window")
         if self.lane:
             if kind == "client.state":
                 paused = data.get("lane_paused")
@@ -182,7 +192,8 @@ class WindowSession(Session):
                 raise ValueError("unexpected media")
         if kind == "input.text.append":
             correction = self._started and self.revision and set(data) == {"text", "revision_id"}
-            if ((not correction and (self._started or set(data) != {"text"})) or not isinstance(data.get("text"), str)
+            source = (not self.lane and self.mode == "background" and set(data) == {"text", "source_request"})
+            if ((not correction and (self._started or (set(data) != {"text"} and not source))) or not isinstance(data.get("text"), str)
                     or not 0 < len(data["text"].strip()) <= 1800
                     or self.elements.latest is None or self.elements.latest.frame_seq != self.ring.seq):
                 raise ValueError("one request on a fresh observation required")
@@ -201,7 +212,9 @@ class WindowSession(Session):
             raise ValueError("old observation")
         table_id = data.get("table")
         if data.get("unchanged") is True:
-            if "elements" in data or not previous or previous.table != table_id or not previous.fits(*frame):
+            # A bitmap canvas may have zero UIA controls. Its empty table
+            # still has a checked id, size and observation sequence.
+            if "elements" in data or previous is None or previous.table != table_id or not previous.fits(*frame):
                 raise ValueError("unknown table")
         elif (not isinstance(table_id, str) or table_id in self._tables or len(self._tables) >= 256
               or not isinstance(data.get("elements"), list) or len(data["elements"]) > 150):
@@ -312,8 +325,10 @@ async def run_session(factory, pictures, *, pipes=None):
     if type(pictures) is not bool:
         raise ValueError("missing image permission")
     # Fixed settings, no user configuration, environment credentials or notes.
+    # Use the desktop planner's 37e budget (60 turns / 15 minutes). The
+    # window, permissions and client-side review remain strictly local.
     cfg = Config(provider="window-session", decider="local", stt_language="zh",
-                 app_response_timeout_s=0.65, max_seconds=540, max_turns=16,
+                 app_response_timeout_s=0.65,
                  data_dir="", app_notes=False, log_sessions=False)
     hub = Hub(cfg, session_factory=lambda cfg, ws: WindowSession(cfg, ws, factory=factory, pictures=pictures))
     await hub.websocket(pipes or SessionPipes())

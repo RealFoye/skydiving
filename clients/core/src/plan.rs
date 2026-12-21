@@ -186,6 +186,7 @@ pub fn plan(line: &Line, map: &Mapping) -> Result<Vec<PlannedEvent>, String> {
         Line::Move { x, y } => vec![at(*x, *y)?],
         Line::Click { x, y, button, count } => std::iter::once(at(*x, *y)?).chain(click(*button, *count)).collect(),
         Line::Double { x, y } => std::iter::once(at(*x, *y)?).chain(click(Button::Left, 2)).collect(),
+        Line::Stroke { .. } => return Err("strokes require a checked window".into()),
         Line::Drag { x1, y1, x2, y2 } => vec![
             at(*x1, *y1)?,
             MouseDown { button: Button::Left },

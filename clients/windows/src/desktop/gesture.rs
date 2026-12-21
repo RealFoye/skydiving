@@ -12,6 +12,7 @@ pub const MAX_SCROLL: i32 = 12;
 pub enum Gesture {
     Point([i32; 2]),
     Drag([i32; 2], [i32; 2]),
+    Stroke(Vec<[i32; 2]>),
     Scroll([i32; 2], i32),
     Key(&'static str),
 }
@@ -101,7 +102,7 @@ impl Gesture {
     pub fn wire_op(&self) -> &'static str {
         match self {
             Self::Point(_) => "point",
-            Self::Drag(_, _) => "drag",
+            Self::Drag(_, _) | Self::Stroke(_) => "drag",
             Self::Scroll(_, _) => "scroll",
             Self::Key(_) => "press",
         }
@@ -131,6 +132,31 @@ impl Gesture {
 
     pub fn path(&self, bounds: [i32; 4]) -> Result<Vec<[i32; 2]>, Issue> {
         match *self {
+            Self::Stroke(ref path) => {
+                if !(3..=200).contains(&path.len()) {
+                    return Err(Issue::InvalidPlan);
+                }
+                let mut out = vec![map_point(path[0], bounds)?];
+                let mut length = 0;
+                for &p in &path[1..] {
+                    let [x, y] = *out.last().ok_or(Issue::InvalidPlan)?;
+                    let [u, v] = map_point(p, bounds)?;
+                    let d = (u - x).abs().max((v - y).abs());
+                    if d == 0 {
+                        continue;
+                    }
+                    length += d;
+                    let steps = (d + 7) / 8;
+                    if out.len() + steps as usize > 257 {
+                        return Err(Issue::InvalidPlan);
+                    }
+                    out.extend((1..=steps).map(|i| [x + (u - x) * i / steps, y + (v - y) * i / steps]));
+                }
+                if length < 9 {
+                    return Err(Issue::InvalidPlan);
+                }
+                Ok(out)
+            }
             Self::Point(a) | Self::Scroll(a, _) => Ok(vec![map_point(a, bounds)?]),
             Self::Drag(a, b) => {
                 let [x, y] = map_point(a, bounds)?;
@@ -147,6 +173,20 @@ impl Gesture {
 
     pub fn preview_box(&self, bounds: [i32; 4]) -> Result<Option<[i32; 4]>, Issue> {
         match *self {
+            Self::Stroke(_) => {
+                let path = self.path(bounds)?;
+                let [x, y] = path[0];
+                let mut rect = [x, y, x, y];
+                for [u, v] in path {
+                    rect = [rect[0].min(u), rect[1].min(v), rect[2].max(u), rect[3].max(v)];
+                }
+                Ok(Some([
+                    (rect[0] - 10).max(bounds[0]),
+                    (rect[1] - 10).max(bounds[1]),
+                    (rect[2] + 10).min(bounds[2]),
+                    (rect[3] + 10).min(bounds[3]),
+                ]))
+            }
             Self::Point(a) | Self::Scroll(a, _) => Ok(Some(guide_box(a, bounds)?)),
             Self::Drag(a, b) => {
                 let [x1, y1] = map_point(a, bounds)?;
@@ -192,7 +232,7 @@ impl Gesture {
                     MouseUp { button: Button::Left },
                 ])
             }
-            Self::Drag(_, _) => {
+            Self::Drag(_, _) | Self::Stroke(_) => {
                 let pts = self.path(bounds)?;
                 let stride = (pts.len() / 32).max(1);
                 let mut out = Vec::with_capacity(pts.len() * 2 + 2);
@@ -218,6 +258,46 @@ impl Gesture {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn closed_stroke_uses_every_vertex_with_one_press_and_release() {
+        let bounds = [-1100, 50, -100, 550];
+        let path = vec![[100, 100], [310, 750], [600, 300], [100, 100]];
+        let gesture = Gesture::Stroke(path.clone());
+        let points = gesture.path(bounds).unwrap();
+        assert_eq!(points.first(), points.last());
+        for p in path {
+            assert!(points.contains(&map_point(p, bounds).unwrap()));
+        }
+        assert!(
+            points
+                .windows(2)
+                .all(|p| (p[0][0] - p[1][0]).abs() <= 8 && (p[0][1] - p[1][1]).abs() <= 8)
+        );
+        let events = gesture.events(bounds).unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, PlannedEvent::MouseDown { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, PlannedEvent::MouseUp { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(gesture.preview_box(bounds).unwrap(), Some([-1010, 90, -490, 435]));
+        for bad in [
+            vec![[100, 100]; 3],
+            vec![[500, 500], [1300, 100], [100, 100]],
+            vec![[1, 1]; 201],
+            vec![[1, 1], [999, 999], [1, 1], [999, 999]],
+        ] {
+            assert!(Gesture::Stroke(bad).events(bounds).is_err());
+        }
+    }
     #[test]
     fn bounded_drag_never_leaves_frame_and_releases() {
         let bounds = [-1100, 50, -100, 550];

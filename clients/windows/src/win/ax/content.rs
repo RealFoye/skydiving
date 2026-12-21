@@ -35,6 +35,15 @@ fn visible_text(node: &IUIAutomationElement) -> Option<String> {
 
 impl WinAx {
     pub fn contents(&self, t: &Target) -> Result<Vec<Row>, Issue> {
+        self.read_contents(t, false)
+    }
+
+    pub(super) fn citation_text(&self, t: &Target) -> Result<String, Issue> {
+        let rows = self.read_contents(t, true)?;
+        Ok(rows.into_iter().map(|row| row.text).collect::<Vec<_>>().join(" "))
+    }
+
+    fn read_contents(&self, t: &Target, citation: bool) -> Result<Vec<Row>, Issue> {
         let h = probe::hwnd(t.window);
         let same = || probe::pid_of(h) == t.pid && probe::start_time(t.pid) == Some(t.created);
         if !same() {
@@ -50,11 +59,12 @@ impl WinAx {
             if root.CurrentNativeWindowHandle().ok() != Some(h) {
                 return Err(Issue::Stale);
             }
-            let mut stack = vec![(root, 0)];
+            let mut stack = vec![(root, 0, false)];
+            let mut documents = 0;
             let mut count = 0;
             let mut total = 0;
             let mut rows = Vec::new();
-            while let Some((node, depth)) = stack.pop() {
+            while let Some((node, depth, in_document)) = stack.pop() {
                 count += 1;
                 if count > MAX_NODES || depth > MAX_DEPTH {
                     return Err(Issue::Unavailable);
@@ -70,7 +80,21 @@ impl WinAx {
                 if !plain() {
                     continue;
                 }
-                if [UIA_TextControlTypeId, UIA_EditControlTypeId, UIA_DocumentControlTypeId].contains(&ty)
+                if citation && ty == UIA_EditControlTypeId {
+                    continue;
+                }
+                if citation && ty == UIA_DocumentControlTypeId {
+                    if in_document || !node.CurrentIsOffscreen().is_ok_and(|off| !off.as_bool()) {
+                        continue;
+                    }
+                    documents += 1;
+                    if documents != 1 {
+                        return Err(Issue::SourceChanged);
+                    }
+                }
+                let document = in_document || ty == UIA_DocumentControlTypeId;
+                if (!citation || document)
+                    && [UIA_TextControlTypeId, UIA_EditControlTypeId, UIA_DocumentControlTypeId].contains(&ty)
                     && node.CurrentIsOffscreen().is_ok_and(|v| !v.as_bool())
                     && node
                         .CurrentBoundingRectangle()
@@ -125,7 +149,7 @@ impl WinAx {
                         return Err(Issue::Unavailable);
                     }
                     for i in (0..n).rev() {
-                        stack.push((kids.GetElement(i).map_err(|_| Issue::Unavailable)?, depth + 1));
+                        stack.push((kids.GetElement(i).map_err(|_| Issue::Unavailable)?, depth + 1, document));
                     }
                 }
             }

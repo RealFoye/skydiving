@@ -180,6 +180,10 @@ public final class Executor {
     // MARK: - Execute
 
     public func execute(_ cmd: Command, mapping: Mapping?) -> ExecOutcome {
+        execute(cmd, mapping: mapping, continuing: { true })
+    }
+
+    func execute(_ cmd: Command, mapping: Mapping?, continuing: () -> Bool) -> ExecOutcome {
         let selection = selectedAll
         selectedAll = nil
         // Guide never acts: refused before planning, so nothing is posted or held.
@@ -190,6 +194,7 @@ public final class Executor {
             return ExecOutcome(ok: false, error: "bad_command: element commands need an element table", via: "none")
         }
         if case .open(let name) = cmd { return open(name) }
+        if case .tile(let target, let position) = cmd { return tile(target, position: position) }
         // The picture travels with the wire command; the session calls copyPicture.
         if case .copyRegion = cmd { return copyPicture(nil) }
         var planHeld = held
@@ -260,19 +265,40 @@ public final class Executor {
             }
             let t = clock.now()
             do {
-                try postAll(planned, to: .system)
+                try postPlan(planned, for: cmd, to: .system, continuing: continuing)
             } catch {
                 return ExecOutcome(ok: false, error: "\(error)", via: "hid-events", planned: planned, cursor: cursor)
             }
             return ExecOutcome(ok: true, via: planned.isEmpty ? "noop" : "hid-events", postedAt: t, planned: planned, cursor: cursor)
         case .background:
-            return background(cmd, planned: planned, planHeld: planHeld, cursor: cursor, selection: selection)
+            return background(cmd, planned: planned, planHeld: planHeld, cursor: cursor, selection: selection, continuing: continuing)
         }
     }
 
-    func postAll(_ evs: [OSEvent], to target: PostTarget) throws {
+    private struct InterruptedGesture: Error, CustomStringConvertible {
+        var description: String { "stale_target" }
+    }
+
+    // A long stroke can contain thousands of events. Stop must be able to
+    // cancel the tail while halt() is waiting for the serial input queue.
+    func postPlan(_ evs: [OSEvent], for cmd: Command, to target: PostTarget, continuing: () -> Bool) throws {
+        switch cmd {
+        case .stroke:
+            let owner = target == .system ? frontmostPID() : nil
+            try postAll(evs, to: target, drawing: true) {
+                continuing() && (owner == nil || self.frontmostPID() == owner)
+            }
+        case .drag:
+            try postAll(evs, to: target, continuing: continuing)
+        default:
+            try postAll(evs, to: target)
+        }
+    }
+
+    func postAll(_ evs: [OSEvent], to target: PostTarget, drawing: Bool = false, continuing: () -> Bool = { true }) throws {
         do {
             for e in evs {
+                guard continuing() else { throw InterruptedGesture() }
                 try poster.post(e, to: target)
                 if e.kind != .sleep { postedCount += 1 }
                 let at = e.x.flatMap { x in e.y.map { CGPoint(x: x, y: $0) } }
@@ -292,12 +318,16 @@ public final class Executor {
                 if let at { lastPoint = at }
             }
         } catch {
+            // A cancelled pen must lift at the last posted point. Dragging it
+            // back to its origin would draw an extra line across the canvas.
+            if drawing { pressedAt = nil }
             releaseAll()
             throw error
         }
     }
 
-    func background(_ cmd: Command, planned: [OSEvent], planHeld: HeldState, cursor: CGPoint?, selection: SelectedAll?) -> ExecOutcome {
+    func background(_ cmd: Command, planned: [OSEvent], planHeld: HeldState, cursor: CGPoint?, selection: SelectedAll?,
+                    continuing: () -> Bool) -> ExecOutcome {
         func fail(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none", planned: planned, cursor: cursor) }
 
         switch cmd {
@@ -352,7 +382,7 @@ public final class Executor {
         // Fallback: events to the process; the real pointer stays put.
         let t = clock.now()
         do {
-            try postAll(planned, to: .process(pid))
+            try postPlan(planned, for: cmd, to: .process(pid), continuing: continuing)
         } catch {
             return fail("\(error)")
         }
@@ -670,6 +700,74 @@ public final class Executor {
             lastPID = pid
         }
         return ExecOutcome(ok: true, via: "workspace", postedAt: t, observed: ["open": kind])
+    }
+
+    /// Arrange a window on its screen (left/right/top/bottom/max/center).
+    /// Replaceable in tests to avoid calling Accessibility APIs.
+    public lazy var performTile: (String?, TilePosition) -> String? = { [unowned self] name, position in
+        let pid: pid_t?
+        if let name, !name.trimmingCharacters(in: .whitespaces).isEmpty {
+            if let found = Apps.find(name)?.processIdentifier {
+                pid = found
+            } else if case .app(let path) = self.resolveOpen(name) {
+                pid = self.runningPID(path)
+            } else {
+                pid = nil
+            }
+        } else {
+            pid = self.targetPID(at: nil)
+        }
+        guard let pid, pid != self.ownPID else { return "no_target_app" }
+        guard let window = AXNode.application(pid: pid).allWindows.first else { return "tile_failed" }
+        guard let mainScreen = NSScreen.screens.first else { return "tile_failed" }
+        let mainHeight = mainScreen.frame.height
+        let screen: NSScreen
+        if let current = window.frame {
+            let cocoaMidY = mainHeight - current.midY
+            let mid = CGPoint(x: current.midX, y: cocoaMidY)
+            screen = NSScreen.screens.first { $0.frame.contains(mid) } ?? mainScreen
+        } else {
+            screen = mainScreen
+        }
+        let visible = screen.visibleFrame
+        let quartzVisible = CGRect(
+            x: visible.origin.x,
+            y: mainHeight - (visible.origin.y + visible.height),
+            width: visible.width,
+            height: visible.height
+        )
+        let desired = position.frame(in: quartzVisible)
+        var pt = desired.origin
+        var sz = desired.size
+        guard let posVal1 = AXValueCreate(.cgPoint, &pt),
+              let sizeVal = AXValueCreate(.cgSize, &sz) else { return "tile_failed" }
+        // Position -> Size -> Position avoids macOS clamping a resize against the old edge.
+        let moved1 = window.set(kAXPositionAttribute, posVal1)
+        let resized = window.set(kAXSizeAttribute, sizeVal)
+        let moved2 = window.set(kAXPositionAttribute, posVal1)
+        return (moved1 || resized || moved2) ? nil : "tile_failed"
+    }
+
+    func tile(_ name: String?, position: TilePosition) -> ExecOutcome {
+        func fail(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none") }
+        if mode == .guide { return fail(Self.guideRefusal) }
+        if let name, !name.trimmingCharacters(in: .whitespaces).isEmpty {
+            if let target = resolveOpen(name) {
+                if case .app(let path) = target, !isTargetApp(path) {
+                    return fail("off_target_app")
+                }
+            } else if targetApp != nil {
+                return fail("off_target_app")
+            }
+        }
+        if mode == .dryRun {
+            return ExecOutcome(ok: true, via: "dry-run", postedAt: clock.now(), observed: ["tile": position.rawValue])
+        }
+        let t = clock.now()
+        if let err = performTile(name, position) {
+            return fail(err)
+        }
+        return ExecOutcome(ok: true, via: "ax-tile", postedAt: t, observed: ["tile": position.rawValue])
     }
 
     // MARK: - copy X Y W H

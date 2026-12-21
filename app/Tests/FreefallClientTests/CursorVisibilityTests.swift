@@ -123,6 +123,7 @@ import Testing
     @Test func oldTaskUpdatesDoNotHideANewTargetAndStopIsImmediate() {
         let m = makeModel()
         let session = ClientSession(config: SessionConfig(), overlay: OverlayController(model: m))
+        session.captureStarter = {}
         func event(_ id: String, _ state: String) {
             session.handle(Envelope(type: EventType.taskUpdated, ts: 0,
                                     data: ["task_id": .string(id), "state": .string(state)]))

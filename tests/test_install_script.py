@@ -22,6 +22,142 @@ DMG = "Skydiving-macOS.dmg"
 APPIMAGE = "Skydiving-linux-x86_64.AppImage"
 
 
+@pytest.mark.skipif(shutil.which("sh") is None, reason="requires a POSIX shell")
+@pytest.mark.parametrize("scenario", [
+    "new", "old-venv", "failed-check", "wrong-tag", "zero-tests", "failed-tests",
+    "missing-baseline", "missing-requests", "missing-client", "missing-app",
+    "signed", "wrong-revision", "wrong-signer", "adhoc-reference", "missing-reference",
+    "signer-changed", "failed-registration", "failed-signed-tests", "different-requirement",
+    "signed-rebuild", "failed-render",
+])
+def test_local_mac_build_never_reuses_the_active_checkout(tmp_path, scenario):
+    """Only the wrapper is real. All platform commands and build steps are local stubs."""
+    root = tmp_path / "space in name"
+    tag = "428A4C5F-768B-4F28-A33A-53DEBB626741"
+
+    def script(name: str, body: str):
+        target = root / name
+        target.parent.mkdir(exist_ok=True, parents=True)
+        target.write_text("#!/bin/sh\nset -eu\n" + body + "\n", encoding="utf-8", newline="\n")
+        target.chmod(0o755)
+
+    script("bin/uname", "echo Darwin")
+    script("bin/uuidgen", f"echo {tag}")
+    reported_id = "wrong" if scenario == "wrong-tag" else "$SKYDIVING_LOCAL_BUILD_ID"
+    reported_rev = "6" if scenario == "wrong-revision" else "$SKYDIVING_LOCAL_VERSION"
+    script("bin/plutil", f"""
+test "$1" = "-extract"
+case "$6" in
+  *skydiving-local-earlier/*) echo 71.2; exit 0 ;;
+  *skydiving-local-previous-major/*) echo 70.9; exit 0 ;;
+esac
+case "$2" in
+  SkydivingLocalBuildID) echo "{reported_id}" ;;
+  CFBundleVersion) echo "{reported_rev}" ;;
+  *) exit 1 ;;
+esac
+""")
+    signed = scenario in {"signed", "signed-rebuild", "failed-render", "wrong-signer", "adhoc-reference", "signer-changed",
+                          "failed-registration", "failed-signed-tests", "different-requirement"}
+    cert = "a" * 40
+    if signed:
+        (tmp_path / "skydiving/app/build/skydiving-37e/Skydiving.app").mkdir(parents=True)
+    if scenario == "signed-rebuild":
+        for build in ("earlier", "previous-major"):
+            previous = root / f"app/build/skydiving-local-{build}/Skydiving.app/Contents/Info.plist"
+            previous.parent.mkdir(parents=True)
+            previous.touch()
+    if scenario in {"signer-changed", "missing-reference"}:
+        (root / ".venv").mkdir()
+        (root / ".venv/.skydiving-local-checkout").touch()
+        (root / ".venv/.skydiving-local-signer").write_text("b" * 40)
+    requirement = f'identifier "dev.realfoye.skydiving" and certificate leaf = H"{cert}"'
+    original = "cdhash invalid" if scenario == "adhoc-reference" else requirement
+    built = "cdhash changed" if scenario == "different-requirement" else requirement
+    script("bin/codesign", f"""
+if [ "$1" = -dr ]; then
+    case "$3" in
+      *skydiving-37e/*) echo 'designated => {original}' >&2 ;;
+      *) echo 'designated => {built}' >&2 ;;
+    esac
+elif [ "$1" = --verify ] && [ "$#" -gt 3 ]; then
+    test "$3" = '-R={requirement}'
+    test "{scenario}" != wrong-signer
+    echo verified > verified
+fi
+""")
+    script("bin/swift", """
+test "$1" = -
+test "$2" = "$PWD/app/build/$FREEFALL_BUILD_NAME/Skydiving.app"
+test -f verified
+test -f renderer
+cat > registration
+grep -q LSRegisterURL registration
+grep -q urlForApplication registration
+""" + ("exit 1" if scenario == "failed-registration" else ""))
+    script("bin/py", f"""
+if [ "$#" = 3 ]; then
+    test "$*" = "-I -B -"
+    cat >/dev/null
+else
+    test "$4" = "$PWD/app/build/$FREEFALL_BUILD_NAME/Skydiving.app"
+    test -f verified
+    cat > renderer
+    grep -q -- '--render-onboarding' renderer
+    test "{scenario}" != failed-render
+fi
+""")
+    script("scripts/install.sh", 'test "$*" = "--isolated --brain"\nmkdir -p .venv/bin\ncp bin/py .venv/bin/python')
+    bundle = 'test "$FREEFALL_BUILD_NAME" = "skydiving-local-$SKYDIVING_LOCAL_BUILD_ID"\n'
+    if scenario == "signed-rebuild":
+        bundle += 'test "$SKYDIVING_LOCAL_VERSION" = 71.3\n'
+    if signed:
+        bundle += f'test "$FREEFALL_SIGN_ID" = "{cert}"\ntest "$FREEFALL_SIGN_TIMESTAMP" = none\n'
+    script("app/scripts/bundle.sh", bundle)
+    checks = """
+test "$1" = "--filter"
+test "$3" = "--no-parallel"
+for expected in LocalBaselineTests QuestionTests FullAuthoritySessionTests DesktopSessionTests GuideRequestTests ProtocolSpecTests \\
+    typedAndSpokenSearchesGoStraightToTheAgent fullAuthorityIsAnInformedIdleOptInAndSendsMessagesWithoutAClick \\
+    aFreshInstallSendsDictationWithoutAClick theReviewSettingHoldsDictationUntilConfirmed \\
+    documentsRunWithoutAClickButMessagesAndRehearsalWait; do
+  case "$2" in *"$expected"*) ;; *) exit 2 ;; esac
+done
+"""
+    for name, marker in [
+        ("baseline", "SKYDIVING_LOCAL_BASELINE_RAN"),
+        ("requests", "SKYDIVING_LOCAL_GUIDE_REQUESTS_RAN"),
+        ("client", "SKYDIVING_LOCAL_GUIDE_CLIENT_RAN"),
+        ("app", "SKYDIVING_LOCAL_GUIDE_APP_RAN"),
+    ]:
+        if scenario not in {"zero-tests", f"missing-{name}"}:
+            checks += f"echo {marker}\n"
+    if scenario in {"failed-tests", "failed-signed-tests"}:
+        checks += "exit 1\n"
+    script("app/scripts/test.sh", checks)
+    script("scripts/check.sh", "exit 1" if scenario == "failed-check" else 'test -n "$FREEFALL_BUILD_NAME"')
+    shutil.copyfile(ROOT / "scripts" / "build-local-mac.sh", root / "scripts" / "build-local-mac.sh")
+    if scenario == "old-venv":
+        (root / ".venv").mkdir()
+    active = root / "Library/Application Support/Skydiving/brain.json"
+    active.parent.mkdir(parents=True)
+    active.write_bytes(b"old")
+    result = subprocess.run(
+        ["sh", "-c", 'unset FREEFALL_SIGN_ID; export PATH="$PWD/bin:$PATH" HOME="$PWD"; sh scripts/build-local-mac.sh'],
+        cwd=root, capture_output=True, timeout=20,
+    )
+    success = scenario in {"new", "signed", "signed-rebuild"}
+    assert (result.returncode == 0) == success, result.stderr
+    assert (root / "registration").exists() == (scenario in {"signed", "signed-rebuild", "failed-registration"})
+    assert (root / "renderer").exists() == (scenario in {"signed", "signed-rebuild", "failed-registration", "failed-render"})
+    if scenario in {"signed", "signed-rebuild"}:
+        assert (root / ".venv/.skydiving-local-signer").read_text().strip() == cert
+    assert active.read_bytes() == b"old"
+    assert (root / ".venv" / f".skydiving-local-{tag}").exists() == success
+    if scenario == "old-venv":
+        assert not list((root / ".venv").iterdir())
+
+
 def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 

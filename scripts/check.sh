@@ -17,7 +17,8 @@ for name in p["license-files"]:
 PY
 .venv/bin/python -m freefall.cli --version
 if [ "$#" = 0 ]; then
-  app='app/build/Skydiving.app'
+  case "${FREEFALL_BUILD_NAME:-}" in *[!A-Za-z0-9_-]*) echo "Invalid build name" >&2; exit 2 ;; esac
+  app="app/build/${FREEFALL_BUILD_NAME:+$FREEFALL_BUILD_NAME/}Skydiving.app"
   codesign --verify --strict "$app"
   test -x "$app/Contents/MacOS/Skydiving"
   for name in LICENSE THIRD_PARTY_NOTICES.md; do cmp "$name" "$app/Contents/Resources/$name"; done

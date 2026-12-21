@@ -58,8 +58,12 @@ class Step:
 
 def native_drawing(text):
     request = plain_request(text)
-    return (bool(re.search(r"画笔|绘制|手绘|涂鸦|画一|画个|画小|\b(draw|sketch|paint)\b", request, re.I))
-            and not re.search(r"插图|图片附件|插入图片|png|不要画|别画|don't draw", request, re.I))
+    return (bool(re.search(
+        r"画笔|绘制|手绘|涂鸦|画(?:一|个|小|出|上|颗|棵|只|朵|条|树|圆|[红橙黄绿蓝紫黑白]色?)|"
+        r"\b(draw|sketch|paint)\b", request, re.I))
+        and not re.search(
+            r"插图|图片附件|插入图片|png|(?:不要|别|无需|不用)(?:再)?(?:画|绘制|手绘)|"
+            r"\b(?:don't|do not|never) (?:draw|sketch|paint)\b", request, re.I))
 
 
 def compound(text):
@@ -320,8 +324,15 @@ async def run_workflow(session, brain, task, provider_for_step, action_brain, *,
             # Verification may already have observed the post-action view.
             # A static desktop need not deliver another frame after that.
             last_input = getattr(operator, "_last_dispatch_t", None)
+            last_seq = getattr(operator, "_last_dispatch_seq", None)
+
+            def after_input(frame):
+                # Use the actual input's receipt. A later note/done ACK
+                # must not discard the only update the client published.
+                return frame.seq > last_seq if last_seq is not None else frame.t > last_input
+
             if last_input is not None and not await timed(
-                    "wait_update", index, session.ring.wait_for(lambda f: f.t > last_input, 5)):
+                    "wait_update", index, session.ring.wait_for(after_input, 5)):
                 return RunResult("unverified", error="Waiting for the updated screen")
         return result
 

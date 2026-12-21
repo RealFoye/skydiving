@@ -49,6 +49,11 @@ pub enum Line {
         x2: i64,
         y2: i64,
     },
+    /// Only the negotiated window client can parse this variant. Never
+    /// reduce a multi-point line to its first segment in a generic client.
+    Stroke {
+        points: Vec<[i64; 2]>,
+    },
     Scroll {
         x: i64,
         y: i64,
@@ -109,6 +114,7 @@ impl Line {
                 Some((x, y))
             }
             Line::Drag { x1, y1, .. } => Some((x1, y1)),
+            Line::Stroke { ref points } => points.first().map(|&[x, y]| (x, y)),
             _ => None,
         }
     }
@@ -285,12 +291,18 @@ pub fn parse(line: &str) -> Result<Line, String> {
             x: int(toks.next())?,
             y: int(toks.next())?,
         },
-        "drag" => Line::Drag {
-            x1: int(toks.next())?,
-            y1: int(toks.next())?,
-            x2: int(toks.next())?,
-            y2: int(toks.next())?,
-        },
+        "drag" => {
+            let drag = Line::Drag {
+                x1: int(toks.next())?,
+                y1: int(toks.next())?,
+                x2: int(toks.next())?,
+                y2: int(toks.next())?,
+            };
+            if toks.next().is_some() {
+                return Err("multi-point drag requires a negotiated window".into());
+            }
+            drag
+        }
         "scroll" => Line::Scroll {
             x: int(toks.next())?,
             y: int(toks.next())?,
@@ -405,6 +417,7 @@ mod tests {
             Line::NoInput { verb: "say".into() }
         );
         assert_eq!(parse("drag 1 2 3 4").unwrap().point(), Some((1, 2)));
+        assert!(parse("drag 1 2 3 4 5 6").is_err());
         assert_eq!(parse("hold Control").unwrap(), Line::Hold { key: "control".into() });
         assert_eq!(
             parse("hold mouse").unwrap(),

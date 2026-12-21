@@ -4,6 +4,7 @@ use super::*;
 use freefall_client_core::backend::Input as _;
 use freefall_client_core::privacy::TargetBinding;
 use freefall_windows::agent::{self, Mode, Next, Planner, Task};
+use freefall_windows::citation::Document as CitedDocument;
 use freefall_windows::desktop::content::{self, Row, Selection};
 use freefall_windows::desktop::gesture::{self, Gesture};
 use freefall_windows::desktop::policy::{self, AutoConfirm};
@@ -23,17 +24,28 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::core::BSTR;
 
+#[path = "writer_answer.rs"]
+pub(super) mod answer;
 #[path = "writer_guide.rs"]
 mod guidance;
+#[path = "writer_instruction.rs"]
+mod instruction;
+use instruction::Instruction;
 #[path = "writer_lanes.rs"]
 pub(super) mod lanes;
 #[path = "writer_launch.rs"]
 mod launch;
 use launch::Launch;
+#[path = "writer_citation.rs"]
+mod citation;
+#[path = "writer_receipts.rs"]
+mod receipts;
 #[path = "writer_session.rs"]
 mod session;
 #[path = "writer_steer.rs"]
 pub(super) mod steer;
+#[path = "writer_target.rs"]
+mod target;
 
 const LIMIT: Duration = Duration::from_secs(12);
 type Outcome = Result<String, Issue>;
@@ -44,11 +56,19 @@ enum Event {
     Mark([i32; 4], String),
     Guide(Box<guidance::Proposal>),
     Preview(String),
+    Question(QuestionSlot),
     Contents(Target, Vec<Row>),
     LocalOcr(String),
     LanePreview(Instant, String),
     LanePoint(Instant, [i32; 4], [i32; 4]),
     Done(Outcome),
+}
+struct QuestionSlot {
+    ticket: isize,
+    until: Instant,
+    target: Target,
+    prompt: String,
+    answer: mpsc::Sender<String>,
 }
 struct Pending {
     steer: Option<Arc<steer::Control>>,
@@ -68,9 +88,12 @@ pub(super) struct Panel {
     pub open: bool,
     other: String,
     targets: Vec<Target>,
+    choice: Option<target::Choice>,
     results: Vec<Selection>,
     ocr_since: Option<Instant>,
     pending: Option<Pending>,
+    question: Option<QuestionSlot>,
+    reply_escape: bool,
     steer_view: Option<(steer::Phase, isize)>,
     mark: Option<Mark>,
     guides: Vec<guidance::Overlay>,
@@ -89,7 +112,14 @@ impl Panel {
     pub fn busy(&self) -> bool {
         self.pending.is_some() || self.launching.is_some() || self.lanes.busy()
     }
+    pub(super) fn interrupt_for_voice(&self) -> bool {
+        self.question.is_none() && self.pending.as_ref().is_none_or(|p| p.gate.cancel_for_voice())
+    }
+    pub(super) fn clear_choice(&mut self) {
+        self.choice = None;
+    }
     pub fn cancel(&mut self) -> bool {
+        self.question = None;
         self.mark = None;
         self.guides.clear();
         let started = self.launching.take().is_some_and(|l| l.submitted());
@@ -138,6 +168,14 @@ fn issue(i: Issue) -> &'static str {
         Issue::SourceChanged => tr(
             "来源已变动、过期或无法核对。请重新读取。",
             "Source changed or expired. Read it again.",
+        ),
+        Issue::SourceMissing => tr(
+            "未核对到网页原文和公开网址。请让答案及其说明在所选浏览器中可见，未保存。",
+            "Could not verify the public URL and excerpt. Show the answer and its label in the selected browser. No file saved.",
+        ),
+        Issue::FileUnverified => tr(
+            "未能核对文件写入。请检查本机「下载」文件夹，勿直接重复保存。",
+            "File save unverified. Check the local Downloads folder before retrying.",
         ),
         Issue::CannotTransfer => tr(
             "选一段不超过 512 字的单行结果。清空指令或用 输入「{结果}」。",
@@ -260,7 +298,7 @@ impl Request {
     fn completed(&mut self, step: usize, note: &str) -> Result<(), Issue> {
         self.gate.received()?;
         self.events
-            .send(Event::Receipt(format!("{step}. {note}")))
+            .send(Event::Receipt(format!("{step}. {} · {note}", self.stamp())))
             .map_err(|_| Issue::Stale)?;
         Ok(())
     }
@@ -325,6 +363,7 @@ impl Request {
     }
 
     fn run(&mut self, job: Work) -> Outcome {
+        self.check_guide_scope(&job)?;
         if self.lane.is_some() {
             let Work::Session {
                 setup,
@@ -631,6 +670,7 @@ impl Request {
     }
 }
 struct Request {
+    citation: Option<CitedDocument>,
     steer: Option<Arc<steer::Control>>,
     lane: Option<LaneHandle>,
     auto_actions: bool,
@@ -645,6 +685,8 @@ struct Request {
     owner: isize,
     t: Target,
     gate: Arc<Gate>,
+    /// Does not reset on planning heartbeats, approvals or clarification.
+    started_at: Instant,
     since: Instant,
     events: mpsc::Sender<Event>,
     reply: mpsc::Receiver<bool>,
@@ -852,6 +894,9 @@ impl Request {
         self.gesture_with_review(gesture, reason, None)
     }
     fn gesture_with_review(&mut self, gesture: &Gesture, reason: &str, reviewed: Option<session::Reviewed>) -> Outcome {
+        if self.mode == Mode::Guide {
+            return Err(Issue::ReadOnly);
+        }
         if self.lane.is_some() {
             return Err(Issue::InvalidPlan);
         }
@@ -871,6 +916,7 @@ impl Request {
             Gesture::Drag([x, y], [x2, y2]) => {
                 format!("{} ({x},{y}) → ({x2},{y2})", tr("视觉接管拖动", "Visual drag"))
             }
+            Gesture::Stroke(path) => format!("{} · {}", tr("连续一笔，点数", "One stroke, points"), path.len()),
             Gesture::Scroll([x, y], dy) => format!("{} ({x},{y}) {dy}", tr("视觉接管滚动", "Visual scroll")),
             Gesture::Key(k) => format!("{}「{k}」", tr("安全导航按键", "Navigation key ")),
         };
@@ -937,11 +983,29 @@ impl Request {
         };
         self.commit()?;
         let mut input = WinInput::default();
-        let posted = input.post(&events, freefall_client_core::protocol::Mode::Drive, Some(binding));
+        let posted = if matches!(gesture, Gesture::Stroke(_)) {
+            input.stroke(&events, binding, self.t.window, || {
+                if !self.gate.submitted() || unsafe { GetForegroundWindow() } != h {
+                    return false;
+                }
+                let current = probe::raw_window(h);
+                current.bounds == bounds
+                    && current.visible
+                    && !current.iconic
+                    && !current.cloaked
+                    && current.pid == self.t.pid
+                    && probe::start_time(self.t.pid) == Some(self.t.created)
+            })
+        } else {
+            input.post(&events, freefall_client_core::protocol::Mode::Drive, Some(binding))
+        };
         let _ = input.release_all();
         std::thread::sleep(Duration::from_millis(150));
-        unsafe {
-            let _ = SetForegroundWindow(probe::hwnd(self.owner));
+        // Do not reclaim focus after a user interruption or a changed window.
+        if self.gate.submitted() && unsafe { GetForegroundWindow() } == h {
+            unsafe {
+                let _ = SetForegroundWindow(probe::hwnd(self.owner));
+            }
         }
         self.after = None;
         match posted {
@@ -966,6 +1030,9 @@ impl Request {
         action: &Action,
         reviewed: Option<session::Reviewed>,
     ) -> Outcome {
+        if self.mode == Mode::Guide {
+            return Err(Issue::ReadOnly);
+        }
         if self.lane.is_some()
             && (reviewed.is_none() || !matches!(action, Action::Click(_) | Action::SelectTab(_) | Action::Fill { .. }))
         {
@@ -1494,7 +1561,7 @@ impl Window {
         );
         self.page(false);
         self.layout();
-        if open {
+        if open && !self.offline_check {
             self.refresh_targets();
         } else {
             self.desktop.targets.clear();
@@ -1533,6 +1600,9 @@ impl Window {
     pub(super) fn target_changed(&mut self) {
         self.clear_mark();
         self.clear_ocr_preview();
+        if self.select_candidate() {
+            return;
+        }
         set(self.child(HELP), guide());
         if self.desktop.has_results() {
             self.preview_result();
@@ -1550,20 +1620,23 @@ impl Window {
         }
     }
     pub(super) fn refresh_targets(&mut self) {
+        self.reload_targets();
+    }
+    fn reload_targets(&mut self) -> bool {
         self.clear_mark();
         self.clear_ocr_preview();
-        self.desktop.targets.clear();
-        let list = self.child(TARGET);
-        unsafe {
-            SendMessageW(list, CB_RESETCONTENT, None, None);
-        }
-        for t in probe::raw_windows().into_iter().filter_map(identify) {
-            let s = wide(&label(&t));
-            let idx = unsafe { SendMessageW(list, CB_ADDSTRING, None, Some(LPARAM(s.as_ptr() as isize))).0 };
-            if idx < 0 {
-                break;
-            }
-            self.desktop.targets.push(t);
+        let failure = tr(
+            "未能完整刷新窗口列表。请刷新后重试。",
+            "Could not load the complete window list. Refresh and try again.",
+        );
+        let Some(windows) = probe::try_raw_windows() else {
+            self.replace_targets([]);
+            self.status(failure);
+            return false;
+        };
+        if !self.replace_targets(windows.into_iter().filter_map(identify)) {
+            self.status(failure);
+            return false;
         }
         set(self.child(HELP), guide());
         self.status(if self.desktop.targets.is_empty() {
@@ -1574,6 +1647,7 @@ impl Window {
         } else {
             tr("请从列表中选择窗口。", "Select a window first.")
         });
+        true
     }
     pub(super) fn selected_browser(&self) -> Option<Target> {
         if !self.desktop.open || self.desktop.parallel() {
@@ -1595,46 +1669,54 @@ impl Window {
     /// browser, then Word or Notepad. The public-search panel opens only from
     /// its own button.
     pub(super) fn start_desktop(&mut self, command: usize) {
-        self.begin_request(command, None);
+        self.dispatch_request(command, None);
     }
 
     fn show_candidates(&self, name: &str, indices: &[usize]) {
+        let selected = self.chosen_target();
         let lines: Vec<_> = indices
             .iter()
-            .filter_map(|&i| self.desktop.targets.get(i).map(label))
+            .filter_map(|&i| self.desktop.targets.get(i))
+            .map(|t| {
+                if selected == Some(t) {
+                    format!("{}  {}", tr("已选", "Selected"), label(t))
+                } else {
+                    label(t)
+                }
+            })
             .collect();
         if !lines.is_empty() {
             set(
                 self.child(HELP),
                 &format!(
                     "{}「{name}」\r\n\r\n{}",
-                    tr(
-                        "找到多个匹配窗口，请在上方下拉列表选择或写完整标题：",
-                        "Multiple windows match. Pick one above or use its full title:"
-                    ),
+                    tr("多个窗口符合", "Matching windows for "),
                     lines.join("\r\n")
                 ),
             );
         }
     }
 
-    fn begin_request(&mut self, command: usize, launched: Option<(Launch, Target)>) {
-        let line = text(self.child(REQUEST));
-        let choice = unsafe { SendMessageW(self.child(POLICY), CB_GETCURSEL, None, None).0 };
-        if launched.as_ref().is_some_and(|(l, _)| !l.unchanged(&line, choice)) {
-            self.status(issue(Issue::Stale));
-            return;
-        }
-        let routed = if command == REVIEW && matches!(choice, 0..=4) {
-            route::parse(&line)
-        } else {
-            None
-        };
-        if command == REVIEW && routed.is_none() && route::requested_open(&line) {
-            self.status(tr(
-                "打开应用时请只填写应用名称。不要使用路径或命令行。",
-                "To open an app, use its name without a path or command line.",
-            ));
+    fn begin_request(&mut self, input: Instruction, launched: Option<(Launch, Target)>) {
+        let explicit_open = input.explicit_open();
+        let Instruction {
+            command,
+            choice,
+            line,
+            mode,
+            routed,
+        } = input;
+        let guiding = mode == Some(Mode::Guide);
+        let edits = ROUTE_EDITS.get();
+        let focus = APP_FOCUS_CHANGES.get();
+        let disambiguation = self
+            .desktop
+            .choice
+            .take()
+            .filter(|c| command == REVIEW && launched.is_none() && c.for_request(&line));
+        if guiding && (command != REVIEW || choice == 0 || ((routed.is_some() || launched.is_some()) && !explicit_open))
+        {
+            self.status(issue(Issue::ReadOnly));
             return;
         }
         let mut index = unsafe { SendMessageW(self.child(TARGET), CB_GETCURSEL, None, None).0 };
@@ -1644,7 +1726,12 @@ impl Window {
                 self.status(tr("请在本地模式下跨窗口读取。", "Choose Local mode to transfer."));
                 return;
             }
-            self.refresh_targets();
+            // Keep the complete identity of the explicit selection, never
+            // the old combo index. Re-enumeration can change Z-order.
+            let selected = disambiguation.as_ref().and_then(|_| self.chosen_target().cloned());
+            if !self.reload_targets() {
+                return;
+            }
             if let Some(read) = route.transfer {
                 match route::resolve(&self.desktop.targets, &read.source) {
                     Ok(i) => flow = Some((self.desktop.targets[i].clone(), read.contains, read.field)),
@@ -1666,7 +1753,29 @@ impl Window {
                     }
                 }
             }
-            let destination = if route.open {
+            let destination = if let Some(pending) = disambiguation {
+                match self.resolve_choice(pending, selected.as_ref()) {
+                    result @ (Ok(_) | Err(Issue::Ambiguous)) => result,
+                    Err(_) => {
+                        // This click must never fall through to an app launch
+                        // or an automatic choice, even if just one match remains.
+                        if self.offer_choice(&line, choice) {
+                            let matches = route::candidates(&self.desktop.targets, &route.destination);
+                            self.show_candidates(&route.destination, &matches);
+                            self.status(tr(
+                                "候选窗口已更新。请在 60 秒内重新选择，再次点击任务按钮。",
+                                "Choices refreshed. Pick a window again and press the task button within 60 seconds.",
+                            ));
+                        } else {
+                            self.status(tr(
+                                "原选择已失效。请核对最新窗口列表。没有改选或启动应用。",
+                                "Selection expired. Check the new window list. No other app was selected or started.",
+                            ));
+                        }
+                        return;
+                    }
+                }
+            } else if route.open {
                 route::resolve_app(&self.desktop.targets, &route.destination)
             } else {
                 route::resolve(&self.desktop.targets, &route.destination)
@@ -1681,8 +1790,10 @@ impl Window {
                         return;
                     }
                     index = i as isize;
-                    unsafe {
-                        SendMessageW(self.child(TARGET), CB_SETCURSEL, Some(WPARAM(i)), None);
+                    let current = unsafe { SendMessageW(self.child(TARGET), CB_SETCURSEL, Some(WPARAM(i)), None) };
+                    if current.0 != index || self.chosen_target() != self.desktop.targets.get(i) {
+                        self.status(issue(Issue::Stale));
+                        return;
                     }
                     if route.task.is_empty() && flow.is_none() {
                         let t = &self.desktop.targets[i];
@@ -1723,7 +1834,7 @@ impl Window {
                     return;
                 }
                 Err(Issue::Missing) if launched.is_none() => {
-                    if route.open && choice != 2 {
+                    if route.open && choice != 2 && explicit_open {
                         self.launch_for(line, choice);
                     } else {
                         self.status(tr(
@@ -1736,10 +1847,17 @@ impl Window {
                 Err(Issue::Ambiguous) => {
                     let matches = route::candidates(&self.desktop.targets, &route.destination);
                     self.show_candidates(&route.destination, &matches);
-                    self.status(tr(
-                        "找到多个匹配窗口。请在列表中选一个或用完整标题。",
-                        "Multiple windows match. Select one in the list or use its full title.",
-                    ));
+                    if launched.is_none() && flow.is_none() && self.offer_choice(&line, choice) {
+                        self.status(tr(
+                            "请在 60 秒内从上方列表选定一个匹配窗口，再次点击任务按钮。",
+                            "Choose a matching window above and press the task button again within 60 seconds.",
+                        ));
+                    } else {
+                        self.status(tr(
+                            "未锁定唯一窗口。请在指令中写明完整标题或准确的应用名。",
+                            "No unique window. Use an exact title or application name in the request.",
+                        ));
+                    }
                     return;
                 }
                 _ => {
@@ -1754,11 +1872,16 @@ impl Window {
         } else {
             line.clone()
         };
-        let Some(t) = self.desktop.targets.get(index as usize).cloned() else {
-            self.status(tr(
-                "选择窗口或输入“打开记事本，然后输入「春游」”。",
-                "Select a window or type “open Notepad then type Spring”.",
-            ));
+        let target = self.desktop.targets.get(index as usize);
+        let Some(t) = target.filter(|&t| !guiding || self.chosen_target() == Some(t)).cloned() else {
+            self.status(if guiding {
+                instruction::need_target()
+            } else {
+                tr(
+                    "选择窗口或输入“打开记事本，然后输入「春游」”。",
+                    "Select a window or type “open Notepad then type Spring”.",
+                )
+            });
             return;
         };
         if let Some((launch, _)) = &launched
@@ -1770,6 +1893,7 @@ impl Window {
         let original = line;
         let line = instruction;
         let mut source = None;
+        let mut citation = None;
         let mut takeover = false;
         let job = if let Some((from, contains, field)) = flow {
             if from == t {
@@ -1859,12 +1983,7 @@ impl Window {
                 ));
                 return;
             }
-            let mode = match choice {
-                1 | 4 => Mode::Review,
-                2 => Mode::Guide,
-                3 => Mode::AutoFill,
-                _ => return,
-            };
+            let Some(mode) = mode else { return };
             let pictures = unsafe { SendMessageW(self.child(PICTURE), BM_GETCHECK, None, None).0 == 1 };
             if !pictures && gesture::requested(&line).is_some() {
                 self.status(tr(
@@ -1904,6 +2023,21 @@ impl Window {
                 return;
             }
             let shared = provider != Provider::Existing && freefall_windows::portable::available();
+            if shared && command == REVIEW && mode != Mode::Guide && original == line && launched.is_none() {
+                citation = CitedDocument::parse(&original);
+                if citation.is_some()
+                    && !matches!(
+                        t.image.to_ascii_lowercase().as_str(),
+                        "chrome.exe" | "msedge.exe" | "firefox.exe"
+                    )
+                {
+                    self.status(tr(
+                        "请先选中一个浏览器窗口来核对来源。",
+                        "Select a browser window to verify the source.",
+                    ));
+                    return;
+                }
+            }
             let destination = if provider == Provider::ChatGPT {
                 tr(
                     "发往 OpenAI，使用 ChatGPT 订阅的 Codex 额度。",
@@ -1949,17 +2083,22 @@ impl Window {
             } else {
                 match mode {
                     Mode::Review => tr("每次操作都需确认。", "Review every action."),
-                    Mode::Guide => tr("只指引，不操作。", "Guide only. No actions."),
+                    Mode::Guide => instruction::guide_only(),
                     Mode::AutoFill => tr(
                         "本次允许自动填空，应用可能自动提交。按钮、视觉接管和点击后的第一步仍需确认。",
                         "Auto-fill may submit text. Review buttons, visual gestures and the step after each button.",
                     ),
                 }
             };
-            let disclosure = if shared {
+            let disclosure = if shared && guiding {
                 tr(
-                    "内置共享会话将发送任务、目标应用名、可见控件名称和步骤记录。最多执行 40 步，分析与核对可能多次调用模型。",
-                    "The private session shares your task, app name, visible control labels and step history. Up to 40 actions. Analysis and verification may use multiple model calls.",
+                    "内置共享会话将发送你的问题、所选应用名、可见控件名称及位置和指引记录。最多 60 轮，限时 15 分钟，可能多次调用模型。",
+                    "The private session shares your question, app name, visible control labels and positions, and guidance history. Up to 60 turns in 15 minutes, possibly with multiple model calls.",
+                )
+            } else if shared {
+                tr(
+                    "内置共享会话将发送任务、目标应用名、可见控件名称和步骤记录。最多规划 60 轮，执行 60 步，限时 15 分钟。分析与核对可能多次调用模型。",
+                    "The private session shares your task, app name, visible control labels and step history. Up to 60 turns and 60 actions in 15 minutes. Analysis and verification may use multiple model calls.",
                 )
             } else {
                 tr(
@@ -1978,7 +2117,16 @@ impl Window {
                 policy,
                 tr("同意开始本次任务？", "Start this task?")
             );
-            let ask_text = if shared
+            let ask_text = if citation.is_some() {
+                format!(
+                    "{}\n\n{}",
+                    tr(
+                        "只在所选浏览器中查询。在本机核对当前公开网址和可见原文后，在「下载」中新建文件并读回。不覆盖旧文件。",
+                        "Search the selected browser only. Verify the public URL and visible excerpt locally, then create and check a new file in Downloads. Never overwrite."
+                    ),
+                    ask_text
+                )
+            } else if shared
                 && mode == Mode::Review
                 && !pictures
                 && !self.prefs.auto_actions_v1
@@ -1999,6 +2147,17 @@ impl Window {
             let ask_text = format!("{}\n\n{}\n{}", tr("本次任务", "Task"), line, ask_text);
             if !self.agree(&ask_text) {
                 self.status(tr("未开始，未获取画面。", "Cancelled before capture."));
+                return;
+            }
+            if guiding
+                && (self.chosen_target() != Some(&t)
+                    || ROUTE_EDITS.get() != edits
+                    || APP_FOCUS_CHANGES.get() != focus
+                    || unsafe { GetForegroundWindow() } != self.h
+                    || unsafe { SendMessageW(self.child(POLICY), CB_GETCURSEL, None, None).0 } != choice
+                    || (unsafe { SendMessageW(self.child(PICTURE), BM_GETCHECK, None, None).0 } == 1) != pictures)
+            {
+                self.status(issue(Issue::Stale));
                 return;
             }
             if choice == 3 {
@@ -2045,13 +2204,20 @@ impl Window {
         }
         self.clear_mark();
         self.clear_results();
-        set(self.child(HELP), "");
+        let log = if guiding {
+            format!("{}\r\n", instruction::guide_only())
+        } else {
+            String::new()
+        };
+        set(self.child(HELP), &log);
         let (events, rx) = mpsc::channel();
         let (reply, answer) = mpsc::channel();
         let gate = Arc::new(Gate::default());
         let since = Instant::now();
         let target_window = t.window;
         let steer = if command == REVIEW
+            && !guiding
+            && citation.is_none()
             && launched.is_none()
             && source.is_none()
             && !takeover
@@ -2063,19 +2229,21 @@ impl Window {
         };
         self.desktop.guide_focus = APP_FOCUS_CHANGES.get();
         let request = Request {
+            citation,
             steer: steer.clone(),
             lane: None,
-            auto_actions: self.prefs.auto_actions_v1,
-            full_authority: self.prefs.full_authority_v1,
+            auto_actions: !guiding && self.prefs.auto_actions_v1,
+            full_authority: !guiding && self.prefs.full_authority_v1,
             takeover,
             read_after: false,
             baseline: None,
             source,
             after: None,
-            mode: Mode::Review,
+            mode: mode.unwrap_or(Mode::Review),
             owner: self.h.0 as isize,
             t,
             gate: gate.clone(),
+            started_at: since,
             since,
             events,
             reply: answer,
@@ -2092,7 +2260,7 @@ impl Window {
             rx,
             reply,
             line: original,
-            log: String::new(),
+            log,
             takeover,
             target_window,
         });
@@ -2140,7 +2308,20 @@ impl Window {
         }
         self.sync_steering();
         let Some(p) = &self.desktop.pending else { return };
-        if p.since.elapsed() > Duration::from_secs(62) && !p.steer.as_ref().is_some_and(|s| s.status().0.pending()) {
+        if self
+            .desktop
+            .question
+            .as_ref()
+            .is_some_and(|q| Instant::now() >= q.until)
+        {
+            self.end_desktop();
+            self.status(issue(Issue::Timeout));
+            return;
+        }
+        if self.desktop.question.is_none()
+            && p.since.elapsed() > Duration::from_secs(62)
+            && !p.steer.as_ref().is_some_and(|s| s.status().0.pending())
+        {
             if p.steer.as_ref().is_some_and(|s| s.attempted()) {
                 self.end_desktop();
                 return;
@@ -2153,7 +2334,9 @@ impl Window {
         }
         let fg = unsafe { GetForegroundWindow() };
         let focus_ok = fg == self.h || (p.takeover && fg == probe::hwnd(p.target_window));
-        if (p.gate.waiting() && !focus_ok) || text(self.child(REQUEST)) != p.line {
+        // A paused question keeps the same foreground requirement. Only
+        // an in-flight submission can temporarily move focus itself.
+        if (!p.gate.submitted() && !focus_ok) || text(self.child(REQUEST)) != p.line {
             self.end_desktop();
             return;
         }
@@ -2166,6 +2349,7 @@ impl Window {
             }
         };
         match event {
+            Event::Question(q) => self.show_question(q),
             Event::Progress(s) => {
                 if !p.steer.as_ref().is_some_and(|s| s.status().0.pending()) {
                     self.status(&s);

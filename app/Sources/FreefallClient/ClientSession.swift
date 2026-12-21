@@ -95,6 +95,8 @@ public struct SessionEvents {
     public var cancelDictation: (_ notifyServer: Bool) -> Void = { _ in }
     public var label: (LabelUpdated) -> Void = { _ in }
     public var task: (TaskUpdated) -> Void = { _ in }
+    /// Only clients with a dedicated reply UI negotiate this capability.
+    public var question: ((TaskQuestion?) -> Void)?
     public var steeringChanged: (SteeringReview?) -> Void = { _ in }
     public var steeringStarted: () -> Void = {}
     public var clock: (ClockReport) -> Void = { _ in }
@@ -134,6 +136,9 @@ public final class ClientSession {
     public private(set) var reviewsDictation = false
     public private(set) var busy = false
     public private(set) var stopped = false
+    /// Stop is reversible when the user starts a new task. A closed socket,
+    /// including any callbacks already queued on the main thread, is final.
+    private var closed = false
     private var planning = false
     private var takeoverPending = false
     var acceptsTakeover: Bool {
@@ -148,6 +153,45 @@ public final class ClientSession {
     var latestFrameJPEG: Data?
     /// Runs dry-run commands. Internal so tests can read what it recorded.
     let simulation = Executor(mode: .dryRun)
+    /// The wire mode, target and consent stay fixed for this connection.
+    /// Guide has a recording-only poster even in a full-authority session.
+    private lazy var guideExecutor = Executor(mode: .guide, targetApp: config.targetApp)
+    private enum Guidance: Equatable {
+        case off, queued, waiting, task(String), finished
+    }
+    private var guidance = Guidance.off
+    public var providingGuidance: Bool { !stopped && guidance != .off && guidance != .finished }
+
+    /// A terminal record ends the status indication, but cannot authorize
+    /// commands arriving late. Only a new local request can lift the guard.
+    private var canBeginNewRequest: Bool {
+        guidance == .off || (!providingGuidance && !busy && inFlight == nil && queue.isEmpty)
+    }
+
+    /// On-demand capture may delay a new request. Do not allow input during
+    /// that delay, or let an old callback lift a newer teaching restriction.
+    private func resumeOrdinaryRequest() -> Bool {
+        guard !closed, !providingGuidance else { return false }
+        guidance = .off
+        return true
+    }
+
+    private func finishGuidance() {
+        guidance = .finished
+        awaitingActivity = false
+        planning = false
+        if live == nil { events.label(LabelUpdated(label: "Idle")) }
+    }
+
+    /// Unlike the persistent Guide mode, a teaching request may not create,
+    /// reactivate or complete other tasks.
+    private static func guideAllows(_ line: String) -> Bool {
+        guard let command = CommandParser.parse(line)?.command, command.isGuideSafe else { return false }
+        switch command {
+        case .taskAdd, .taskActivate, .taskDone: return false
+        default: return true
+        }
+    }
     /// Changes on every stop. A command checks it on the executor queue right
     /// before it runs, and `halt` changes it before it waits on that queue,
     /// so a command still queued when the user stops never posts input.
@@ -163,11 +207,20 @@ public final class ClientSession {
         if command.mode == InputMode.dryRun.rawValue { return simulation }
         guard command.mode == config.mode.rawValue,
               config.mode != .drive || config.driveConsent else { return nil }
-        return executor
+        return guidance == .off ? executor : guideExecutor
     }
 
     var queue: [WireCommand] = []
     private var progressTask: String?
+    private var taskBegan: Double?
+    public var taskElapsedMs: Int? {
+        taskBegan.map { max(0, Int((clock.now() - $0) * 1000)) }
+    }
+    private var canvasPin: CanvasPin?
+    private var questionOwner: String?
+    public private(set) var pendingQuestion: TaskQuestion?
+    private var questionDeadline: Double?
+    private var answeredQuestions: Set<String> = []
     let steering = SteeringState()
     private var captureEpoch = UUID()
     private var actionNumber = 0
@@ -203,9 +256,12 @@ public final class ClientSession {
     /// task, the same app in front. A picture is dozens of strokes.
     private var drawingApproval: (task: String, app: String?)?
     private var strokeConfirms: Set<String> = []
-    public var captureActive: Bool { capturing }
+    private var dictationWarm = false
+    public var isDictationCaptureWarm: Bool { dictationWarm }
+    public var captureActive: Bool { !closed && capturing }
     var captureNeeded: Bool {
-        awaitingActivity || planning || busy || live != nil || progressTask != nil || insertPending || !queue.isEmpty ||
+        guard !closed, pendingQuestion == nil else { return false }
+        return dictationWarm || awaitingActivity || planning || busy || live != nil || progressTask != nil || insertPending || !queue.isEmpty ||
         inFlight != nil || steering.flow.phase == .awaitingFrame || steering.flow.phase == .awaitingStart
     }
 
@@ -258,19 +314,26 @@ public final class ClientSession {
     var capabilities: [String] {
         var c = Freefall.capabilities
         c.append("drag.path")  // one `drag` line draws a whole pen stroke
+        if config.mode == .drive && config.driveConsent && config.captureEnabled && !config.blankFrames
+            && config.captureMode == .screen && !config.isPrivate {
+            c.append("canvas.identity")
+        }
         if offersSteering { c.append("task.steer") }
+        if events.question != nil && (config.mode == .drive || config.mode == .background) { c.append("task.questions") }
         if config.writingDrafts { c.append("writing.draft") }
         if config.reviewDictation { c.append("dictation.review") }
         if overlay != nil {
             c.append("draw")
             if config.drawingsVisible && config.captureMode == .screen && !config.isPrivate { c.append("draw.visible") }
         }
+        if config.mode != .guide { c.append("window.tile") }
         return c
     }
 
     // MARK: - Lifecycle
 
     public func start() {
+        guard !closed else { return }
         KeyboardLayout.shared.warmUp()
         connection.onOpen = { [weak self] in self?.opened() }
         connection.onEvent = { [weak self] in self?.handle($0) }
@@ -279,8 +342,11 @@ public final class ClientSession {
             self.voice.play(m.payload)
         }
         connection.onClose = { [weak self] why in
-            self?.events.disconnected(why)
-            self?.close()
+            // Keep the client alive through teardown even if the app removes
+            // its last reference inside the disconnection callback.
+            guard let self, !self.closed else { return }
+            self.events.disconnected(why)
+            self.close()
         }
         // Connect only after the takeover tap is installed in drive mode.
         if config.inputTap || config.mode == .drive {
@@ -292,8 +358,9 @@ public final class ClientSession {
             }
             t.onEscape = { [weak self] in
                 DispatchQueue.main.async {
-                    self?.escapePressed()
-                    self?.events.cancelDictation(true)
+                    guard let self, !self.closed else { return }
+                    self.escapePressed()
+                    self.events.cancelDictation(true)
                 }
             }
             if !t.start() {
@@ -307,7 +374,7 @@ public final class ClientSession {
         } else {
             events.log("input tap off for this session")
         }
-        connection.connect()
+        connection.connectOnce()
         overlay?.model.onStop = { [weak self] in
             self?.userStop()
         }
@@ -322,14 +389,36 @@ public final class ClientSession {
     }
 
     public func close() {
+        guard !closed else { return }
+        closed = true
         stopped = true
+        guidance = .off
+        canvasPin = nil
         steering.supported = false
         resetSteering()
         captureEpoch = UUID()
         connection.onEvent = nil
+        connection.onMedia = nil
         connection.onOpen = nil
         connection.onClose = nil
+        overlay?.model.confirm = nil
         halt(nack: nil)
+        progressTask = nil
+        taskBegan = nil
+        questionOwner = nil
+        answeredQuestions.removeAll()
+        drawingApproval = nil
+        strokeConfirms.removeAll()
+        dictationWarm = false
+        correctionClip = nil
+        pendingElements = nil
+        lastTable = nil
+        tables.removeAll()
+        frames.removeAll()
+        latest = nil
+        stopSpeaking()
+        if live != nil { voice.stop() }
+        live = nil
         appObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
         appObservers.removeAll()
         capturing = true  // no more retries
@@ -357,6 +446,7 @@ public final class ClientSession {
     }
 
     func opened() {
+        guard !closed else { return }
         let displays = Displays.all().map(Displays.info)
         var create = SessionCreate(displays: displays, mode: config.mode, inputBackend: executor.inputBackend, targetApp: config.targetApp,
                                    capture: config.captureMode, confirmations: config.confirmations, capabilities: capabilities)
@@ -379,8 +469,22 @@ public final class ClientSession {
         stateTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.publishState() }
     }
 
+    public func warmCaptureForDictation() {
+        guard !closed, config.captureEnabled, config.captureOnDemand, pendingQuestion == nil, !stopped else { return }
+        dictationWarm = true
+        ensureCaptureRunning()
+    }
+
+    public func endDictationCaptureWarm() {
+        guard dictationWarm else { return }
+        dictationWarm = false
+        if !captureNeeded {
+            scheduleIdleCaptureStop()
+        }
+    }
+
     func ensureCaptureRunning(forSteering: Bool = false) {
-        guard config.captureEnabled, !stopped || (forSteering && steering.flow.phase == .awaitingFrame) else { return }
+        guard pendingQuestion == nil, config.captureEnabled, !stopped || (forSteering && steering.flow.phase == .awaitingFrame) else { return }
         idleCaptureTimer?.invalidate()
         idleCaptureTimer = nil
         guard !capturing else { return }
@@ -519,7 +623,7 @@ public final class ClientSession {
         let ws = NSWorkspace.shared.notificationCenter
         let retry: (Notification) -> Void = { [weak self] _ in
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                guard let self, self.connection.isOpen, !self.capturing, !self.stopped else { return }
+                guard let self, self.connection.isOpen, !self.capturing, !self.stopped, self.pendingQuestion == nil else { return }
                 self.capturer?.stop()
                 self.events.log("capture: retrying target app")
                 self.startCapture()
@@ -558,7 +662,7 @@ public final class ClientSession {
     // MARK: - Outgoing
 
     func send<T: Encodable>(_ type: String, _ payload: T) {
-        guard let data = try? JSONValue.from(payload) else { return }
+        guard !closed, let data = try? JSONValue.from(payload) else { return }
         onSendEvent?(type, data)
         connection.send(Envelope(type: type, session: sessionID, ts: clock.now(), data: data))
     }
@@ -568,6 +672,7 @@ public final class ClientSession {
     /// Allow one reviewed transcription without re-enabling the old turn's
     /// desktop commands. The ordered escape precedes the new audio stream.
     public func interruptForCorrection(allowSteering: Bool = true) {
+        guard !closed else { return }
         let eligible = allowSteering && !stopped && !busy && !insertPending && !takeoverPending && live == nil &&
             overlay?.model.confirm == nil && steering.restrictedTask == nil
         stopped = true
@@ -576,13 +681,14 @@ public final class ClientSession {
     }
 
     public func interruptForDictation(_ id: UUID, allowSteering: Bool = true) {
+        guard !closed else { return }
         interruptForCorrection(allowSteering: allowSteering)
         correctionClip = id.uuidString
         tap?.resetKillSwitch()
     }
 
     public func resumeInput() {
-        guard !steeringInProgress else { return }
+        guard !closed, !steeringInProgress else { return }
         resetSteering()
         resumeSteeredInput()
     }
@@ -595,26 +701,44 @@ public final class ClientSession {
 
     /// `replay: true` (History's replay) asks the brain to start it as a
     /// model task: the title may be model text, so it is never remembered.
-    public func sendText(_ text: String, replay: Bool = false, pointer: ClientState.Point? = nil) {
-        guard !steeringInProgress else { return }
+    public func sendText(_ text: String, replay: Bool = false, pointer: ClientState.Point? = nil,
+                         sourceRequest: String? = nil) {
+        guard !closed, pendingQuestion == nil, !steeringInProgress, canBeginNewRequest else { return }
+        let teaching = (config.mode == .background || config.mode == .drive) && GuideRequest.matches(text)
+        if teaching {
+            // Arm before waiting for a fresh frame or sending the envelope.
+            guidance = .queued
+            confirmGuard.clear()
+            drawingApproval = nil
+            strokeConfirms.removeAll()
+        }
         let direct = !replay && progressTask == nil && !awaitingActivity && !busy && !insertPending && live == nil
         resumeInput()
         awaitingActivity = true
         ensureCaptureRunning()
         runAfterFreshFrame { [weak self] in
-            self?.setSteeringOrigin(trusted: direct)
-            self?.send(EventType.inputTextAppend, InputTextAppend(text: text, replay: replay ? true : nil, pointer: pointer))
+            guard let self else { return }
+            if teaching {
+                guard self.guidance == .queued else { return }
+                self.guidance = .waiting
+            } else if !self.resumeOrdinaryRequest() {
+                return
+            }
+            self.setSteeringOrigin(trusted: direct && !teaching && sourceRequest == nil)
+            self.send(EventType.inputTextAppend, InputTextAppend(text: text, replay: replay ? true : nil,
+                                                                pointer: teaching ? nil : pointer, sourceRequest: sourceRequest))
         }
     }
 
     public func requestWriting(_ request: WritingRequest) -> Bool {
-        guard supportsWriting, !steeringInProgress else { return false }
+        guard !closed, pendingQuestion == nil, supportsWriting, !steeringInProgress, !providingGuidance else { return false }
         resumeInput()
         send(EventType.writingRequest, request)
         return true
     }
 
     public func sendAudio(_ chunk: Data, seq: UInt32) {
+        guard !closed else { return }
         connection.send(media: MediaFrame(kind: .pcm16, ts: clock.now(), seq: seq, payload: chunk))
     }
 
@@ -638,13 +762,15 @@ public final class ClientSession {
     }
 
     public func taskAction(_ type: String, id: String) {
-        guard steering.timer == nil, steering.restrictedTask == nil else { return }
+        guard !closed, pendingQuestion == nil, steering.timer == nil, steering.restrictedTask == nil else { return }
         resetSteering()
         if type == EventType.taskActivate {
+            guard canBeginNewRequest else { return }
             awaitingActivity = true
             ensureCaptureRunning()
             runAfterFreshFrame { [weak self] in
-                self?.send(type, ["task_id": id])
+                guard let self, self.resumeOrdinaryRequest() else { return }
+                self.send(type, ["task_id": id])
             }
             return
         }
@@ -665,13 +791,15 @@ public final class ClientSession {
     /// comes back down as a normal command. False when there is nothing to type.
     @discardableResult
     public func insertAnswer(_ text: String) -> Bool {
-        guard !steeringInProgress, let t = AnswerText.forInsert(text) else { return false }
+        guard !closed, !insertPending, pendingQuestion == nil, !steeringInProgress,
+              let t = AnswerText.forInsert(text), canBeginNewRequest else { return false }
         resumeInput()
         insertPending = true
         awaitingActivity = true
         ensureCaptureRunning()
         runAfterFreshFrame { [weak self] in
-            self?.send(EventType.answerInsert, ["text": t])
+            guard let self, self.insertPending, self.resumeOrdinaryRequest() else { return }
+            self.send(EventType.answerInsert, ["text": t])
         }
         return true
     }
@@ -700,8 +828,9 @@ public final class ClientSession {
     /// Start the always-on live session (voice + screen). Audio then goes to
     /// the live model continuously via `sendAudio`; no `endAudio` needed.
     public func startLive(provider: String? = nil) {
-        guard !steeringInProgress else { return }
+        guard !closed, pendingQuestion == nil, !steeringInProgress, canBeginNewRequest else { return }
         resumeInput()
+        guidance = .off
         awaitingActivity = true
         ensureCaptureRunning()
         send(EventType.liveStart, LiveStart(provider: provider, speak: speakLive))
@@ -779,7 +908,7 @@ public final class ClientSession {
     }
 
     func sendFrame(_ f: CapturedFrame) {
-        guard connection.isOpen || onSendMedia != nil else { return }
+        guard pendingQuestion == nil, connection.isOpen || onSendMedia != nil else { return }
         if stopped || steering.restrictedTask != nil { steeringFrame(f); return }
         steering.lastWindows = f.windows
         if steering.supported, steering.flow.phase != .idle {
@@ -807,7 +936,7 @@ public final class ClientSession {
         }
         history.record(seq: normalized.seq, ts: normalized.ts, changedRect: normalized.changedRect)
         frames[normalized.seq] = normalized.mapping
-        if frames.count > 64, let oldest = frames.keys.min() { frames[oldest] = nil }
+        if frames.count > 128, let oldest = frames.keys.min() { frames[oldest] = nil }
         latest = normalized.mapping
         latestFrameJPEG = normalized.jpeg
         events.frame(normalized)
@@ -888,7 +1017,7 @@ public final class ClientSession {
     }
 
     func publishState() {
-        guard !stopped else { return }
+        guard !stopped, pendingQuestion == nil else { return }
         let front = Apps.frontmost
         let p = Displays.pointer
         guard !busy else { return }
@@ -906,12 +1035,14 @@ public final class ClientSession {
             readingFocus = true
             let app = AXSearch.app(target: config.targetApp, bound: capturer?.bound)
             let after = lastRanCmd
+            let epoch = generation
             DispatchQueue.global(qos: .utility).async { [weak self] in
                 let f = AXSearch.focus(of: app)
                 DispatchQueue.main.async {
+                    self?.readingFocus = false
+                    guard self?.generation == epoch, self?.pendingQuestion == nil else { return }
                     self?.lastFocus = f
                     self?.lastFocusAfter = after
-                    self?.readingFocus = false
                 }
             }
         }
@@ -936,6 +1067,14 @@ public final class ClientSession {
     /// the user's language before suggesting another attempt.
     static func failureText(_ error: ErrorEvent) -> String {
         switch error.code {
+        case "question_timeout":
+            return tr("等待回答超时，任务已停止。", "No answer received in time. Task stopped.")
+        case "question_cancelled":
+            return tr("已按你的回答停止任务。", "Stopped at your request.")
+        case "question_unavailable":
+            return tr("无法继续追问，任务已停止。请检查当前窗口，勿提供密码或验证码。", "Cannot ask for more details. Task stopped. Check the window and keep passwords and codes private.")
+        case "question_no_frame":
+            return tr("收到回答后没有取得新画面，已停止。", "No new frame after your reply. Task stopped.")
         case "steering", "revision", "revision_expired", "revision_invalid", "steering_unavailable":
             return tr("改口已失效。请先查看原窗口，再重新输入完整的剩余步骤。", "Correction expired. Check the original window and enter the remaining steps in full.")
         case "read_only":
@@ -948,8 +1087,14 @@ public final class ClientSession {
             return tr("没有收到对应操作的回执，请先检查目标，避免重复执行。", "No matching operation was acknowledged. Check the target before retrying.")
         case "drawing_interrupted":
             return tr("绘制中断，已停止。请先检查画布上留下的笔画。", "Drawing stopped. Check the canvas for partial strokes.")
+        case "canvas_changed":
+            return tr("无法确认仍在原来的画布，已停止。请检查当前文档和已有笔迹。", "Couldn't confirm the same canvas. Stopped. Check the current document and existing strokes.")
         case "drawing_unavailable":
             return tr("未确认画出笔画。请打开可绘制的空白画布，选中画笔后再试。", "No pen gesture confirmed. Open a blank canvas and select a pen first.")
+        case "drawing_mismatch":
+            return tr("未能核实画布上的红圆。请检查形状、颜色和当前文档，已停止重试。", "Couldn’t verify a red circle. Check the shape, color and document. Retries stopped.")
+        case "app_switch_loop":
+            return tr("反复切换应用后仍没有操作成功，已停止。请检查目标窗口和对话框。", "App switching made no progress. Stopped. Check the target window and any dialogs.")
         case "stuck":
             return tr("重复操作后仍未完成，已停止。可以把请求拆小，只说下一步要做什么。", error.message)
         case "unverified":
@@ -964,14 +1109,60 @@ public final class ClientSession {
 
     // MARK: - Incoming
 
+    private func clearQuestion() {
+        guard pendingQuestion != nil else { return }
+        pendingQuestion = nil
+        questionDeadline = nil
+        events.question?(nil)
+    }
+
+    private func receiveQuestion(_ env: Envelope) {
+        guard !stopped, pendingQuestion == nil, capabilities.contains("task.questions"),
+              let sessionID, !sessionID.isEmpty, env.session == sessionID,
+              let q = try? env.payload(TaskQuestion.self), q.valid,
+              q.task_id == progressTask, q.task_id == questionOwner,
+              !answeredQuestions.contains(q.question_id),
+              live == nil, !steeringInProgress, steering.restrictedTask == nil, !takeoverPending,
+              !busy, !insertPending, inFlight == nil, queue.isEmpty, overlay?.model.confirm == nil else { return }
+        halt(nack: nil)
+        resetSteering()
+        drawingApproval = nil
+        lastState = nil
+        lastFocus = nil
+        lastFocusAfter = nil
+        pendingElements = nil
+        lastTable = nil
+        tables.removeAll()
+        stopCapture()
+        pendingQuestion = q
+        questionDeadline = clock.now() + Double(q.timeout_s)
+        events.question?(q)
+    }
+
+    /// A reply cannot approve an action, enqueue a second task or revive a stopped task.
+    @discardableResult
+    public func answerQuestion(_ question: TaskQuestion, text: String) -> Bool {
+        guard !stopped, pendingQuestion == question, question.task_id == progressTask,
+              let deadline = questionDeadline, clock.now() < deadline, let reply = question.reply(text) else { return false }
+        answeredQuestions.insert(question.question_id)
+        clearQuestion()
+        awaitingActivity = true
+        send(EventType.taskAnswer, reply)
+        ensureCaptureRunning()
+        return true
+    }
+
     func handle(_ env: Envelope) {
         // A lane can never inherit this session's real keyboard or mouse.
-        guard !LaneIdentity.tagged(env.data) else { return }
+        guard !closed, !LaneIdentity.tagged(env.data) else { return }
         if steering.supported, env.type != EventType.sessionCreated, env.session != sessionID {
             steeringLostTarget()
             return
         }
-        if stopped {
+        // Preserve legacy notifications without a session tag. A tagged
+        // event must never be attributed to a different open session.
+        if env.type != EventType.sessionCreated, let sessionID, let owner = env.session, owner != sessionID { return }
+        if stopped || pendingQuestion != nil {
             switch env.type {
             case EventType.commands, EventType.confirmRequest, EventType.inkDraw, EventType.say, EventType.axQuery:
                 return  // In transit before Escape. Never post, confirm or speak a superseded turn.
@@ -979,11 +1170,17 @@ public final class ClientSession {
             }
         }
         switch env.type {
+        case EventType.taskQuestion:
+            receiveQuestion(env)
         case EventType.sessionCreated:
             if let c = try? env.payload(SessionCreated.self) {
                 if sessionID != nil && steering.supported {
                     userStop()
                     steering.supported = false
+                    return
+                }
+                guard !c.session.isEmpty, env.session == nil || env.session == c.session else { return }
+                if sessionID != nil && (env.session != nil || progressTask != nil || busy || awaitingActivity || insertPending || providingGuidance) {
                     return
                 }
                 sessionID = c.session
@@ -998,7 +1195,11 @@ public final class ClientSession {
                 events.writing(result)
             }
         case EventType.labelUpdated:
-            if let l = try? env.payload(LabelUpdated.self) {
+            if var l = try? env.payload(LabelUpdated.self) {
+                // A late progress label cannot revive an already completed
+                // explanation or turn the next request into a correction.
+                if guidance == .finished, live == nil, ["Working", "Thinking", "Waiting for you"].contains(l.label) { return }
+                if providingGuidance, l.label == "Working" { l = LabelUpdated(label: "Thinking") }
                 // The first response can take seconds. A confirmation
                 // is waiting for the user to click or type.
                 planning = l.label == "Thinking" || l.label == "Working"
@@ -1009,6 +1210,7 @@ public final class ClientSession {
                 if l.label == "Paused" || l.label == "Listening" {
                     takeoverPending = false
                     if l.label == "Paused" { awaitingActivity = false }
+                    if l.label == "Paused", guidance == .waiting { guidance = .finished }
                     halt(nack: nil)
                     scheduleIdleCaptureStop()
                 }
@@ -1047,21 +1249,42 @@ public final class ClientSession {
             if let s = try? env.payload(SayEvent.self) { say(s.text) }
         case EventType.taskUpdated:
             if let t = try? env.payload(TaskUpdated.self) {
+                if (guidance == .finished || guidance == .queued), t.state == "active", live == nil { return }
                 if steering.supported { steeringTask(t, session: env.session) }
                 if stopped, t.state == "active" { return }
                 if t.state == "active", progressTask != t.task_id {
+                    if case .task(let owner) = guidance, owner != t.task_id { return }
+                    if guidance == .waiting { guidance = .task(t.task_id) }
+                    clearQuestion()
+                    answeredQuestions.removeAll()
+                    questionOwner = t.origin == "user" && t.revision_id == nil ? t.task_id : nil
                     progressTask = t.task_id
+                    taskBegan = clock.now()
+                    canvasPin = guidance == .off && capabilities.contains("canvas.identity") ? CanvasPin(t) : nil
+                    if let pin = canvasPin {
+                        let ticket = generation
+                        work.async { [weak self] in
+                            if self?.generation == ticket { pin.begin() }
+                        }
+                    }
                     actionNumber = 0
                     awaitingActivity = false
                     ensureCaptureRunning()
                 } else if t.task_id == progressTask && (t.state == "done" || t.state == "stopped") {
+                    let guided = guidance == .task(t.task_id)
+                    if guided { finishGuidance() }
+                    clearQuestion()
+                    questionOwner = nil
                     progressTask = nil
+                    taskBegan = nil
+                    canvasPin = nil
                     actionNumber = 0
                     awaitingActivity = false
                     // A full task list also contains old terminal records.
                     // Only the task we were showing can end the current indication.
-                    if t.state == "done", overlay?.model.state != .error, overlay?.model.confirm == nil {
-                        let note = config.mode == .dryRun ? tr("演练结束 · 未实际执行", "Rehearsed · No changes made") : nil
+                    if t.state == "done", t.source_request == nil, overlay?.model.state != .error, overlay?.model.confirm == nil {
+                        let note = guided ? tr("指引结束 · 未代你操作", "Instructions ready · No action taken")
+                            : config.mode == .dryRun ? tr("演练结束 · 未实际执行", "Rehearsed · No changes made") : nil
                         overlay?.model.set(state: .done, text: note)
                     } else {
                         overlay?.model.hideCursor()
@@ -1122,7 +1345,9 @@ public final class ClientSession {
                     return
                 }
                 if steering.supported { steeringLostTarget() }
+                clearQuestion()
                 if e.code == "insert" || e.code == "bad_event" { insertPending = false }  // that Insert will not come down
+                if e.code == "bad_event", guidance == .waiting { finishGuidance() }
                 overlay?.model.showError(Self.failureText(e))
                 events.error(e)
             }
@@ -1155,7 +1380,7 @@ public final class ClientSession {
         if steering.restrictedTask == nil { resetSteering() }
         let allow: Bool
         let stroke = strokeConfirms.remove(id) != nil
-        if approved {
+        if approved && guidance == .off {
             allow = confirmGuard.approve(confirmID: id, current: currentConfirmContext())
             if !allow {
                 events.log("confirmation invalidated: target changed before approval")
@@ -1171,6 +1396,10 @@ public final class ClientSession {
     }
 
     func confirm(_ r: ConfirmRequest) {
+        guard guidance == .off else {
+            replyConfirm(id: r.confirm_id, approved: false)
+            return
+        }
         if steering.restrictedTask == nil { resetSteering() }
         else if !proposeSteeredWrite(r) {
             replyConfirm(id: r.confirm_id, approved: false)
@@ -1362,6 +1591,7 @@ public final class ClientSession {
                                     onElement: element != nil)
                 do {
                     try store.add(item, element: element?.node)
+                    self.recordOverlayInk(rect: place.rect, mapping: mapping)
                 } catch DrawError.limit(let why) {
                     done(ExecOutcome(ok: false, error: why, via: "none"))
                     return
@@ -1399,6 +1629,7 @@ public final class ClientSession {
         case .scroll: action = tr("正在滚动", "Scrolling")
         case .press, .hold, .release: action = tr("正在按键", "Using keyboard")
         case .open: action = tr("正在打开", "Opening")
+        case .tile: action = tr("正在调整窗口", "Arranging window")
         case .wait: action = tr("正在等待", "Waiting")
         case .pointAt, .pointElement, .draw: action = tr("正在指引", "Guiding")
         case .move, .drag: action = tr("正在移动", "Moving")
@@ -1413,7 +1644,8 @@ public final class ClientSession {
     /// brain then asks no one, so no yes ever arrives. Stale-frame and
     /// target checks still apply.
     func approvedToAct(_ cmd: WireCommand) -> Bool {
-        confirmGuard.hasApproval(for: cmd.cmd_id) || (config.fullAuthority && steering.restrictedTask == nil)
+        guard guidance == .off else { return false }
+        return confirmGuard.hasApproval(for: cmd.cmd_id) || (config.fullAuthority && steering.restrictedTask == nil)
             || drawingCovers(cmd)
     }
 
@@ -1432,6 +1664,12 @@ public final class ClientSession {
         if steering.restrictedTask == nil { steering.flow.dispatched(cmd) }
         inFlight = cmd
         busy = true
+        // Check before insertion, approval, AX, clipboard, focus, app launch
+        // and all input branches. Reject unknown lines as well.
+        guard guidance == .off || (providingGuidance && guidance != .queued && Self.guideAllows(cmd.line)) else {
+            finish(cmd, ExecOutcome(ok: false, error: Executor.guideRefusal, via: "none"))
+            return
+        }
         // An Insert's `type` line, checked before any backend is picked.
         if insertPending, case .type? = CommandParser.parse(cmd.line)?.command {
             insertPending = false
@@ -1484,7 +1722,9 @@ public final class ClientSession {
             actionNumber += 1
             let preview = cmd.mode == InputMode.dryRun.rawValue || config.mode == .dryRun
             let label = preview ? tr("演练第 \(actionNumber) 步 · 未执行", "Preview · Step \(actionNumber)") : Self.actionLabel(command, step: actionNumber)
-            model.set(state: .working, text: label)
+            let elapsed = taskElapsedMs.map { $0 / 1000 } ?? 0
+            let time = elapsed > 0 && !preview ? " · " + tr("\(elapsed) 秒", "\(elapsed) s") : ""
+            model.set(state: .working, text: label + time)
         }
         if command.element != nil {
             runElement(cmd, command, backend: backend, ticket: ticket, approved: approved)
@@ -1496,7 +1736,7 @@ public final class ClientSession {
             finish(cmd, backend.copyPicture(cmd.image.flatMap { Data(base64Encoded: $0.png) }))
             return
         }
-        if let pt = command.point, history.isStale(seq: cmd.frame_seq, now: clock.now(), point: pt) {
+        if isStaleTarget(for: command, frameSeq: cmd.frame_seq, now: clock.now()) {
             finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
             return
         }
@@ -1529,10 +1769,14 @@ public final class ClientSession {
                 o.model.indicateAction()
             }
         }
+        let pin = backend.mode == .drive ? canvasPin : nil
         work.async { [weak self] in
             // Stopped while this waited on the queue: post nothing.
             guard let self, self.generation == ticket else { return }
-            let out = backend.execute(command, mapping: mapping)
+            let valid = pin?.permits(command, mapping: mapping) ?? true
+            guard self.generation == ticket else { return }
+            let out = valid ? backend.execute(command, mapping: mapping, continuing: { self.generation == ticket })
+                : ExecOutcome(ok: false, error: "canvas_changed", via: "none")
             DispatchQueue.main.async {
                 guard self.generation == ticket else { return }
                 self.noteInk(command, out)
@@ -1541,10 +1785,31 @@ public final class ClientSession {
         }
     }
 
+    func isStaleTarget(for command: Command, frameSeq: UInt32?, now: Double) -> Bool {
+        if case .stroke = command {
+            guard let seq = frameSeq, let planned = frames[seq], let current = latest else { return false }
+            return planned != current
+        }
+        guard let pt = command.point else { return false }
+        return history.isStale(seq: frameSeq, now: now, point: pt)
+    }
+
+    func recordOverlayInk(rect: CGRect, mapping: Mapping?) {
+        guard let m = mapping, rect.width > 0 || rect.height > 0 else { return }
+        let maxX = m.display.x + max(0, m.display.widthPt - 0.5)
+        let maxY = m.display.y + max(0, m.display.heightPt - 0.5)
+        let x0 = min(max(Double(rect.minX), m.display.x), maxX)
+        let y0 = min(max(Double(rect.minY), m.display.y), maxY)
+        let x1 = min(max(Double(rect.maxX), m.display.x), maxX)
+        let y1 = min(max(Double(rect.maxY), m.display.y), maxY)
+        guard let a = m.toShot(x0, y0), let b = m.toShot(x1, y1) else { return }
+        history.recordInk(ts: clock.now(), points: [a, b])
+    }
+
     /// A pen stroke that posted events leaves ink: the next stroke next to
     /// it is not acting on a changed screen.
     func noteInk(_ command: Command, _ out: ExecOutcome) {
-        guard case .stroke(let points) = command, out.via != "none", out.via != "dry-run" else { return }
+        guard case .stroke(let points) = command, out.ok, out.via != "none", out.via != "dry-run" else { return }
         history.recordInk(ts: clock.now(), points: points.map { ($0.x, $0.y) })
     }
 
@@ -1591,11 +1856,15 @@ public final class ClientSession {
         if let o = overlay, let c = entry.snapshot.center, config.flyToTargets, !command.isShow, shouldIndicate(cmd, command) {
             o.model.fly(to: CGPoint(x: c.x, y: c.y))
         }
+        let pin = backend.mode == .drive ? canvasPin : nil
         work.async { [weak self] in
             // Stopped while this waited on the queue: post nothing.
             guard let self, self.generation == ticket else { return }
-            let out = backend.executeElement(command, node: entry.ref, expected: entry.snapshot, mapping: mapping,
-                                             axOnly: cmd.ax_only == true || !approved)
+            let valid = pin?.permits(command, mapping: mapping, element: entry.ref) ?? true
+            guard self.generation == ticket else { return }
+            let out = valid ? backend.executeElement(command, node: entry.ref, expected: entry.snapshot, mapping: mapping,
+                                                     axOnly: cmd.ax_only == true || !approved)
+                : ExecOutcome(ok: false, error: "canvas_changed", via: "none")
             DispatchQueue.main.async {
                 guard self.generation == ticket else { return }
                 if out.ok, case .draw(let d) = command, let area = out.area {
@@ -1646,6 +1915,7 @@ public final class ClientSession {
     // MARK: - Stop paths
 
     func userInput(_ d: InputArbiter.Decision) {
+        guard !closed else { return }
         switch d {
         case .ignore: return
         case .interrupt: halt(nack: .userInput)
@@ -1656,6 +1926,7 @@ public final class ClientSession {
     }
 
     public func userStop() {
+        guard !closed else { return }
         stopped = true
         halt(nack: .escape)
     }
@@ -1663,6 +1934,7 @@ public final class ClientSession {
     /// Cancel pending work, release held input, tell the brain.
     func halt(nack scope: NackScope?, forCorrection: Bool = false) {
         generation = UUID()
+        clearQuestion()
         if scope != nil && !forCorrection { resetSteering() }
         overlay?.model.hideCursor(fade: scope == nil && overlay?.model.state == .done)
         let interruptPlan = scope == .userInput && config.interruptsOnInput && planning && !takeoverPending
@@ -1672,6 +1944,8 @@ public final class ClientSession {
         insertPending = false
         confirmGuard.clear()
         if scope == .escape {
+            dictationWarm = false
+            if guidance != .off { guidance = .finished }
             overlay?.model.confirm = nil
             pendingElements = nil
             lastTable = nil

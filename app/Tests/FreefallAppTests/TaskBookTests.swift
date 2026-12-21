@@ -7,6 +7,47 @@ private func step(_ id: String, _ line: String) -> Step {
     Step(id: id, line: line, text: line, status: .done)
 }
 
+@Test func runSummaryOmitsRawTextEvenInImportedHistory() throws {
+    let secret = "private-not-for-the-summary"
+    var input = step("1", "type \"\(secret)\"")
+    input.via = secret
+    input.elapsedMs = 1230
+    input.frontAppCode = ReceiptApp.known("com.apple.Safari")?.rawValue
+    var other = step("2", secret)
+    other.frontAppCode = secret
+    other.ok = false
+    other.failureCode = secret
+    let record = TaskRecord(id: secret, title: secret, state: "stopped", started: Date(), mode: "drive",
+                            notes: [secret], steps: [input, other], stopReason: "user-input", questionWaitMs: 2550)
+    let summary = record.receiptSummary
+    #expect(!summary.contains(secret))
+    #expect(summary.contains("Safari") && summary.contains("+1.2"))
+    #expect(summary.contains(input.summaryAction) && summary.contains(other.failureText))
+    #expect(ReceiptApp.known("com.apple.Safari.\(secret)") == nil)
+    let old = step("3", "click 100 200")
+    let roundTrip = try JSONDecoder().decode(Step.self, from: JSONEncoder().encode(old))
+    #expect(roundTrip.receiptStamp.isEmpty)
+}
+
+@Test func userStopsAreSeparateFromErrorsAndArbitraryTextIsNotSaved() throws {
+    var records: [TaskRecord] = []
+    var t = TaskUpdated(taskID: "4", state: "stopped", title: "Draw", notes: ["detail"])
+    t.stop_reason = "user-input"
+    TaskBook.update(t, session: "s", mode: "drive", in: &records)
+    #expect(records[0].userStopped && !records[0].landed)
+    #expect(records[0].resultNote != "detail")
+    t.stop_reason = "escape"
+    TaskBook.update(t, session: "s", mode: "drive", in: &records)
+    #expect(records[0].userStopped)
+    t.stop_reason = "untrusted"
+    TaskBook.update(t, session: "s", mode: "drive", in: &records)
+    #expect(!records[0].userStopped && records[0].stopReason == nil)
+    records[0].questionWaitMs = 1234
+    let data = try JSONEncoder().encode(records)
+    let restored = try JSONDecoder().decode([TaskRecord].self, from: data)
+    #expect(restored[0].questionWaitMs == 1234)
+}
+
 @Test func aRestartedBrainStartsANewRecordForTheSameTaskID() {
     var tasks: [TaskRecord] = []
     let first = Date(timeIntervalSince1970: 1000)

@@ -71,7 +71,7 @@ import Testing
         s.discardDraft()
         s.status = .off
         #expect(s.setFullAuthority(true, acknowledged: true) && s.fullAuthority)
-        #expect(AppState(store: s.defaults).fullAuthority)
+        #expect(isolatedAppState(s.defaults).fullAuthority)
         s.status = .connecting
         s.ask("微信给小林发一条消息说明天见")
         #expect(sent.count == 1 && sent.first?.0.recipient == "小林" && sent.first?.0.body == "明天见")
@@ -82,7 +82,7 @@ import Testing
         #expect(sent.count == 1)
         s.discardDraft()
         s.status = .off
-        #expect(s.setFullAuthority(false) && !AppState(store: s.defaults).fullAuthority)
+        #expect(s.setFullAuthority(false) && !isolatedAppState(s.defaults).fullAuthority)
     }
 
     @MainActor @Test func composingNeverWritesOrInterpretsTheReply() throws {

@@ -20,7 +20,7 @@ extension AppState {
     }
 
     var activeDesktopTask: Bool {
-        awaitingTaskStart || TaskBook.activeIndex(session: brainSession, in: tasks) != nil ||
+        awaitingTaskStart || insertPending || session?.providingGuidance == true || TaskBook.activeIndex(session: brainSession, in: tasks) != nil ||
         (status == .connected && (label == .thinking || label == .working || session?.busy == true))
     }
 
@@ -40,10 +40,10 @@ extension AppState {
 
     /// A key-down and a typed interruption share the same stop path. Never
     /// call ask(), queue text or interpret a transcript on this path.
-    func beginCorrection(clip: UUID? = nil) {
+    func beginCorrection(clip: UUID? = nil, allowSteering: Bool = true) {
         let prefix = TaskBook.run(session: brainSession, task: "")
         let active = tasks.filter { $0.state == "active" && $0.run?.hasPrefix(prefix) == true }
-        let allow = sameCorrectionSession && !awaitingTaskStart && pendingText.isEmpty &&
+        let allow = allowSteering && sameCorrectionSession && !awaitingTaskStart && pendingText.isEmpty &&
             pendingCorrection == nil && active.count == 1 &&
             session?.steeringTaskID.map { prefix + $0 } == active.first?.run
         awaitingTaskStart = false
@@ -57,8 +57,13 @@ extension AppState {
 
     func holdCorrection(_ text: String, alreadyStopped: Bool = false) {
         guard !writeLocked, !localBusy else { return }
-        if !alreadyStopped && pendingCorrection == nil { beginCorrection() }
+        let teaching = wantsGuidance(text)
+        if !alreadyStopped && pendingCorrection == nil { beginCorrection(allowSteering: !teaching) }
         if let review = steeringReview, [.awaitingFrame, .awaitingStart].contains(review.phase) { return }
+        if teaching {
+            session?.cancelSteering()
+            steeringReview = nil
+        }
         discardDraft()
         speechRetry = false
         floatingNotice = nil
@@ -67,7 +72,8 @@ extension AppState {
         heldCorrection = text
         voiceFeedback = nil
         workflowStatus = nil
-        let hint = steeringReview != nil ? tr("请核对改口", "Review correction") : tr("请核对新指令", "Review new request")
+        let hint = teaching ? tr("请核对指引请求", "Review request for instructions")
+            : steeringReview != nil ? tr("请核对改口", "Review correction") : tr("请核对新指令", "Review new request")
         overlay.model.set(state: .paused, text: hint)
     }
 
@@ -88,7 +94,7 @@ extension AppState {
     /// A failed or unsupported handoff cannot silently turn the original
     /// fragment into an independent request, even if a new socket is open.
     var needsCorrectionRewrite: Bool {
-        guard steeringReview == nil, let heldCorrection, let text = pendingCorrection else { return false }
+        guard steeringReview == nil, let heldCorrection, let text = pendingCorrection, !wantsGuidance(text) else { return false }
         return text.trimmingCharacters(in: .whitespacesAndNewlines) ==
             heldCorrection.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -98,15 +104,22 @@ extension AppState {
               !activeDesktopTask, !localBusy, !listening, !transcribing, !live,
               pendingText.isEmpty, !writeLocked, overlay.model.confirm == nil, forcedMode == nil,
               searchBoard == nil, laneBoard == nil else { return false }
+        if wantsGuidance(text), steeringReview == nil { return true }
         guard let review = steeringReview else {
             return needsCorrectionRewrite || heldCorrection == nil || !TaskSteering.fragment(text)
         }
         return sameCorrectionSession && review.phase == .review &&
-            session?.steeringReview?.phase == .review && TaskSteering.edit(text) != nil
+            session?.steeringReview?.phase == .review && (wantsGuidance(text) || TaskSteering.edit(text) != nil)
     }
 
     func submitCorrection() {
         guard canSubmitCorrection, let text = pendingCorrection else { return }
+        if wantsGuidance(text) {
+            // An edit asking for directions is not a revised write.
+            discardCorrection()
+            ask(text, preserveDraft: true)
+            return
+        }
         if steeringReview != nil {
             if session?.submitSteering(text) != true { rewriteCorrection() }
             return
@@ -146,11 +159,14 @@ struct CorrectionEditor: View {
                         Text(tr("剩余 \(review.seconds) 秒", "\(review.seconds)s left")).monospacedDigit()
                     }.font(T.callout)
                     Text(status(review)).font(T.body).fixedSize(horizontal: false, vertical: true)
-                    if review.phase == .review, TaskSteering.edit(text.wrappedValue) == nil {
+                    if review.phase == .review, !state.wantsGuidance(text.wrappedValue), TaskSteering.edit(text.wrappedValue) == nil {
                         Text(tr("只填写本窗口的改动，限一行、1800 字。跨应用、发送或授权请另写完整指令。",
                                 "Enter one change in this window, up to 1,800 characters on one line. Start a new request for other apps, sending or permissions."))
                             .font(T.callout).fixedSize(horizontal: false, vertical: true)
                     }
+                } else if state.wantsGuidance(text.wrappedValue) {
+                    Text(tr("原任务不会自动继续。确认后只提供指引，不代你操作。", "The previous task will not resume. Confirm to get instructions only."))
+                        .font(T.body).fixedSize(horizontal: false, vertical: true)
                 } else {
                     Text(tr("无法沿用原任务。请先核对已发生的操作，再重新输入完整的剩余步骤。原改口不会直接发送。",
                             "The original context is unavailable. Check what already happened and re-enter the remaining steps in full. The correction won’t be sent on its own."))
@@ -165,13 +181,13 @@ struct CorrectionEditor: View {
                     if review != nil {
                         Button(tr("重新写", "Start over")) { state.rewriteCorrection() }
                             .buttonStyle(LinkButton()).disabled(locked)
-                        Button(tr("确认改口", "Apply correction")) { state.submitCorrection() }
+                        Button(state.wantsGuidance(text.wrappedValue) ? tr("仅获取指引", "Get instructions") : tr("确认改口", "Apply correction")) { state.submitCorrection() }
                             .buttonStyle(OBSecondaryButton()).disabled(!state.canSubmitCorrection)
                     } else if state.needsCorrectionRewrite {
                         Button(tr("重写完整指令", "Rewrite in full")) { state.rewriteCorrection() }
                             .buttonStyle(OBSecondaryButton())
                     } else {
-                        Button(tr("按新指令执行", "Submit new request")) { state.submitCorrection(); close() }
+                        Button(state.wantsGuidance(text.wrappedValue) ? tr("仅获取指引", "Get instructions") : tr("按新指令执行", "Submit new request")) { state.submitCorrection(); close() }
                             .buttonStyle(OBSecondaryButton()).disabled(!state.canSubmitCorrection)
                     }
                 }

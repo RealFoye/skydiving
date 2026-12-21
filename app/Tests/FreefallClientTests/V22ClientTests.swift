@@ -235,4 +235,117 @@ struct V22ClientTests {
         if case .object(let o0) = memoryPayloads[0] { #expect(o0["clear_paths"] == nil) }
         if case .object(let o1) = memoryPayloads[1] { #expect(o1["clear_paths"] == .bool(true)) }
     }
+
+    @Test func dictationWarmStartsAndEndsOnDemandCaptureCleanly() {
+        var cfg = SessionConfig()
+        cfg.mode = .drive
+        cfg.driveConsent = true
+        cfg.captureEnabled = true
+        cfg.captureOnDemand = true
+        cfg.idleCaptureGrace = 0
+        cfg.inputTap = false
+        let session = ClientSession(config: cfg)
+        var starts = 0
+        var stops = 0
+        session.captureStarter = { starts += 1 }
+        session.captureStopper = { stops += 1 }
+
+        session.warmCaptureForDictation()
+        #expect(session.isDictationCaptureWarm)
+        #expect(starts == 1 && stops == 0)
+
+        // Ending warmup while idle stops capture immediately when grace == 0.
+        session.endDictationCaptureWarm()
+        #expect(!session.isDictationCaptureWarm)
+        #expect(stops == 1)
+    }
+
+    @Test func executorTileRespectsGuideTargetScopeAndDryRun() {
+        let guide = Executor(mode: .guide)
+        #expect(!guide.execute(.tile(target: nil, position: .left), mapping: nil).ok)
+
+        let dry = Executor(mode: .dryRun)
+        let dryOut = dry.execute(.tile(target: "Calculator", position: .right), mapping: nil)
+        #expect(dryOut.ok && dryOut.via == "dry-run" && dryOut.observed["tile"] == "right")
+
+        let bg = Executor(mode: .background, targetApp: "TextEdit")
+        bg.resolveOpen = { name in
+            name == "Calculator" ? .app(path: "/System/Applications/Calculator.app") : nil
+        }
+        let blocked = bg.execute(.tile(target: "Calculator", position: .right), mapping: nil)
+        #expect(!blocked.ok && blocked.error == "off_target_app")
+
+        let drive = Executor(mode: .drive)
+        var seen: (String?, TilePosition)?
+        drive.performTile = { target, pos in
+            seen = (target, pos)
+            return nil
+        }
+        let ok = drive.execute(.tile(target: "Notes", position: .left), mapping: nil)
+        #expect(ok.ok && ok.via == "ax-tile")
+        #expect(seen?.0 == "Notes" && seen?.1 == .left)
+    }
+
+    @Test func strokeIgnoresPixelDirtyRectStaleWhenGeometryUnchanged() {
+        var cfg = SessionConfig()
+        cfg.mode = .dryRun
+        cfg.captureEnabled = false
+        cfg.inputTap = false
+        let session = ClientSession(config: cfg)
+        let display = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1280, heightPt: 800, scale: 2)
+        let mapping = Mapping(shotW: 1280, shotH: 800, display: display)
+        session.frames[1] = mapping
+        session.latest = mapping
+        session.history.record(seq: 1, ts: 0.0, changedRect: [])
+        session.history.record(seq: 2, ts: 2.0, changedRect: [0, 0, 1280, 800])
+
+        let stroke = Command.stroke(points: [PathPoint(x: 100, y: 100), PathPoint(x: 120, y: 110), PathPoint(x: 140, y: 100)])
+        let click = Command.click(x: 100, y: 100, button: .left, count: 1)
+        #expect(!session.isStaleTarget(for: stroke, frameSeq: 1, now: 16.0))
+        #expect(session.isStaleTarget(for: click, frameSeq: 1, now: 16.0))
+    }
+
+    @Test func strokeRejectsGeometryChangeAsStale() {
+        var cfg = SessionConfig()
+        cfg.mode = .dryRun
+        cfg.captureEnabled = false
+        cfg.inputTap = false
+        let session = ClientSession(config: cfg)
+        let d1 = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1280, heightPt: 800, scale: 2)
+        let d2 = DisplayGeometry(id: 2, x: 0, y: 0, widthPt: 1024, heightPt: 768, scale: 2)
+        session.frames[1] = Mapping(shotW: 1280, shotH: 800, display: d1)
+        session.latest = Mapping(shotW: 1024, shotH: 768, display: d2)
+
+        let stroke = Command.stroke(points: [PathPoint(x: 100, y: 100), PathPoint(x: 120, y: 110), PathPoint(x: 140, y: 100)])
+        #expect(session.isStaleTarget(for: stroke, frameSeq: 1, now: 16.0))
+
+        var outcomes: [ExecOutcome] = []
+        session.events.commandDone = { _, out in outcomes.append(out) }
+        session.queue.append(WireCommand(cmdID: "c_geom", line: "drag 100 100 120 110 140 100", frameSeq: 1, mode: "dry-run"))
+        session.pump()
+        #expect(outcomes.count == 1)
+        #expect(!outcomes[0].ok && outcomes[0].error == "stale_target")
+    }
+
+    @Test func overlayDrawRecordsOwnInkPreventingSelfStaleClick() {
+        var cfg = SessionConfig()
+        cfg.mode = .dryRun
+        cfg.captureEnabled = false
+        cfg.inputTap = false
+        let session = ClientSession(config: cfg)
+        let display = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1280, heightPt: 800, scale: 2)
+        let mapping = Mapping(shotW: 1280, shotH: 800, display: display)
+        session.frames[1] = mapping
+        session.latest = mapping
+        session.history.record(seq: 1, ts: 0.0, changedRect: [])
+        session.recordOverlayInk(rect: CGRect(x: 540, y: 110, width: 40, height: 40), mapping: mapping)
+        session.history.record(seq: 2, ts: session.clock.now() + 0.1, changedRect: [540, 110, 40, 40])
+
+        let clickInside = Command.click(x: 560, y: 130, button: .left, count: 1)
+        #expect(!session.isStaleTarget(for: clickInside, frameSeq: 1, now: session.clock.now() + 2.0))
+
+        session.history.record(seq: 3, ts: session.clock.now() + 0.2, changedRect: [900, 500, 80, 80])
+        let clickOutside = Command.click(x: 920, y: 520, button: .left, count: 1)
+        #expect(session.isStaleTarget(for: clickOutside, frameSeq: 1, now: session.clock.now() + 2.0))
+    }
 }

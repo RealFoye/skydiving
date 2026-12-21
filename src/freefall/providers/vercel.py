@@ -61,6 +61,7 @@ def tool_call_line(name: str, arguments: str, tools: Sequence[ToolSpec] = ()) ->
 
 class VercelProvider(OpenAICompatibleProvider):
     vendor = "vercel"
+    supports_thinking_override = False
 
     def headers(self) -> dict[str, str]:
         if not self._key:

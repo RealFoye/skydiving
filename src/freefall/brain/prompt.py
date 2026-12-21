@@ -119,6 +119,14 @@ OPEN_COMMAND_LINE = (
     'open "Name"               (open an app or folder, or switch to an app: open "Safari")\n'
     "copy X Y W H              (copy that part of the screenshot to the clipboard as a picture; paste it with press cmd+v)\n"
 )
+TILE_COMMAND_LINE = (
+    'tile ["App"] left|right|top|bottom|max|center  '
+    "(snap the frontmost or named app window to half/full/center of the screen)\n"
+)
+TILE_HINT = (
+    '- To arrange two windows side by side, prefer tile "App" left and tile "Other" right '
+    "instead of dragging title bars.\n"
+)
 
 # Background mode acts inside one app at a time without the user's focus or
 # pointer. Said every turn, because a model's habit is Spotlight first.
@@ -242,6 +250,8 @@ def system_prompt(
     app_client: bool = False,
     draw: bool = True,
     draw_visible: bool = False,
+    batch_pen: bool = False,
+    window_tile: bool = False,
 ) -> str:
     """The planner prompt in the coordinate space the model writes.
 
@@ -263,10 +273,20 @@ def system_prompt(
     """
     platform = resolve_platform(platform)
     prompt = _guide_prompt(platform, draw) if guide else _platform_prompt(platform)
+    if batch_pen and not guide:
+        prompt = prompt.replace(
+            "Each line is executed the moment you finish writing it, while you keep writing.",
+            "Plan the whole picture first. All its pen strokes are executed together after you finish the batch.",
+        ).replace("Up to about 20 lines.", "A drawing batch can contain up to 40 strokes.")
+        prompt = "\n".join(line for line in prompt.split("\n")
+                           if not line.startswith(("hold mouse ", "move X Y", "drag X1 Y1 X2 Y2")))
     if app_client and not guide and platform == "macos":
         prompt = prompt.replace(_MAC_SPOTLIGHT_LINE, _MAC_OPEN_LINES).replace(
             "wait MS ", OPEN_COMMAND_LINE + "wait MS ", 1
         )
+    if window_tile and not guide and platform == "macos":
+        prompt = prompt.replace("wait MS ", TILE_COMMAND_LINE + "wait MS ", 1)
+        prompt = prompt.replace("- Click the center of targets.", TILE_HINT + "- Click the center of targets.", 1)
     if not draw:
         prompt = prompt.replace(DRAW_SECTION, "")
     if space == "norm1000":

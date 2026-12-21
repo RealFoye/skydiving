@@ -12,6 +12,7 @@ public enum EventType {
     public static let taskActivate = "task.activate"
     public static let taskDismiss = "task.dismiss"
     public static let taskFinish = "task.finish"
+    public static let taskAnswer = "task.answer"
     public static let confirmReply = "confirm.reply"
     public static let clientState = "client.state"
     public static let mediaFrameMeta = "media.frame.meta"
@@ -40,6 +41,7 @@ public enum EventType {
     public static let inkDraw = "ink.draw"
     public static let say = "say"
     public static let taskUpdated = "task.updated"
+    public static let taskQuestion = "task.question"
     public static let clockReport = "clock.report"
     public static let error = "error"
 }
@@ -415,10 +417,13 @@ public struct WritingResult: Codable, Equatable, Sendable {
 
 public struct InputTextAppend: Codable, Equatable, Sendable {
     public var text: String
+    public var source_request: String?
     public var replay: Bool?
     public var pointer: ClientState.Point?
     public var revision_id: String?
-    public init(text: String, replay: Bool? = nil, pointer: ClientState.Point? = nil, revisionID: String? = nil) {
+    public init(text: String, replay: Bool? = nil, pointer: ClientState.Point? = nil, revisionID: String? = nil,
+                sourceRequest: String? = nil) {
+        source_request = sourceRequest
         revision_id = revisionID
         self.pointer = pointer
         self.text = text
@@ -648,6 +653,41 @@ public struct InkDraw: Codable, Equatable, Sendable {
 
 public struct SayEvent: Codable, Equatable, Sendable { public var text: String }
 
+public struct TaskQuestion: Codable, Equatable, Sendable {
+    public var task_id: String
+    public var question_id: String
+    public var prompt: String
+    public var timeout_s: Int
+
+    public init(taskID: String, questionID: String, prompt: String, timeout: Int) {
+        self.task_id = taskID
+        self.question_id = questionID
+        self.prompt = prompt
+        self.timeout_s = timeout
+    }
+
+    public var valid: Bool {
+        !task_id.isEmpty && task_id.first != "0" && task_id.utf8.allSatisfy { (48...57).contains($0) } &&
+            (1...180).contains(timeout_s) && prompt.unicodeScalars.count <= 1000 &&
+            !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            question_id.utf8.count == 32 && question_id.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    public func reply(_ value: String) -> TaskAnswer? {
+        let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard valid, !text.isEmpty, text.unicodeScalars.count <= 1000,
+              text.unicodeScalars.allSatisfy({ $0.value == 32 || (!$0.properties.isWhitespace &&
+                  !CharacterSet.controlCharacters.contains($0)) }) else { return nil }
+        return TaskAnswer(task_id: task_id, question_id: question_id, answer: text)
+    }
+}
+
+public struct TaskAnswer: Codable, Equatable, Sendable {
+    public var task_id: String
+    public var question_id: String
+    public var answer: String
+}
+
 public struct TaskUpdated: Codable, Equatable, Sendable {
     public var lane_id: String?
     public var lane_label: String?
@@ -655,6 +695,10 @@ public struct TaskUpdated: Codable, Equatable, Sendable {
     public var task_id: String
     public var revision_id: String?
     public var task_steering: Bool?
+    public var stop_reason: String?
+    public var source_request: String?
+    public var source_excerpt: String?
+    public var canvas_target: String?
     public var state: String
     public var title: String
     public var notes: [String]?
@@ -684,6 +728,10 @@ public struct TaskUpdated: Codable, Equatable, Sendable {
         lane_color = try c.decodeIfPresent(String.self, forKey: .lane_color)
         revision_id = try c.decodeIfPresent(String.self, forKey: .revision_id)
         task_steering = try c.decodeIfPresent(Bool.self, forKey: .task_steering)
+        stop_reason = try c.decodeIfPresent(String.self, forKey: .stop_reason)
+        source_request = try c.decodeIfPresent(String.self, forKey: .source_request)
+        source_excerpt = try c.decodeIfPresent(String.self, forKey: .source_excerpt)
+        canvas_target = try c.decodeIfPresent(String.self, forKey: .canvas_target)
         state = try c.decode(String.self, forKey: .state)
         title = (try? c.decode(String.self, forKey: .title)) ?? ""
         if let list = try? c.decode([String].self, forKey: .notes) {

@@ -29,6 +29,7 @@ import Testing
         cfg.captureEnabled = false
         let overlay = OverlayController()
         let s = ClientSession(config: cfg, overlay: overlay)
+        s.confirmContextProvider = { ConfirmContext(frontmostApp: "Fixture") }
         let m = Mapping(shotW: 1512, shotH: 982, display: Self.display)
         s.frames[1] = m
         s.latest = m

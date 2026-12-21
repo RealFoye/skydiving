@@ -133,6 +133,44 @@ pub fn public_origin(raw: &str) -> Result<String, Problem> {
     Ok(format!("https://{}/", a.host))
 }
 
+/// A passive citation may include a short numeric article ID. It cannot
+/// become a search plan, HTTP destination, launch target or form action.
+pub(crate) fn citation_page(raw: &str) -> Option<String> {
+    let (host, path) = raw.strip_prefix("https://")?.split_once('/')?;
+    let root = Address::parse(&format!("https://{host}/")).ok()?;
+    if [
+        "google.com",
+        "google.cn",
+        "bing.com",
+        "baidu.com",
+        "sogou.com",
+        "so.com",
+        "duckduckgo.com",
+        "yahoo.com",
+        "yandex.com",
+    ]
+    .iter()
+    .any(|h| root.host == *h || root.host.ends_with(&format!(".{h}")))
+        || raw.len() > 512
+        || path.len() > 160
+        || path.contains("//")
+    {
+        return None;
+    }
+    let path_test = path
+        .split('/')
+        .map(|part| {
+            if (1..=6).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_digit()) {
+                "article"
+            } else {
+                part
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    public_path(&format!("/{path_test}")).then(|| format!("{}{path}", root.text()))
+}
+
 fn public_name(host: &str) -> bool {
     let Some((prefix, tld)) = host.rsplit_once('.') else {
         return false;

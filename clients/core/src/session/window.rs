@@ -17,11 +17,17 @@ use serde_json::json;
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
+mod question;
+pub use question::Question;
+mod source;
+mod stroke;
+
 #[derive(Debug, PartialEq)]
 pub enum Update {
     Ready,
     Progress,
     Say(String),
+    Question(Question),
     Review(ConfirmRequest),
     Execute {
         command: WireCommand,
@@ -43,6 +49,9 @@ pub struct WindowClient<T: Transport> {
     mode: Mode,
     pictures: bool,
     drawing: bool,
+    strokes: bool,
+    questions: question::State,
+    source: Option<source::Lookup>,
     overlay: bool,
     seq: u32,
     table_seq: u32,
@@ -60,7 +69,10 @@ pub struct WindowClient<T: Transport> {
 enum Feature {
     Basic,
     Steering,
+    Questions,
+    QuestionsAndSteering,
     Drawing,
+    Strokes,
 }
 
 impl<T: Transport> WindowClient<T> {
@@ -86,10 +98,17 @@ impl<T: Transport> WindowClient<T> {
         lane: Option<LaneTag>,
         feature: Feature,
     ) -> Result<Self, String> {
-        let steering = feature == Feature::Steering;
+        let steering = matches!(feature, Feature::Steering | Feature::QuestionsAndSteering);
+        let questions = matches!(
+            feature,
+            Feature::Questions | Feature::QuestionsAndSteering | Feature::Strokes
+        );
         let drawing = feature == Feature::Drawing;
+        let strokes = feature == Feature::Strokes;
         if !matches!(mode, Mode::Background | Mode::Guide)
+            || (strokes && (!pictures || mode != Mode::Background || lane.is_some() || !stroke::canvas(app)))
             || (steering && (mode != Mode::Background || pictures || lane.is_some()))
+            || (questions && (mode != Mode::Background || lane.is_some()))
             || (drawing && (mode != Mode::Guide || lane.is_some()))
             || app.trim().is_empty()
             || app.chars().count() > 256
@@ -109,6 +128,9 @@ impl<T: Transport> WindowClient<T> {
             mode,
             pictures,
             drawing,
+            strokes,
+            questions: question::State::new(questions),
+            source: None,
             overlay: false,
             seq: 0,
             table_seq: 0,
@@ -132,6 +154,15 @@ impl<T: Transport> WindowClient<T> {
         }
         if drawing {
             data["capabilities"] = json!(["ax.elements", "draw"]);
+        }
+        if strokes {
+            data["capabilities"] = json!(["ax.elements", "drag.path"]);
+        }
+        if questions {
+            data["capabilities"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("task.questions"));
         }
         if let Some(tag) = &client.lane {
             tag.attach(&mut data);
@@ -162,6 +193,7 @@ impl<T: Transport> WindowClient<T> {
     pub fn observe(&mut self, size: [u32; 2], controls: Vec<AxElement>, jpeg: Option<&[u8]>) -> Result<u32, String> {
         if self.session.is_none()
             || self.closed
+            || self.questions.waiting()
             || self.reviewing.is_some()
             || self.approval.is_some()
             || self.in_flight.is_some()
@@ -215,7 +247,8 @@ impl<T: Transport> WindowClient<T> {
                 },
             )?;
         }
-        let changed = self.steer.pending() || self.size != size || self.controls != controls;
+        let changed =
+            self.questions.blocked() || self.steer.pending() || self.size != size || self.controls != controls;
         if changed {
             self.table_seq = seq;
             self.controls = controls;
@@ -233,15 +266,37 @@ impl<T: Transport> WindowClient<T> {
             },
         )?;
         self.steer.frame_sent();
+        self.questions.observed();
         Ok(seq)
     }
 
     pub fn task(&mut self, goal: &str) -> Result<(), String> {
+        self.send_goal(goal, None)
+    }
+
+    /// A lookup can propose a short excerpt, never a filename or a URL.
+    pub fn lookup(&mut self, goal: &str, nonce: &str) -> Result<(), String> {
+        if self.mode != Mode::Background || self.lane.is_some() {
+            return Err("single-window lookup required".into());
+        }
+        self.send_goal(goal, Some(source::Lookup::new(goal, nonce)?))
+    }
+
+    pub fn source_excerpt(&self) -> Option<&str> {
+        self.closed.then_some(self.source.as_ref()?.excerpt.as_deref())?
+    }
+
+    fn send_goal(&mut self, goal: &str, source: Option<source::Lookup>) -> Result<(), String> {
         if self.sent || self.closed || self.seq == 0 || !(1..=1800).contains(&goal.trim().chars().count()) {
             return Err("one bounded task after observation required".into());
         }
+        let mut data = json!({"text":goal});
+        if let Some(item) = &source {
+            data["source_request"] = json!(item.nonce);
+        }
+        self.source = source;
         self.sent = true;
-        self.send(ev::INPUT_TEXT_APPEND, &json!({"text":goal}))
+        self.send(ev::INPUT_TEXT_APPEND, &data)
     }
 
     /// The parent pauses only between proposals. Never carry an approval
@@ -319,7 +374,12 @@ impl<T: Transport> WindowClient<T> {
     }
 
     pub fn poll(&mut self, timeout: Duration) -> Result<Option<Update>, String> {
-        if self.closed || self.in_flight.is_some() || self.reviewing.is_some() || self.paused_at.is_some() {
+        if self.closed
+            || self.in_flight.is_some()
+            || self.reviewing.is_some()
+            || self.paused_at.is_some()
+            || self.questions.blocked()
+        {
             return Err("session not ready".into());
         }
         let timeout = self.steer_timeout(timeout)?;
@@ -359,6 +419,18 @@ impl<T: Transport> WindowClient<T> {
             return Err("different session".into());
         }
         let stopped_for_revision = self.steer.receive(&env, self.sent)?;
+        if env.kind == ev::TASK_UPDATED {
+            if let Some(pending) = &mut self.source {
+                pending.track(&env.data)?;
+            }
+            self.questions.track(&env.data);
+        }
+        if env.kind == ev::TASK_QUESTION {
+            if !self.sent || self.session.is_none() || self.approval.is_some() || self.steer.pending() {
+                return Err("question outside a task".into());
+            }
+            return self.questions.receive(env.data).map(Update::Question);
+        }
         let event = BrainEvent::from_checked_envelope(env)?;
         if self.lane.is_some()
             && let BrainEvent::TaskUpdated(t) = &event
@@ -399,6 +471,9 @@ impl<T: Transport> WindowClient<T> {
                 "read_only" => "read_only",
                 "duplicate_destination" => "duplicate_destination",
                 "missing_effect" => "missing_effect",
+                "source_missing" => "source_missing",
+                "question_timeout" | "question_no_frame" => "question_timeout",
+                "question_cancelled" => "question_cancelled",
                 _ => "session failed",
             }
             .into()),
@@ -416,7 +491,7 @@ impl<T: Transport> WindowClient<T> {
                 {
                     return Err("unbound confirmation".into());
                 }
-                let line = lines::parse(r.operation.as_deref().unwrap_or_default())?;
+                let line = self.operation(r.operation.as_deref().unwrap_or_default())?;
                 if !line.posts_input()
                     || !self.permitted(&line)
                     || line.is_element() != r.element_table.is_some()
@@ -446,6 +521,7 @@ impl<T: Transport> WindowClient<T> {
         match line {
             Line::NoInput { .. } | Line::Wait { .. } => true,
             Line::TypeElement { .. } | Line::PressElement { .. } => self.mode == Mode::Background,
+            Line::Stroke { .. } => self.strokes && self.mode == Mode::Background && self.pictures,
             Line::Click {
                 button: Button::Left,
                 count: 1,
@@ -462,7 +538,7 @@ impl<T: Transport> WindowClient<T> {
         let line = if draw.is_some() {
             Line::NoInput { verb: "draw".into() }
         } else {
-            lines::parse(&command.line)?
+            self.operation(&command.line)?
         };
         let seq = command.frame_seq.ok_or("missing frame")?;
         if command.mode != Some(self.mode)
@@ -534,7 +610,7 @@ impl<T: Transport> WindowClient<T> {
             && (seq != self.seq
                 || !inside(x, y)
                 || matches!(line, Line::Drag { x2, y2, .. } if !inside(x2, y2))
-                || (matches!(line, Line::Click { .. } | Line::Drag { .. }) && !approved))
+                || (matches!(line, Line::Click { .. } | Line::Drag { .. } | Line::Stroke { .. }) && !approved))
         {
             return Err("unapproved or stale visual action".into());
         }
@@ -608,6 +684,89 @@ mod tests {
         assert!(client.task("another").is_err());
         assert_eq!(read(&mut b).kind, ev::INPUT_TEXT_APPEND);
         (client, b)
+    }
+
+    #[test]
+    fn a_question_is_not_a_review_and_the_next_control_table_must_be_fresh() {
+        for steer in [false, true] {
+            let (a, mut b) = mem_pair();
+            let mut c = WindowClient::begin_interactive(a, "Fixture", false, steer).unwrap();
+            let create = read(&mut b);
+            assert!(
+                create.data["capabilities"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("task.questions"))
+            );
+            event(
+                &mut b,
+                ev::SESSION_CREATED,
+                json!({"session":"s","brain":"fixture","task_steering":steer}),
+            );
+            assert_eq!(c.poll(Duration::ZERO).unwrap(), Some(Update::Ready));
+            c.observe([120, 80], vec![element("Search")], None).unwrap();
+            assert_eq!(read(&mut b).data["table"], "w1");
+            c.task("one user task").unwrap();
+            assert_eq!(read(&mut b).kind, ev::INPUT_TEXT_APPEND);
+            event(
+                &mut b,
+                ev::TASK_UPDATED,
+                json!({"task_id":"1","state":"active","title":"one user task","origin":"user"}),
+            );
+            assert_eq!(c.poll(Duration::ZERO).unwrap(), Some(Update::Progress));
+            let data = json!({"task_id":"1","question_id":"a".repeat(32),"prompt":"Which file?","timeout_s":180});
+            event(&mut b, ev::TASK_QUESTION, data.clone());
+            let Some(Update::Question(q)) = c.poll(Duration::ZERO).unwrap() else {
+                panic!()
+            };
+            assert!(!c.can_steer());
+            assert!(c.confirm(&"a".repeat(32), true).is_err());
+            assert!(c.task("second").is_err());
+            assert!(c.observe([120, 80], vec![element("Search")], None).is_err());
+            for answer in ["", "  ", "a\nb", "a\u{202e}b", &"a".repeat(1001)] {
+                assert!(c.answer(&q, answer).is_err());
+            }
+            c.answer(&q, "  notes  ").unwrap();
+            assert!(c.answer(&q, "again").is_err());
+            let answer = read(&mut b);
+            assert_eq!(answer.kind, ev::TASK_ANSWER);
+            assert_eq!(
+                answer.data,
+                json!({"task_id":"1","question_id":"a".repeat(32),"answer":"notes"})
+            );
+            assert!(c.poll(Duration::ZERO).is_err());
+            c.observe([120, 80], vec![element("Search")], None).unwrap();
+            assert_eq!(read(&mut b).data["table"], "w2");
+            event(&mut b, ev::TASK_QUESTION, data);
+            assert!(c.poll(Duration::ZERO).is_err());
+        }
+    }
+
+    #[test]
+    fn only_negotiated_questions_for_the_current_task_are_accepted() {
+        let (mut c, mut b) = start(Mode::Background, false);
+        let data = json!({"task_id":"1","question_id":"a".repeat(32),"prompt":"Which file?","timeout_s":180});
+        event(&mut b, ev::TASK_QUESTION, data.clone());
+        assert!(c.poll(Duration::ZERO).is_err());
+        let mut state = question::State::new(true);
+        assert!(state.receive(data.clone()).is_err());
+        state.track(&json!({"task_id":1,"state":"active","origin":"model"}));
+        assert!(state.receive(data.clone()).is_err());
+        state.track(&json!({"task_id":2,"state":"active","origin":"user"}));
+        assert!(state.receive(data.clone()).is_err());
+        state.track(&json!({"task_id":1,"state":"active","origin":"user"}));
+        for (key, value) in [
+            ("question_id", json!("x")),
+            ("timeout_s", json!(181)),
+            ("prompt", json!("")),
+            ("approved", json!(true)),
+            ("prompt", json!("a\u{202e}b")),
+        ] {
+            let mut bad = data.clone();
+            bad[key] = value;
+            assert!(state.receive(bad).is_err());
+        }
+        assert!(state.receive(data).is_ok());
     }
 
     #[test]
@@ -801,6 +960,71 @@ mod tests {
         assert!(matches!(c.poll(Duration::ZERO).unwrap(), Some(Update::Review(_))));
         c.confirm("r", yes).unwrap();
         assert_eq!(read(t).data["approved"], yes);
+    }
+
+    #[test]
+    fn one_approved_complete_path_only_on_a_selected_visual_canvas() {
+        type Client = WindowClient<MemTransport>;
+        assert!(Client::painting_request("mspaint.exe", "在当前画布画一棵树"));
+        assert!(!Client::painting_request("browser.exe", "draw a tree"));
+        assert!(!Client::painting_request("photoshop.exe", "不要画一个圆"));
+        let (not_paint, _) = mem_pair();
+        assert!(Client::begin_painting(not_paint, "browser.exe").is_err());
+        let path = "drag 10 20 30 40 75 50 10 20";
+        for permit in [false, true] {
+            let (pipe, mut t) = mem_pair();
+            let mut c = Client::begin_painting(pipe, "mspaint.exe").unwrap();
+            assert_eq!(
+                read(&mut t).data["capabilities"],
+                json!(["ax.elements", "drag.path", "task.questions"])
+            );
+            event(&mut t, ev::SESSION_CREATED, json!({"session":"s","brain":"fixture"}));
+            assert_eq!(c.poll(Duration::ZERO).unwrap(), Some(Update::Ready));
+            c.observe([120, 80], vec![], Some(&[1, 2, 3])).unwrap();
+            assert!(matches!(t.recv(Duration::ZERO).unwrap(), Some(Incoming::Binary(_))));
+            assert_eq!(read(&mut t).kind, ev::FRAME_META);
+            assert_eq!(read(&mut t).kind, ev::AX_ELEMENTS);
+            c.task("draw a tree").unwrap();
+            read(&mut t);
+            for wrong in [
+                "drag 10 20 30 40 25",
+                "drag 10 10 10 10 10 10",
+                "drag 1 2 55 81 1 2",
+                "drag 10 10 20 20 10 10 click 1 1",
+                &format!("drag {}", "1 1 ".repeat(201)),
+            ] {
+                assert!(c.operation(wrong).is_err(), "{wrong}");
+            }
+            if permit {
+                event(
+                    &mut t,
+                    ev::CONFIRM_REQUEST,
+                    json!({"cmd_id":"c","confirm_id":"r","operation":path,
+                    "summary":"one stroke","countdown_s":60}),
+                );
+                assert!(matches!(c.poll(Duration::ZERO).unwrap(), Some(Update::Review(_))));
+                c.confirm("r", true).unwrap();
+                assert_eq!(read(&mut t).data["approved"], true);
+            }
+            event(
+                &mut t,
+                ev::COMMANDS,
+                json!({"cmds":[{"cmd_id":"c","line":path,"seq":1,"frame_seq":1,"mode":"background"}]}),
+            );
+            if permit {
+                let Some(Update::Execute {
+                    line: Line::Stroke { points },
+                    approved: true,
+                    ..
+                }) = c.poll(Duration::ZERO).unwrap()
+                else {
+                    panic!()
+                };
+                assert_eq!(points, vec![[10, 20], [30, 40], [75, 50], [10, 20]]);
+            } else {
+                assert!(c.poll(Duration::ZERO).is_err());
+            }
+        }
     }
 
     #[test]

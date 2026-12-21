@@ -201,7 +201,7 @@ extension ClientSession {
     /// has no timeout fallback and never uses the ordinary deferred queue.
     @discardableResult
     public func submitSteering(_ text: String) -> Bool {
-        guard stopped, steering.checked, steeringAlive, steering.flow.phase == .review,
+        guard !GuideRequest.matches(text), stopped, steering.checked, steeringAlive, steering.flow.phase == .review,
               steering.flow.approve(text: text, after: highestFrameSeq, now: steeringNow) else { return false }
         events.steeringChanged(steeringReview)
         stopCapture()

@@ -26,11 +26,18 @@ class DeepSeekProvider(OpenAICompatibleProvider):
             raise ProviderError("no DeepSeek API key (set DEEPSEEK_API_KEY)")
         return super().headers()
 
-    def payload(self, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
+    def payload(
+        self,
+        messages: list[Message],
+        images: Sequence[Frame],
+        max_tokens: int,
+        *,
+        thinking: str | None = None,
+    ) -> dict:
         p = super().payload(messages, images, max_tokens)
-        # Thinking is on by default at high effort. It would delay the first
-        # command and can use up max_tokens before any command is written.
-        p["thinking"] = {"type": "disabled"}
+        # Thinking is on by default at high effort. Keep it disabled for routine
+        # turns so the first command is fast; enable it only for harder turns.
+        p["thinking"] = {"type": "enabled" if thinking == "low" else "disabled"}
         return p
 
 

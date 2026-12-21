@@ -25,7 +25,7 @@ struct FloatingBar: View {
     var settings: () -> Void = {}
     var hide: () -> Void = {}
     static let size = CGSize(width: 304, height: 58)
-    var busy: Bool { state.searchBoard?.busy == true || state.laneBoard?.busy == true || state.localBusy || state.menuBarActivity.isActive || TaskBook.activeIndex(session: state.brainSession, in: state.tasks) != nil || state.transcribing || state.listening }
+    var busy: Bool { state.searchBoard?.busy == true || state.laneBoard?.busy == true || state.localBusy || state.insertPending || state.session?.providingGuidance == true || state.menuBarActivity.isActive || TaskBook.activeIndex(session: state.brainSession, in: state.tasks) != nil || state.transcribing || state.listening }
 
     var hasDetails: Bool { state.searchBoard == nil && state.laneBoard == nil && !busy && (state.pendingCorrection != nil || state.hasDraft || state.floatingNotice != nil) }
 
@@ -34,12 +34,14 @@ struct FloatingBar: View {
     }
 
     private var expandTitle: String {
+        if state.question != nil { return tr("查看并回答问题", "Review and answer") }
         if state.searchBoard != nil { return tr("展开公开检索", "Show public search") }
         if state.laneBoard != nil { return tr("展开并行任务", "Show parallel tasks") }
         return tr("键盘输入", "Type a request")
     }
 
     var title: String {
+        if state.question != nil { return tr("等你回答", "Your input needed") }
         if state.searchBoard != nil { return tr("公开检索", "Public search") }
         if state.laneBoard != nil { return tr("并行任务", "Parallel tasks") }
         guard hasDetails else { return "Skydiving" }
@@ -67,13 +69,16 @@ struct FloatingBar: View {
     }
 
     var status: String {
+        if state.question != nil { return tr("已暂停 · 查看问题 ›", "Paused · Answer ›") }
         if let search = state.searchBoard { return search.notice + " ›" }
         if let board = state.laneBoard { return board.notice + " ›" }
         if state.listening { return state.talkTrigger == .button ? tr("再点麦克风结束", "Tap mic to finish") : state.releaseLabel }
         if state.transcriptIsFinal { return state.transcriptAwaitsReview ? tr("请核对语音", "Review dictation") : tr("即将发送", "Sending") }
         if state.transcribing { return tr("正在识别", "Transcribing") }
+        if state.insertPending { return tr("正在插入", "Inserting") }
         if state.localBusy && state.writingReview != nil { return tr("正在起草正文", "Drafting text") }
         if state.localBusy { return tr("正在处理", "Working") }
+        if state.session?.providingGuidance == true { return tr("本次仅指引", "Instructions only") }
         if let phase = state.workflowStatus, busy { return phase }
         if state.menuBarActivity.isActive { return state.menuBarActivity.displayLabel.word }
         if busy { return tr("正在处理", "Working") }
@@ -162,6 +167,10 @@ struct FloatingBar: View {
         .background(Color(nsColor: NSColor(hex: 0x17191F)), in: Capsule())
         .overlay(Capsule().strokeBorder(.white.opacity(0.2)))
         .contextMenu {
+            if let version = BrainLaunch.localRevision() {
+                Text(tr("Skydiving 本地版 \(version)", "Skydiving local \(version)"))
+                Divider()
+            }
             Button(tr("公开检索…", "Public search…")) { state.openSearch() }
                 .disabled(!state.canOpenSearch && state.searchBoard == nil)
             Button(tr("并行任务…", "Parallel tasks…")) { state.openLanes() }

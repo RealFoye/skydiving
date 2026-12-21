@@ -57,6 +57,7 @@ final class FakeInputs: AudioInputListing {
         config.targetApp = "NoSuchApp-FreefallTests"
         config.flyToTargets = false
         let s = ClientSession(config: config)
+        s.captureStarter = {}
         s.connection.sentTap = { _ in }
         var frontmost = false
         s.targetFrontmostCheck = { frontmost }
@@ -103,6 +104,8 @@ final class FakeInputs: AudioInputListing {
         config.mode = .dryRun
         config.flyToTargets = false
         let s = ClientSession(config: config)
+        s.captureStarter = {}
+        s.confirmContextProvider = { ConfirmContext(frontmostApp: "Fixture") }
         var sent: [Envelope] = []
         s.connection.sentTap = { sent.append($0) }
 
@@ -130,6 +133,7 @@ final class FakeInputs: AudioInputListing {
 
     @Test func historyReplayIsSentAsAReplayAndNeverRemembered() throws {
         let s = ClientSession(config: SessionConfig())
+        s.captureStarter = {}
         var sent: [Envelope] = []
         s.connection.sentTap = { sent.append($0) }
         s.sendText("summarize this page")

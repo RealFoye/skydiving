@@ -26,6 +26,7 @@ import Testing
         var config = SessionConfig()
         config.mode = .dryRun
         let s = ClientSession(config: config)
+        s.captureStarter = {}
         let tap = UserInputTap(clock: s.clock)
         tap.agentBusy = { s.acceptsTakeover }
         tap.onDecision = { d, _ in s.userInput(d) }
@@ -51,6 +52,7 @@ import Testing
             var config = SessionConfig()
             config.mode = mode
             let s = ClientSession(config: config)
+            s.captureStarter = {}
             #expect(!s.acceptsTakeover)
             s.handle(Envelope(type: EventType.labelUpdated, ts: 0, data: ["label": "Thinking"]))
             #expect(s.acceptsTakeover == (mode == .dryRun || mode == .drive))

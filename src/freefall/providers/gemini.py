@@ -33,6 +33,17 @@ def default_thinking(model: str) -> dict | None:
     return {"thinkingLevel": "minimal"}
 
 
+def low_thinking(model: str) -> dict | None:
+    """Bounded low-effort thinking for complex turns (drawing, multi-step planning)."""
+    if any(tag in model for tag in ("live", "image", "tts", "embedding", "decision")):
+        return None
+    m = re.search(r"gemini-(\d+)(?:\.(\d+))?", model)
+    major = int(m.group(1)) if m else 2
+    if major < 3:
+        return {"thinkingBudget": 1024}
+    return {"thinkingLevel": "low"}
+
+
 def build_payload(messages: list[Message], images: Sequence[Frame], max_tokens: int, thinking: dict | None) -> dict:
     system = "\n\n".join(m.content for m in messages if m.role == "system")
     contents: list[dict] = []
@@ -56,8 +67,10 @@ def build_payload(messages: list[Message], images: Sequence[Frame], max_tokens: 
 
 
 class GeminiProvider:
+    requires_stream_completion = False
     supports_images = True
     supports_audio_in = True  # via inline audio parts; the MVP streams text only
+    supports_thinking_override = True
     # Gemini writes points on a 0-1000 grid whatever the prompt asks; the brain
     # converts them to the frame's pixels (commands.grid_to_frame).
     coordinate_space = "norm1000"
@@ -69,6 +82,7 @@ class GeminiProvider:
         self.base_url = base_url
         # Flash models think by default; for a control loop latency matters more.
         self.thinking = default_thinking(self.model) if thinking == "auto" else thinking
+        self._low_thinking_disabled = False
         self.timing = StreamTiming()
 
     async def stream(
@@ -78,14 +92,17 @@ class GeminiProvider:
         images: Sequence[Frame] = (),
         tools: Sequence[ToolSpec] = (),
         max_tokens: int = 800,
+        thinking: str | None = None,
     ) -> AsyncIterator[str]:
         if not self._key:
             raise ProviderError("no Gemini API key (set GEMINI_API_KEY)")
         url = f"{self.base_url}/models/{self.model}:streamGenerateContent?alt=sse"
         headers = {"x-goog-api-key": self._key, "content-type": "application/json"}
+        want_low = thinking == "low" and not self._low_thinking_disabled
         while True:
             self.timing = StreamTiming()
-            payload = build_payload(messages, images, max_tokens, self.thinking)
+            active = low_thinking(self.model) if want_low else self.thinking
+            payload = build_payload(messages, images, max_tokens, active)
             yielded = False
             try:
                 async for ev in sse_json(
@@ -104,10 +121,16 @@ class GeminiProvider:
                     if usage:
                         self.timing.input_tokens = usage.get("promptTokenCount")
                         self.timing.output_tokens = usage.get("candidatesTokenCount")
+                        self.timing.cache_read_tokens = usage.get("cachedContentTokenCount")
             except ProviderError as exc:
                 # Some models reject a thinking setting with HTTP 400; drop it once and retry.
-                if self.thinking and not yielded and "HTTP 400" in str(exc):
+                if active and not yielded and "HTTP 400" in str(exc):
+                    if want_low and active != self.thinking:
+                        self._low_thinking_disabled = True
+                        want_low = False
+                        continue
                     self.thinking = None
+                    want_low = False
                     continue
                 raise
             self.timing.mark_done()

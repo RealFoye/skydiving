@@ -15,6 +15,7 @@ extension AppState {
     /// Hotkey down or the first microphone click. A clip's route is fixed
     /// here; a preference change cannot send locally buffered PCM to a server.
     func startListening(from trigger: TalkTrigger = .shortcut) {
+        guard question == nil else { questionChanged?(); return }
         session?.stopSpeaking()
         guard searchBoard == nil, laneBoard == nil, !writeLocked, !localBusy, !recordingShortcut, !listening, !transcribing, !live else { return }
         let id = UUID()
@@ -100,6 +101,7 @@ extension AppState {
         do {
             if let startMicrophone { try startMicrophone() } else { try mic.start() }
             listening = true
+            if !correcting { session?.warmCaptureForDictation() }
             overlay.model.onStop = { [weak self] in self?.stop() }
             overlay.model.set(state: .listening, text: recordingHint)
             scheduleSpeechTimeout(id: id, seconds: VoiceClip.maximumSeconds)
@@ -217,9 +219,9 @@ extension AppState {
             overlay.model.set(state: .paused, text: tr("已停止", "Stopped"))
             return
         }
-        let ambiguous = RequestRouting.localChat(text).map {
+        let ambiguous = !wantsGuidance(text) && (RequestRouting.localChat(text).map {
             !RecipientHint.matches($0, in: savedNames).isEmpty
-        } ?? false
+        } ?? false)
         let review = dictationIsCorrection || reviewSpeech || ambiguous
         captionPointer = pointer
         guard speechCaption?.finish(id: id, text: text, review: review) == true else {
@@ -231,7 +233,7 @@ extension AppState {
             scheduleSpeechTimeout(id: id, seconds: VoiceClip.maximumSeconds)
             return
         }
-        do { try await Task.sleep(for: .milliseconds(1250)) } catch { return }
+        do { try await Task.sleep(for: .milliseconds(autoSendDelayMS)) } catch { return }
         guard !Task.isCancelled else { return }
         confirmCaption(id: id, explicit: false)
     }
@@ -256,6 +258,7 @@ extension AppState {
         speechTimeout?.cancel()
         recognition = nil
         transcribing = false
+        session?.endDictationCaptureWarm()
         submitTranscript(text, pointer: point)
     }
 
@@ -324,6 +327,7 @@ extension AppState {
         transcribing = false
         closeMicrophone()
         activeClip = nil
+        session?.endDictationCaptureWarm()
         if streaming && notify { session?.userStop() } // discards the server's buffer
         if overlay.model.confirm == nil { overlay.model.set(state: .idle) }
     }

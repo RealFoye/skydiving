@@ -194,6 +194,20 @@ public enum BrainLaunch {
     /// compiled), -u keeps the log unbuffered (-I ignores PYTHONUNBUFFERED).
     public static let bundledFlags = ["-I", "-B", "-u"]
 
+    /// Only the opt-in side-by-side build carries this signed marker.
+    public static var localBuildID: String? {
+        Bundle.main.object(forInfoDictionaryKey: "SkydivingLocalBuildID") as? String
+    }
+
+    /// Read the running bundle, never the copy selected for a future launch.
+    public static func localRevision(_ info: [String: Any]? = Bundle.main.infoDictionary) -> String? {
+        guard let id = info?["SkydivingLocalBuildID"] as? String, UUID(uuidString: id) != nil,
+              let number = info?["CFBundleVersion"] as? String,
+              number.range(of: #"^[1-9][0-9]*(\.[1-9][0-9]?)?$"#, options: .regularExpression) != nil
+        else { return nil }
+        return "v" + number.prefix(while: { $0 != "." })
+    }
+
     public enum LaunchError: Error, Equatable {
         case notInstalled
     }
@@ -283,8 +297,20 @@ public enum BrainLaunch {
     /// The same interpreter search for any `python ARGS` (the updater runs
     /// `-m freefall.cli update ...` with it).
     public static func pythonCommand(_ pythonArguments: [String], install: Install?, bundlePath: String,
-                                     uvCandidates: [String], exists: (String) -> Bool) throws -> Command {
+                                     uvCandidates: [String], localID: String? = BrainLaunch.localBuildID,
+                                     exists: (String) -> Bool) throws -> Command {
         let cli = pythonArguments
+        if let id = localID {
+            // Never silently fall back to the user's active checkout (or uv).
+            let root = rootNextTo(bundlePath: bundlePath)
+            let py = root + "/.venv/bin/python"
+            guard UUID(uuidString: id) != nil,
+                  bundlePath == root + "/app/build/skydiving-local-\(id)/Skydiving.app",
+                  exists(root + "/.venv/.skydiving-local-\(id)"),
+                  exists(root + "/pyproject.toml"), exists(root + "/src/freefall/__init__.py"),
+                  exists(py) else { throw LaunchError.notInstalled }
+            return Command(executable: py, arguments: bundledFlags + cli)
+        }
         let bundled = bundledPython(bundlePath: bundlePath)
         if exists(bundled) {
             return Command(executable: bundled, arguments: bundledFlags + cli, bundled: true)

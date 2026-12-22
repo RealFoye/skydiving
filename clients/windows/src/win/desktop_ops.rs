@@ -10,14 +10,14 @@ use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::Shell::{
     FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Pictures, KF_FLAG_DEFAULT_PATH,
     KF_FLAG_DONT_VERIFY, KF_FLAG_NOT_PARENT_RELATIVE, SHGetKnownFolderPath,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GW_OWNER, GetCursorPos, GetForegroundWindow, GetWindow, GetWindowTextLengthW, GetWindowTextW, IsIconic,
-    IsWindowEnabled, IsZoomed, SW_MAXIMIZE, SW_RESTORE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow,
-    SetWindowPos, ShowWindow,
+    IsZoomed, SW_MAXIMIZE, SW_RESTORE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, ShowWindow,
 };
 
 use super::{launch, probe};

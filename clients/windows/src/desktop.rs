@@ -16,6 +16,7 @@ pub mod route;
 pub mod session;
 #[cfg(any(windows, test))]
 pub mod steer;
+pub mod tiling;
 pub mod vision;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -171,16 +171,25 @@ impl Drop for SessionWorker {
 
 impl SessionWorker {
     pub fn start(setup: &Setup, pictures: bool) -> Result<Self, Issue> {
+        Self::spawn_framed(setup, pictures, "session")
+    }
+
+    /// Start the full-desktop /v1/session worker (no single-window cage).
+    pub fn start_desktop(setup: &Setup, pictures: bool) -> Result<Self, Issue> {
+        Self::spawn_framed(setup, pictures, "desktop")
+    }
+
+    fn spawn_framed(setup: &Setup, pictures: bool, arg: &str) -> Result<Self, Issue> {
         use crate::service::Provider;
         setup.validate().map_err(|_| Issue::Model)?;
         if matches!(setup.provider, Provider::Existing | Provider::Sample) {
             return Err(Issue::Model);
         }
-        if pictures && matches!(setup.provider, Provider::DeepSeek | Provider::ChatGPT) {
+        if pictures && setup.provider == Provider::DeepSeek {
             return Err(Issue::VisionUnavailable);
         }
         let mut child = command(setup.provider == Provider::ChatGPT, "freefall.server.portable")?
-            .arg("session")
+            .arg(arg)
             .spawn()
             .map_err(|_| Issue::NoBrain)?;
         let mut input = child.stdin.take().expect("piped stdin");
@@ -253,5 +262,33 @@ impl Transport for SessionWorker {
             Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
             Err(mpsc::RecvTimeoutError::Disconnected) => Ok(Some(Incoming::Closed)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_vision_allows_chatgpt_and_rejects_deepseek() {
+        let deepseek = Setup {
+            provider: crate::service::Provider::DeepSeek,
+            model: "deepseek-flash".into(),
+            key: "synthetic-key".into(),
+        };
+        assert!(matches!(
+            SessionWorker::start_desktop(&deepseek, true),
+            Err(Issue::VisionUnavailable)
+        ));
+        let chatgpt = Setup {
+            provider: crate::service::Provider::ChatGPT,
+            model: String::new(),
+            key: String::new(),
+        };
+        // On macOS without bundled python.exe this returns NoBrain, never VisionUnavailable.
+        assert!(!matches!(
+            SessionWorker::start_desktop(&chatgpt, true),
+            Err(Issue::VisionUnavailable)
+        ));
     }
 }

@@ -199,6 +199,14 @@ pub struct SessionCreate {
     pub capabilities: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drive_consent: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capture: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirmations: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub full_authority: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_notes: Option<bool>,
     /// macos, windows or linux; absent: the brain assumes its own OS.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
@@ -427,6 +435,21 @@ pub struct TaskUpdated {
     pub title: String,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct TaskQuestion {
+    pub task_id: Value,
+    pub question_id: String,
+    pub prompt: String,
+    pub timeout_s: f64,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct TaskAnswer {
+    pub task_id: Value,
+    pub question_id: String,
+    pub answer: String,
+}
+
 /// A decoded brain event. Events this skeleton does not act on stay `Other`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BrainEvent {
@@ -439,6 +462,7 @@ pub enum BrainEvent {
     Error(ErrorEvent),
     AxQuery(AxQuery),
     TaskUpdated(TaskUpdated),
+    TaskQuestion(TaskQuestion),
     Other(String),
 }
 
@@ -465,6 +489,7 @@ impl BrainEvent {
             ev::ERROR => BrainEvent::Error(data(&env)?),
             ev::AX_QUERY => BrainEvent::AxQuery(data(&env)?),
             ev::TASK_UPDATED => BrainEvent::TaskUpdated(data(&env)?),
+            ev::TASK_QUESTION => BrainEvent::TaskQuestion(data(&env)?),
             other if BRAIN_TO_CLIENT.contains(&other) => BrainEvent::Other(other.to_string()),
             other => return Err(format!("unknown event {other}")),
         })

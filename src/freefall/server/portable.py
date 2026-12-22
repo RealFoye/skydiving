@@ -11,7 +11,7 @@ from ..providers.openrouter import OpenRouterProvider
 from .window import plan_window
 
 
-def factory_for(setup):
+def factory_for(setup, *, text_only=True):
     if not isinstance(setup, dict) or set(setup) != {"provider", "key", "model"}:
         raise ValueError
     name, key, model = setup["provider"], setup["key"], setup["model"]
@@ -21,7 +21,7 @@ def factory_for(setup):
         if not path:
             raise ValueError
         return lambda: chatgpt.ChatGPTProvider(
-            codex_bin=path, text_only=True, workdir=str(plan_login.root() / "work"))
+            codex_bin=path, text_only=text_only, workdir=str(plan_login.root() / "work"))
     if (not isinstance(model, str) or not re.fullmatch(r"[a-zA-Z0-9._/:@+\-]{1,128}", model)
             or "://" in model or model.startswith("sk-") or not isinstance(key, str) or model == key):
         raise ValueError
@@ -101,8 +101,20 @@ async def main():
             from .window_session import run_session
 
             setup = json.loads(read_frame(8192))
+            if not isinstance(setup, dict):
+                raise ValueError
             pictures = setup.pop("pictures")
-            await run_session(factory_for(setup), pictures)
+            await run_session(factory_for(setup, text_only=not pictures), pictures)
+        elif sys.argv[1:] == ["desktop"]:
+            from .desktop_session import run_desktop_session
+
+            setup = json.loads(read_frame(8192))
+            if not isinstance(setup, dict):
+                raise ValueError
+            pictures = setup.pop("pictures", True)
+            if type(pictures) is not bool:
+                raise ValueError
+            await run_desktop_session(factory_for(setup, text_only=not pictures), pictures=pictures)
         else:
             raw_setup = json.loads(read_frame(8192))
             if not isinstance(raw_setup, dict):

@@ -344,6 +344,7 @@ impl Window {
             line: original.into(),
             log: String::new(),
             takeover: false,
+            full_desktop: false,
             target_window: target.window,
         });
         self.show_question(QuestionSlot {

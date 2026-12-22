@@ -80,6 +80,10 @@ pub fn compose_until(
         target_app: None,
         capabilities: vec!["writing.draft".into()],
         drive_consent: None,
+        capture: None,
+        confirmations: None,
+        full_authority: None,
+        app_notes: None,
     };
     socket.send_text(encode(ev::SESSION_CREATE, None, 0.0, 1, &create))?;
     let session = match next(socket, Instant::now() + Duration::from_secs(5), cancelled, None)? {

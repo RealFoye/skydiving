@@ -184,6 +184,7 @@ impl Job {
             // A lane never requests a raw gesture or an unbound mark.
             Event::Guide(_)
             | Event::Mark(..)
+            | Event::ClearMark
             | Event::Preview(_)
             | Event::Question(_)
             | Event::LanePreview(..)

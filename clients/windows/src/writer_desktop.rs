@@ -26,6 +26,8 @@ use windows::core::BSTR;
 
 #[path = "writer_answer.rs"]
 pub(super) mod answer;
+#[path = "writer_full_desktop.rs"]
+mod full_desktop;
 #[path = "writer_guide.rs"]
 mod guidance;
 #[path = "writer_instruction.rs"]
@@ -54,6 +56,7 @@ enum Event {
     Receipt(String),
     Report(String),
     Mark([i32; 4], String),
+    ClearMark,
     Guide(Box<guidance::Proposal>),
     Preview(String),
     Question(QuestionSlot),
@@ -79,6 +82,7 @@ struct Pending {
     line: String,
     log: String,
     takeover: bool,
+    full_desktop: bool,
     target_window: isize,
 }
 #[derive(Default)]
@@ -111,6 +115,9 @@ impl Panel {
     }
     pub fn busy(&self) -> bool {
         self.pending.is_some() || self.launching.is_some() || self.lanes.busy()
+    }
+    pub fn full_desktop_active(&self) -> bool {
+        self.pending.as_ref().is_some_and(|p| p.full_desktop)
     }
     pub(super) fn interrupt_for_voice(&self) -> bool {
         self.question.is_none() && self.pending.as_ref().is_none_or(|p| p.gate.cancel_for_voice())
@@ -279,6 +286,11 @@ enum Work {
         mode: Mode,
         pictures: bool,
     },
+    FullDesktop {
+        setup: Setup,
+        goal: String,
+        mode: Mode,
+    },
     Model {
         planner: Box<Planner>,
         task: Task,
@@ -389,6 +401,10 @@ impl Request {
             return self.shared_session(setup, &goal, false);
         }
         match job {
+            Work::FullDesktop { setup, goal, mode } => {
+                self.mode = mode;
+                self.run_full_desktop(setup, &goal, mode)
+            }
             Work::Session {
                 setup,
                 goal,
@@ -1590,9 +1606,9 @@ impl Window {
         unsafe {
             let _ = EnableWindow(
                 self.child(PICTURE),
-                auto > 0 && !self.desktop.busy() && self.voice.is_none(),
+                auto > 0 && auto != 4 && !self.desktop.busy() && self.voice.is_none(),
             );
-            if auto == 0 {
+            if auto == 0 || auto == 4 {
                 SendMessageW(self.child(PICTURE), BM_SETCHECK, Some(WPARAM(0)), None);
             }
         }
@@ -1707,6 +1723,10 @@ impl Window {
             routed,
         } = input;
         let guiding = mode == Some(Mode::Guide);
+        if choice == 4 && command == REVIEW && launched.is_none() {
+            self.start_full_desktop(line, mode.unwrap_or(Mode::Review));
+            return;
+        }
         let edits = ROUTE_EDITS.get();
         let focus = APP_FOCUS_CHANGES.get();
         let disambiguation = self
@@ -2007,7 +2027,7 @@ impl Window {
                 ));
                 return;
             }
-            if pictures && matches!(self.prefs.provider, Provider::DeepSeek | Provider::ChatGPT) {
+            if pictures && self.prefs.provider == Provider::DeepSeek {
                 self.status(tr(
                     "当前模型入口仅支持控件，请取消附图或改选视觉模型。",
                     "Use controls only with this provider or choose a vision model.",
@@ -2015,7 +2035,7 @@ impl Window {
                 return;
             }
             let provider = self.prefs.provider;
-            if choice == 4 && provider == Provider::Existing {
+            if choice == 5 && provider == Provider::Existing {
                 self.status(tr(
                     "8765 已使用共享大脑，请选 AI 逐步核对。",
                     "Port 8765 uses its own planner. Choose AI review.",
@@ -2182,7 +2202,7 @@ impl Window {
                     pictures,
                 }
             } else {
-                if choice == 4 || provider == Provider::ChatGPT {
+                if choice == 5 || provider == Provider::ChatGPT {
                     self.status(issue(Issue::NoBrain));
                     return;
                 }
@@ -2262,6 +2282,7 @@ impl Window {
             line: original,
             log,
             takeover,
+            full_desktop: false,
             target_window,
         });
         self.status(tr("正在核对目标窗口…", "Checking selected window…"));
@@ -2333,10 +2354,10 @@ impl Window {
             return;
         }
         let fg = unsafe { GetForegroundWindow() };
-        let focus_ok = fg == self.h || (p.takeover && fg == probe::hwnd(p.target_window));
+        let focus_ok = p.full_desktop || fg == self.h || (p.takeover && fg == probe::hwnd(p.target_window));
         // A paused question keeps the same foreground requirement. Only
         // an in-flight submission can temporarily move focus itself.
-        if (!p.gate.submitted() && !focus_ok) || text(self.child(REQUEST)) != p.line {
+        if (!p.full_desktop && !p.gate.submitted() && !focus_ok) || (!p.full_desktop && text(self.child(REQUEST)) != p.line) {
             self.end_desktop();
             return;
         }
@@ -2377,8 +2398,18 @@ impl Window {
                 set(self.child(HELP), &s);
                 self.desktop.mark = Some(Mark::new(bounds));
             }
+            Event::ClearMark => {
+                self.clear_mark();
+            }
             Event::Preview(s) => {
+                let was_full = self.desktop.full_desktop_active();
+                if was_full && self.folded {
+                    self.fold(false);
+                }
                 let approved = ask(self.h, &s);
+                if was_full && approved && !self.folded {
+                    self.fold(true);
+                }
                 self.clear_mark();
                 let delivered = self
                     .desktop
@@ -2397,9 +2428,13 @@ impl Window {
                 self.show_results(source, rows);
             }
             Event::Done(res) => {
+                let was_full = self.desktop.full_desktop_active();
                 let revised = self.clear_steering();
                 self.desktop.guides.clear();
                 self.desktop.pending = None;
+                if was_full && self.folded {
+                    self.fold(false);
+                }
                 match res {
                     Ok(s) if s.contains("\r\n") => {
                         set(self.child(HELP), &s);
@@ -2416,6 +2451,125 @@ impl Window {
 }
 
 impl Window {
+    fn start_full_desktop(&mut self, line: String, mode: Mode) {
+        if line.trim().is_empty() || line.chars().count() > 1800 {
+            self.status(tr(
+                "请输入 1 至 1800 字的任务。",
+                "Enter a goal up to 1800 characters.",
+            ));
+            return;
+        }
+        let provider = self.prefs.provider;
+        if !self.worker.as_ref().is_some_and(Service::ready) || provider == Provider::Sample {
+            self.status(tr(
+                "请返回写作，在设置里选用真实模型并启动服务。",
+                "Return to writing, choose a model and start the service.",
+            ));
+            return;
+        }
+        if provider == Provider::DeepSeek {
+            self.status(tr(
+                "全桌面视觉模式需要支持图片的模型（如 ChatGPT、OpenAI、Qwen、Doubao、OpenRouter 或 Ollama 视觉模型）。",
+                "Full desktop vision requires an image-capable model (ChatGPT, OpenAI, Qwen, Doubao, OpenRouter, or Ollama VL).",
+            ));
+            return;
+        }
+        if provider != Provider::Existing && !freefall_windows::portable::available() {
+            self.status(issue(Issue::NoBrain));
+            return;
+        }
+        let guiding = mode == Mode::Guide;
+        let warning = if guiding {
+            tr(
+                "全桌面指引模式将共享当前屏幕画面给所选模型，并用高亮框提示位置（不会操作鼠标或键盘）。按双击 Esc 或点停止可随时退出。\n\n同意开始吗？",
+                "Full-desktop guide shares your screen with the selected model and highlights where to look without clicking or typing. Press Esc twice or Stop anytime.\n\nStart?",
+            )
+        } else {
+            tr(
+                "全桌面接管模式（对标 Mac）将共享当前屏幕画面给所选模型，并允许打开/切换应用、分屏整理和接管鼠标键盘执行任务（画图可一次确认连画）。按双击 Esc 或动鼠标可随时中断。\n\n同意开始吗？",
+                "Full-desktop mode (Mac parity) shares your screen with the selected model and can open/switch apps, tile windows, and drive mouse/keyboard input. Press Esc twice or move the mouse to interrupt.\n\nStart?",
+            )
+        };
+        if !self.agree(&format!("{}\n\n{line}\n\n{warning}", tr("本次任务", "Task"))) {
+            self.status(tr("未开始，未获取画面。", "Cancelled before capture."));
+            return;
+        }
+        let setup = Setup {
+            provider,
+            model: self.prefs.model.clone(),
+            key: self.active_key.clone(),
+        };
+        self.clear_mark();
+        self.clear_results();
+        set(
+            self.child(HELP),
+            if guiding {
+                instruction::guide_only()
+            } else {
+                tr(
+                    "全桌面会话已启动。按双击 Esc 可随时急停。\r\n",
+                    "Full-desktop session started. Press Esc twice to stop anytime.\r\n",
+                )
+            },
+        );
+        let (events, rx) = mpsc::channel();
+        let (reply, answer) = mpsc::channel();
+        let gate = Arc::new(Gate::default());
+        let since = Instant::now();
+        let sentinel = Target {
+            window: 0,
+            pid: 0,
+            created: 0,
+            title: String::new(),
+            image: String::new(),
+        };
+        let request = Request {
+            citation: None,
+            steer: None,
+            lane: None,
+            auto_actions: !guiding && self.prefs.auto_actions_v1,
+            full_authority: !guiding && self.prefs.full_authority_v1,
+            takeover: !guiding,
+            read_after: false,
+            baseline: None,
+            source: None,
+            after: None,
+            mode,
+            owner: self.h.0 as isize,
+            t: sentinel,
+            gate: gate.clone(),
+            started_at: since,
+            since,
+            events,
+            reply: answer,
+        };
+        if request
+            .spawn(Work::FullDesktop {
+                setup,
+                goal: line.clone(),
+                mode,
+            })
+            .is_err()
+        {
+            self.status(issue(Issue::Unavailable));
+            return;
+        }
+        self.desktop.pending = Some(Pending {
+            steer: None,
+            gate,
+            since,
+            rx,
+            reply,
+            line,
+            log: String::new(),
+            takeover: !guiding,
+            full_desktop: true,
+            target_window: 0,
+        });
+        self.status(tr("正在启动全桌面会话…", "Starting full-desktop session…"));
+        self.fold(true);
+    }
+
     pub(super) fn clear_mark(&mut self) {
         self.desktop.guides.clear();
         self.desktop.mark = None;

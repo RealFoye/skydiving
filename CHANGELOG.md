@@ -2,6 +2,22 @@
 
 ## Unreleased · 未发布
 
+### v72 · 2026-12-21
+
+Windows 全桌面接管重构（「拆笼并轨」），接入与 Mac 同构的完整共享 `/v1/session` 通道（原单窗口隐私模式与并行通道保持不变）：
+- **共享大脑放开完整全桌面通道**：新增 `DesktopSession`（`src/freefall/server/desktop_session.py`），直接继承 `Session` 支持 `capture="screen"`、`mode="drive"`、`full_authority=True`、`confirmations=False`、`open.app`、`window.tile`、`drag.path` 与 `draw`；保留 `window_session.py` 严格单窗口/并行隔离不动。`portable.py` 新增 `desktop` 子命令入口并允许视觉会话以 `text_only=False` 启动 `ChatGPTProvider`；`session.py` 对 Windows 全桌面 Drive 客户端启用与 Mac 同款的批量 `penscript` 连画通道；`prompt.py`/`loop.py` 按能力动态开放 Windows `open` 与 `tile` 提示词；`pen.py` 新增 `画图`/`画图软件`/`paint`/`mspaint.exe` 别名识别。
+- **共享 Rust 核（`clients/core`）**：新增 `TilePosition`、`Line::Tile`、`Line::Draw`、`parse_with_options` 与平滑连笔 `plan_stroke`；帧缓存上限 `16 → 128`；支持全屏 `client.state` 上报、动态能力协商、可选 `SessionCreate` 字段及 GUI `confirm`/`question`/`draw` 回调。
+- **Windows 原生后端（`clients/windows`）**：新增 `desktop/tiling.rs`（六向分屏计算与负坐标副屏支持、安全应用与常用目录分类并修复 `powershell` 别名绕过 `safe_image`、叠加层坐标解析）、`win/desktop_ops.rs`（前台应用/光标位置/`open`/`tile`）及 STA 线程 `win/launch.rs::launch_direct`；`portable.rs` 放开 ChatGPT 订阅视觉（保留 DeepSeek 纯文本拦截）并新增 `SessionWorker::start_desktop`。
+- **Windows 图形版（`skydiving.exe`）**：新增 `writer_full_desktop.rs` 复用 `clients/core::session::Client` + 全屏 `WGC` + `SendInput` + 全局 `Esc×2` / 鼠键接管急停；模式下拉框新增「AI · 全桌面接管（对标 Mac）」（第 4 项，无需预选窗口，启动自动折叠悬浮胶囊，确认与结束时自动展开），第 5 项保留单窗口内置大脑。
+
+### v72 (English)
+
+Windows full-desktop Mac-parity refactor, connecting the Windows GUI directly to the full shared `/v1/session` desktop engine while keeping the existing single-window private and lane isolation intact:
+- **Shared Python brain**: added `DesktopSession` (`src/freefall/server/desktop_session.py`) inheriting directly from `Session` for `capture="screen"`, `mode="drive"`, `full_authority=True`, `confirmations=False`, `open.app`, `window.tile`, `drag.path`, and `draw` (leaving `window_session.py` untouched); added the `desktop` subcommand in `portable.py` and allowed vision sessions to launch `ChatGPTProvider(text_only=False)`; enabled Mac-parity batch `penscript` strokes for Windows Drive clients; gated Windows `open` and `tile` prompts on capabilities; added Windows Paint aliases to `CanvasPolicy`.
+- **Shared Rust core (`clients/core`)**: added `TilePosition`, `Line::Tile`, `Line::Draw`, `parse_with_options`, and `plan_stroke`; raised frame retention `16 -> 128`; added full-screen `client.state` reporting, dynamic capability negotiation, optional `SessionCreate` fields, `TaskQuestion`/`TaskAnswer`, and GUI callbacks.
+- **Windows backends (`clients/windows`)**: added `desktop/tiling.rs` (six-position tiling with negative monitor origins, safe app/folder classification blocking shell aliases including `powershell`, and overlay command parsing), `win/desktop_ops.rs`, and STA-thread `win/launch.rs::launch_direct`; allowed ChatGPT vision in `portable.rs` (keeping DeepSeek text-only) and added `SessionWorker::start_desktop`.
+- **Windows GUI (`skydiving.exe`)**: added `writer_full_desktop.rs` running `clients/core::session::Client` with full-screen WGC, `SendInput`, and global double-Esc / user-takeover monitoring; added "AI · full desktop (Mac parity)" at `POLICY` index 4 (auto-folds while active, unfolds for confirmations and completion) while keeping the bundled single-window planner at index 5.
+
 ### v40–v71 · 2026-12-21
 
 汇总本地 `v40–v71` 对 macOS、Windows 与共享大脑的升级与修复：

@@ -563,3 +563,94 @@ fn client_state_never_names_another_app() {
     c.send_state(vec![], Point { x: 1.0, y: 2.0 }, Some(APP)).unwrap();
     assert_eq!(brain.expect("client.state")["frontmost_app"], json!("FixtureApp"));
 }
+
+#[test]
+fn full_desktop_mode_negotiates_open_tile_stroke_draw_question_and_confirm() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let (client_end, brain_end) = mem_pair();
+    let (backends, h) = fakes::backends_with_caps(None, true, true);
+    *h.frontmost.borrow_mut() = Some("mspaint.exe".into());
+    *h.cursor.borrow_mut() = Some([120.0, 240.0]);
+
+    let mut cfg = ClientConfig::new("freefall-windows/gui");
+    cfg.mode = Mode::Drive;
+    cfg.drive_consent = true;
+    cfg.confirmations = Some(false);
+    cfg.full_authority = Some(true);
+    cfg.app_notes = Some(false);
+    cfg.drag_path = true;
+    cfg.window_tile = true;
+    cfg.open_app = true;
+    cfg.task_questions = true;
+    cfg.draw_overlay = true;
+
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_fd", "brain": "freefall/0.2"}));
+    let mut c = Client::new(cfg, client_end, backends);
+    let drawn = Rc::new(RefCell::new(Vec::new()));
+    let drawn_ref = drawn.clone();
+    c.set_draw_handler(move |cmd, _| drawn_ref.borrow_mut().push(cmd.line.clone()));
+    c.set_confirm_handler(|req| req.confirm_id == "ok_1");
+    c.set_question_handler(|q| Some(format!("reply:{}", q.prompt)));
+
+    c.start(Duration::from_secs(1)).unwrap();
+    let create = brain.expect("session.create");
+    assert_eq!(create["capture"], json!("screen"));
+    assert_eq!(create["full_authority"], json!(true));
+    assert_eq!(create["confirmations"], json!(false));
+    assert_eq!(create["platform"], json!("windows"));
+    let caps = create["capabilities"].as_array().unwrap();
+    for cap in ["drag.path", "window.tile", "open.app", "task.questions", "draw"] {
+        assert!(caps.contains(&json!(cap)), "missing {cap}");
+    }
+
+    assert!(c.capture_once().unwrap());
+    let _media = brain.expect("media");
+    let _meta = brain.expect("media.frame.meta");
+    let state = brain.expect("client.state");
+    assert_eq!(state["frontmost_app"], json!("mspaint.exe"));
+    assert_eq!(state["pointer"], json!({"x": 120.0, "y": 240.0}));
+
+    let results = command(
+        &mut brain,
+        &mut c,
+        json!([
+            {"cmd_id": "c1", "line": r#"open "Notepad""#, "mode": "drive"},
+            {"cmd_id": "c2", "line": r#"tile "Notepad" left"#, "mode": "drive"},
+            {"cmd_id": "c3", "line": "drag 10 20 30 40 50 60", "frame_seq": 1, "mode": "drive"},
+            {"cmd_id": "c4", "line": r#"box 10 20 30 40 "Save""#, "frame_seq": 1, "mode": "drive"}
+        ]),
+    );
+    assert!(results.iter().all(|r| r["ok"] == json!(true)), "{results:?}");
+    assert_eq!(results[3]["observed"]["via"], json!("overlay"));
+    assert_eq!(h.opened.borrow().as_slice(), ["Notepad"]);
+    assert_eq!(
+        h.tiled.borrow().as_slice(),
+        [(Some("Notepad".into()), freefall_client_core::lines::TilePosition::Left)]
+    );
+    assert!(!h.posted.borrow().is_empty());
+    assert_eq!(drawn.borrow().as_slice(), [r#"box 10 20 30 40 "Save""#]);
+
+    brain.say(
+        "confirm.request",
+        json!({"confirm_id": "ok_1", "summary": "Allow", "countdown_s": 10.0}),
+    );
+    c.pump(T).unwrap();
+    assert_eq!(brain.expect("confirm.reply")["approved"], json!(true));
+    brain.say(
+        "confirm.request",
+        json!({"confirm_id": "no_1", "summary": "Deny", "countdown_s": 10.0}),
+    );
+    c.pump(T).unwrap();
+    assert_eq!(brain.expect("confirm.reply")["approved"], json!(false));
+
+    brain.say(
+        "task.question",
+        json!({"task_id": "1", "question_id": "q1", "prompt": "color?", "timeout_s": 60.0}),
+    );
+    c.pump(T).unwrap();
+    let ans = brain.expect("task.answer");
+    assert_eq!(ans["answer"], json!("reply:color?"));
+}

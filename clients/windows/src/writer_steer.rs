@@ -664,6 +664,7 @@ impl Window {
             line: original.into(),
             log: String::new(),
             takeover: false,
+            full_desktop: false,
             target_window: t.window,
         });
         self.refresh();
@@ -811,6 +812,7 @@ impl Window {
             line: original.into(),
             log: String::new(),
             takeover: false,
+            full_desktop: false,
             target_window: t.window,
         });
         self.sync_steering();

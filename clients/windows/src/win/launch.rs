@@ -233,6 +233,56 @@ impl Drop for Search {
     }
 }
 
+pub(crate) fn launch_direct(name: &str) -> Result<(), String> {
+    let query = Query::new(&format!("open {name}")).ok_or_else(|| format!("bad_command: unsupported app {name}"))?;
+    let since = Instant::now();
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("desktop-launch".into())
+        .spawn(move || {
+            let live = || since.elapsed() < Duration::from_secs(8);
+            // SAFETY: dedicated STA thread for ShellLink and Store app activation;
+            // never conflicts with the caller's MTA WinRT apartment.
+            let res = unsafe {
+                if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() {
+                    let out = Candidate::find(query, &live).and_then(|candidate| spawn_candidate(&candidate));
+                    CoUninitialize();
+                    out
+                } else {
+                    Err(Issue::Unavailable)
+                }
+            };
+            let _ = tx.send(res);
+        })
+        .map_err(|_| "open_failed: could not start launcher thread".to_string())?;
+    match rx.recv_timeout(Duration::from_secs(9)) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(Issue::Missing)) => Err(format!("open_not_found: {name}")),
+        Ok(Err(Issue::Ambiguous)) => Err(format!("open_failed: multiple matches for {name}")),
+        Ok(Err(_)) | Err(_) => Err(format!("open_failed: could not launch {name}")),
+    }
+}
+
+fn spawn_candidate(candidate: &Candidate) -> Result<(), Issue> {
+    if let LaunchIdentity::Paint(package) = &candidate.id.launch {
+        if paint_package()? != *package {
+            return Err(Issue::Stale);
+        }
+        let _pid = activate_paint()?;
+        return Ok(());
+    }
+    let path = Path::new(candidate.path());
+    let parent = path.parent().ok_or(Issue::Unavailable)?;
+    let _child = Command::new(path)
+        .current_dir(parent)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| Issue::Unavailable)?;
+    Ok(())
+}
+
 pub struct Approval(Consent<Identity>);
 
 impl Approval {

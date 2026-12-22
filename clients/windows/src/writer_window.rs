@@ -774,11 +774,12 @@ impl Window {
                 tr("AI · 逐步核对", "AI · review each step"),
                 tr("AI · 只指引", "AI · guide only"),
                 tr("AI · 自动填空，其余核对", "AI · auto-fill, review others"),
+                tr("AI · 全桌面接管（对标 Mac）", "AI · full desktop (Mac parity)"),
             ]
             .into_iter()
             .chain(
                 freefall_windows::portable::available()
-                    .then(|| tr("AI · 内置大脑，逐步核对", "AI · bundled planner, review")),
+                    .then(|| tr("AI · 单窗口内置大脑，逐步核对", "AI · bundled planner, review")),
             ) {
                 let value = wide(option);
                 SendMessageW(
@@ -890,7 +891,7 @@ impl Window {
         if folded && self.scope.open {
             self.close_scope();
         }
-        if folded && self.desktop.busy() {
+        if folded && self.desktop.busy() && !self.desktop.full_desktop_active() {
             self.end_desktop();
         }
         self.clear_mark();
@@ -2213,9 +2214,14 @@ pub fn check_controls(dir: &Path) -> Result<(), ()> {
     win.page(false);
     unsafe {
         let combo = win.child(POLICY);
-        if SendMessageW(combo, CB_GETCOUNT, None, None).0 != 4 + isize::from(freefall_windows::portable::available())
+        if SendMessageW(combo, CB_GETCOUNT, None, None).0 != 5 + isize::from(freefall_windows::portable::available())
             || IsWindowEnabled(win.child(PICTURE)).as_bool()
         {
+            return Err(());
+        }
+        SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(4)), None);
+        win.action(POLICY);
+        if IsWindowEnabled(win.child(PICTURE)).as_bool() || text(win.child(REVIEW)) != tr("开始任务", "Start task") {
             return Err(());
         }
         SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(2)), None);

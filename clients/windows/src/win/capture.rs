@@ -539,4 +539,12 @@ impl Capture for WinCapture {
         let img = frame::composite(plan.region, &layers);
         self.encode(img, Some(target))
     }
+
+    fn frontmost_app(&self) -> Option<String> {
+        super::desktop_ops::frontmost_app()
+    }
+
+    fn cursor_pos(&self) -> Option<[f64; 2]> {
+        super::desktop_ops::cursor_pos()
+    }
 }

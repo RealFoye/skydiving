@@ -25,7 +25,18 @@ def _app(name):
     app = (name or "").lower().strip().removesuffix(".app").removesuffix(".exe")
     if re.fullmatch(r"(?:adobe )?photoshop(?: (?:cc )?\d{4})?", app):
         return "photoshop"
-    return {"无边记": "freeform", "無邊記": "freeform", "备忘录": "notes", "備忘錄": "notes"}.get(app, app)
+    return {
+        "无边记": "freeform",
+        "無邊記": "freeform",
+        "备忘录": "notes",
+        "備忘錄": "notes",
+        "画图": "mspaint",
+        "画图软件": "mspaint",
+        "画图应用": "mspaint",
+        "微软画图": "mspaint",
+        "paint": "mspaint",
+        "mspaint": "mspaint",
+    }.get(app, app)
 
 
 class CanvasPolicy:
@@ -36,7 +47,14 @@ class CanvasPolicy:
         self.current = bool(re.search(
             r"(?:当前|这个|这张|现有|已有|正在使用).{0,12}(?:看板|画板|画布|文档|笔记)|"
             r"\b(?:current|this|existing|active) (?:blank )?(?:canvas|board|document|note)\b", request, re.I))
-        named = {_app(m) for m in re.findall(r"无边记|無邊記|freeform|photoshop|备忘录|備忘錄|\bnotes\b", request, re.I)}
+        named = {
+            _app(m)
+            for m in re.findall(
+                r"无边记|無邊記|freeform|photoshop|备忘录|備忘錄|\bnotes\b|画图软件|画图应用|微软画图|画图|\bmspaint\b|\bpaint\b",
+                request,
+                re.I,
+            )
+        }
         self.target = next(iter(named)) if len(named) == 1 else ""
         if self.current and not named:
             self.target = _app(front)
@@ -60,7 +78,7 @@ class CanvasPolicy:
 
     @property
     def pinned_app(self):
-        if self.current and self.target in {"freeform", "photoshop"}:
+        if self.current and self.target in {"freeform", "photoshop", "mspaint"}:
             return self.target
         return None
 

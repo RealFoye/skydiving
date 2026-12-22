@@ -26,6 +26,14 @@ pub trait Capture {
     /// Windows: Windows.Graphics.Capture (per window in Private mode).
     /// Linux: X11 per-window capture, or the ScreenCast portal on Wayland.
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String>;
+    /// Name of the frontmost app in full-screen desktop mode, if available.
+    fn frontmost_app(&self) -> Option<String> {
+        None
+    }
+    /// Current cursor position in global points/pixels, if available.
+    fn cursor_pos(&self) -> Option<[f64; 2]> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -75,6 +83,18 @@ pub trait Input {
     /// fire. Backends that hold a button override it.
     fn let_go(&mut self) -> Result<Vec<String>, String> {
         self.release_all()
+    }
+    fn supports_open(&self) -> bool {
+        false
+    }
+    fn open_app(&mut self, _target: &str) -> Result<String, String> {
+        Err("bad_command: this client cannot open apps or folders yet".into())
+    }
+    fn supports_tile(&self) -> bool {
+        false
+    }
+    fn tile_window(&mut self, _target: Option<&str>, _position: crate::lines::TilePosition) -> Result<String, String> {
+        Err("bad_command: this client cannot tile windows yet".into())
     }
 }
 

@@ -27,6 +27,41 @@ pub enum Button {
     Middle,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TilePosition {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    Max,
+    Center,
+}
+
+impl TilePosition {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TilePosition::Left => "left",
+            TilePosition::Right => "right",
+            TilePosition::Top => "top",
+            TilePosition::Bottom => "bottom",
+            TilePosition::Max => "max",
+            TilePosition::Center => "center",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "left" | "left-half" => Some(TilePosition::Left),
+            "right" | "right-half" => Some(TilePosition::Right),
+            "top" | "top-half" => Some(TilePosition::Top),
+            "bottom" | "bottom-half" => Some(TilePosition::Bottom),
+            "max" | "maximize" | "full" | "fullscreen" => Some(TilePosition::Max),
+            "center" | "centered" => Some(TilePosition::Center),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Line {
     Move {
@@ -90,6 +125,16 @@ pub enum Line {
     Open {
         target: String,
     },
+    /// Snap the frontmost or named window to half/full/center of its display.
+    Tile {
+        target: Option<String>,
+        position: TilePosition,
+    },
+    /// Overlay mark or answer card (no OS input posted).
+    Draw {
+        verb: String,
+        raw: String,
+    },
     /// say, done, note, task, inspect, point: nothing is posted.
     NoInput {
         verb: String,
@@ -119,7 +164,7 @@ impl Line {
         }
     }
     pub fn posts_input(&self) -> bool {
-        !matches!(self, Line::NoInput { .. } | Line::Wait { .. })
+        !matches!(self, Line::NoInput { .. } | Line::Wait { .. } | Line::Draw { .. })
     }
 }
 
@@ -244,7 +289,71 @@ fn canonical(verb: &str) -> &str {
     }
 }
 
+fn is_draw_verb(verb: &str) -> bool {
+    matches!(
+        verb,
+        "box"
+            | "highlight"
+            | "circle"
+            | "ellipse"
+            | "line"
+            | "arrow"
+            | "stroke"
+            | "step"
+            | "label"
+            | "card"
+            | "text"
+            | "pen"
+            | "marker"
+            | "erase"
+            | "clear"
+            | "answer"
+    )
+}
+
+fn parse_tile(rest: &str) -> Result<Line, String> {
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return Err("tile needs a position".into());
+    }
+    if let Some(pos) = TilePosition::parse(rest) {
+        return Ok(Line::Tile {
+            target: None,
+            position: pos,
+        });
+    }
+    let (target, tail) = if let Some(quote) = rest.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+        let mut escaped = false;
+        let mut end = None;
+        for (idx, ch) in rest[1..].char_indices() {
+            if !escaped && ch == quote {
+                end = Some(1 + idx);
+                break;
+            }
+            escaped = !escaped && ch == '\\';
+        }
+        let end = end.ok_or("unterminated string")?;
+        let app = unquote(&rest[..=end])?;
+        (app, rest[end + 1..].trim())
+    } else {
+        let idx = rest.rfind(char::is_whitespace).ok_or("invalid tile position")?;
+        (rest[..idx].trim().to_string(), rest[idx..].trim())
+    };
+    if target.trim().is_empty() || target.chars().count() > MAX_OPEN_CHARS || target.chars().any(char::is_control) {
+        return Err("tile needs a valid app name".into());
+    }
+    let position = TilePosition::parse(tail).ok_or("invalid tile position")?;
+    Ok(Line::Tile {
+        target: Some(target),
+        position,
+    })
+}
+
 pub fn parse(line: &str) -> Result<Line, String> {
+    parse_with_options(line, false, false)
+}
+
+pub fn parse_with_options(line: &str, allow_strokes: bool, allow_draw: bool) -> Result<Line, String> {
     let line = line.trim();
     let end = line
         .find(|c: char| !(c.is_ascii_alphabetic() || c == '_'))
@@ -260,6 +369,12 @@ pub fn parse(line: &str) -> Result<Line, String> {
     let right = matches!(word.as_str(), "rightclick" | "right_click");
     let verb = canonical(&word);
     let rest = rest.trim();
+    if allow_draw && is_draw_verb(verb) {
+        return Ok(Line::Draw {
+            verb: verb.into(),
+            raw: line.into(),
+        });
+    }
     if verb == "focus" || (matches!(verb, "press" | "click" | "type") && rest.starts_with('#')) {
         return element(verb, right, rest);
     }
@@ -292,16 +407,33 @@ pub fn parse(line: &str) -> Result<Line, String> {
             y: int(toks.next())?,
         },
         "drag" => {
-            let drag = Line::Drag {
-                x1: int(toks.next())?,
-                y1: int(toks.next())?,
-                x2: int(toks.next())?,
-                y2: int(toks.next())?,
-            };
-            if toks.next().is_some() {
-                return Err("multi-point drag requires a negotiated window".into());
+            let mut nums = vec![int(toks.next())?, int(toks.next())?, int(toks.next())?, int(toks.next())?];
+            for tok in toks {
+                if !allow_strokes {
+                    return Err("multi-point drag requires a negotiated window".into());
+                }
+                if line.len() > 3200 || nums.len() >= 400 {
+                    return Err("invalid stroke length".into());
+                }
+                nums.push(int(Some(tok))?);
             }
-            drag
+            if nums.len() == 4 {
+                Line::Drag {
+                    x1: nums[0],
+                    y1: nums[1],
+                    x2: nums[2],
+                    y2: nums[3],
+                }
+            } else {
+                if nums.len() < 6 || nums.len() % 2 != 0 {
+                    return Err("invalid stroke length".into());
+                }
+                let points: Vec<[i64; 2]> = nums.chunks_exact(2).map(|p| [p[0], p[1]]).collect();
+                if points.iter().all(|p| p == &points[0]) {
+                    return Err("empty stroke".into());
+                }
+                Line::Stroke { points }
+            }
         }
         "scroll" => Line::Scroll {
             x: int(toks.next())?,
@@ -346,6 +478,7 @@ pub fn parse(line: &str) -> Result<Line, String> {
             }
             Line::Open { target }
         }
+        "tile" => parse_tile(rest)?,
         "inspect" | "say" | "done" | "note" | "task" | "point" => Line::NoInput { verb: verb.into() },
         "" => return Err("empty line".into()),
         other => return Err(format!("unknown verb {other}")),
@@ -519,5 +652,36 @@ mod tests {
         }
         let long = format!("type \"{}\"", "a".repeat(MAX_TYPE_CHARS + 1));
         assert!(parse(&long).is_err());
+    }
+
+    #[test]
+    fn parses_tile_strokes_and_draw_with_options() {
+        assert_eq!(
+            parse("tile left").unwrap(),
+            Line::Tile {
+                target: None,
+                position: TilePosition::Left
+            }
+        );
+        assert_eq!(
+            parse(r#"tile "Notepad" full"#).unwrap(),
+            Line::Tile {
+                target: Some("Notepad".into()),
+                position: TilePosition::Max
+            }
+        );
+        assert!(parse("tile diagonal").is_err());
+        assert_eq!(
+            parse_with_options("drag 1 2 3 4 5 6", true, false).unwrap(),
+            Line::Stroke {
+                points: vec![[1, 2], [3, 4], [5, 6]]
+            }
+        );
+        assert!(parse_with_options("drag 1 2 3 4 5", true, false).is_err());
+        assert!(parse_with_options("drag 1 2 1 2 1 2", true, false).is_err());
+        let mark = parse_with_options(r#"box 10 20 30 40 "Save""#, false, true).unwrap();
+        assert!(matches!(mark, Line::Draw { ref verb, .. } if verb == "box"));
+        assert!(!mark.posts_input());
+        assert!(parse(r#"box 10 20 30 40 "Save""#).is_err());
     }
 }

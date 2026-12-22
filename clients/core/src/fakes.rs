@@ -21,6 +21,8 @@ pub struct FakeCapture {
     /// The owner the next frames report (Private mode). None = full screen.
     pub owner: Option<TargetBinding>,
     pub grabs: Rc<RefCell<u32>>,
+    pub frontmost: Rc<RefCell<Option<String>>>,
+    pub cursor: Rc<RefCell<Option<[f64; 2]>>>,
 }
 
 impl FakeCapture {
@@ -36,6 +38,8 @@ impl FakeCapture {
             windows: Vec::new(),
             owner: None,
             grabs: Rc::new(RefCell::new(0)),
+            frontmost: Rc::new(RefCell::new(None)),
+            cursor: Rc::new(RefCell::new(None)),
         }
     }
 }
@@ -73,6 +77,12 @@ impl Capture for FakeCapture {
             owner,
         })
     }
+    fn frontmost_app(&self) -> Option<String> {
+        self.frontmost.borrow().clone()
+    }
+    fn cursor_pos(&self) -> Option<[f64; 2]> {
+        *self.cursor.borrow()
+    }
 }
 
 #[derive(Default)]
@@ -108,6 +118,10 @@ pub struct FakeInput {
     /// Every release, with what it let go of.
     pub released: Rc<RefCell<Vec<Vec<String>>>>,
     pub fail_after: Rc<RefCell<Option<usize>>>,
+    pub allow_open: bool,
+    pub allow_tile: bool,
+    pub opened: Rc<RefCell<Vec<String>>>,
+    pub tiled: Rc<RefCell<Vec<(Option<String>, crate::lines::TilePosition)>>>,
 }
 
 impl Input for FakeInput {
@@ -150,6 +164,26 @@ impl Input for FakeInput {
         let ups = self.held.borrow().let_go_events();
         self.release_with(ups)
     }
+    fn supports_open(&self) -> bool {
+        self.allow_open
+    }
+    fn open_app(&mut self, target: &str) -> Result<String, String> {
+        if !self.allow_open {
+            return Err("bad_command: this client cannot open apps or folders yet".into());
+        }
+        self.opened.borrow_mut().push(target.to_string());
+        Ok(target.to_string())
+    }
+    fn supports_tile(&self) -> bool {
+        self.allow_tile
+    }
+    fn tile_window(&mut self, target: Option<&str>, position: crate::lines::TilePosition) -> Result<String, String> {
+        if !self.allow_tile {
+            return Err("bad_command: this client cannot tile windows yet".into());
+        }
+        self.tiled.borrow_mut().push((target.map(str::to_string), position));
+        Ok(position.as_str().to_string())
+    }
 }
 
 impl FakeInput {
@@ -177,6 +211,8 @@ impl ProcessProbe for FakeProbe {
 /// Handles to inspect the fakes after they are boxed into `Backends`.
 pub struct FakeHandles {
     pub grabs: Rc<RefCell<u32>>,
+    pub frontmost: Rc<RefCell<Option<String>>>,
+    pub cursor: Rc<RefCell<Option<[f64; 2]>>>,
     pub tree: Rc<RefCell<Vec<AxNode>>>,
     pub acted: Rc<RefCell<Vec<(String, AxAction)>>>,
     pub ax_reads: Rc<RefCell<Vec<TargetBinding>>>,
@@ -184,12 +220,19 @@ pub struct FakeHandles {
     pub held: Rc<RefCell<Held>>,
     pub released: Rc<RefCell<Vec<Vec<String>>>>,
     pub fail_after: Rc<RefCell<Option<usize>>>,
+    pub opened: Rc<RefCell<Vec<String>>>,
+    pub tiled: Rc<RefCell<Vec<(Option<String>, crate::lines::TilePosition)>>>,
     pub alive: Rc<RefCell<HashMap<u32, u64>>>,
 }
 
 /// Fake backends. `target` makes the fake capture report frames from that
 /// app instance and lists one window for it; it is also alive in the probe.
 pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
+    backends_with_caps(target, false, false)
+}
+
+/// Fake backends with optional `open.app` and `window.tile` support.
+pub fn backends_with_caps(target: Option<TargetBinding>, allow_open: bool, allow_tile: bool) -> (Backends, FakeHandles) {
     let mut capture = FakeCapture::new();
     let probe = FakeProbe::default();
     if let Some(t) = target {
@@ -202,9 +245,15 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         probe.alive.borrow_mut().insert(t.pid, t.start_time);
     }
     let ax = FakeAccessibility::default();
-    let input = FakeInput::default();
+    let input = FakeInput {
+        allow_open,
+        allow_tile,
+        ..Default::default()
+    };
     let handles = FakeHandles {
         grabs: capture.grabs.clone(),
+        frontmost: capture.frontmost.clone(),
+        cursor: capture.cursor.clone(),
         tree: ax.tree.clone(),
         acted: ax.acted.clone(),
         ax_reads: ax.reads.clone(),
@@ -212,6 +261,8 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         held: input.held.clone(),
         released: input.released.clone(),
         fail_after: input.fail_after.clone(),
+        opened: input.opened.clone(),
+        tiled: input.tiled.clone(),
         alive: probe.alive.clone(),
     };
     (

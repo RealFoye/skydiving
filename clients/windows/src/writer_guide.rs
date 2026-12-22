@@ -732,6 +732,7 @@ mod tests {
                 line: String::new(),
                 log: String::new(),
                 takeover: false,
+                full_desktop: false,
                 target_window: 1,
             }),
             ..Default::default()

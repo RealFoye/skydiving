@@ -177,6 +177,27 @@ impl Held {
     }
 }
 
+/// Events for a smooth multi-point stroke (down, paced moves, up).
+pub fn plan_stroke(points: &[[i64; 2]], map: &Mapping) -> Result<Vec<PlannedEvent>, String> {
+    use PlannedEvent::*;
+    if points.len() < 2 {
+        return Err("stroke needs at least two points".into());
+    }
+    let mut events = Vec::with_capacity(points.len() * 2 + 2);
+    let (x0, y0) = map.to_global(points[0][0], points[0][1])?;
+    events.push(MouseMove { x: x0, y: y0 });
+    events.push(MouseDown { button: Button::Left });
+    events.push(Sleep { ms: 12 });
+    for &[px, py] in &points[1..] {
+        let (x, y) = map.to_global(px, py)?;
+        events.push(MouseMove { x, y });
+        events.push(Sleep { ms: 4 });
+    }
+    events.push(Sleep { ms: 12 });
+    events.push(MouseUp { button: Button::Left });
+    Ok(events)
+}
+
 /// Events for a pixel line. Element lines go through accessibility instead.
 pub fn plan(line: &Line, map: &Mapping) -> Result<Vec<PlannedEvent>, String> {
     use PlannedEvent::*;
@@ -215,6 +236,8 @@ pub fn plan(line: &Line, map: &Mapping) -> Result<Vec<PlannedEvent>, String> {
         | Line::TypeElement { .. }
         | Line::FocusElement { .. }
         | Line::Open { .. }
+        | Line::Tile { .. }
+        | Line::Draw { .. }
         | Line::NoInput { .. } => vec![],
     })
 }
@@ -316,5 +339,16 @@ mod tests {
         assert_eq!(h.keys(), ["shift"]);
         h.clear();
         assert!(h.is_empty() && h.release_events().is_empty());
+    }
+
+    #[test]
+    fn plans_multi_point_stroke_and_validates_bounds() {
+        let events = plan_stroke(&[[10, 20], [50, 40], [90, 60]], &MAP).unwrap();
+        assert_eq!(events.len(), 9);
+        assert!(matches!(events[0], PlannedEvent::MouseMove { .. }));
+        assert!(matches!(events[1], PlannedEvent::MouseDown { button: Button::Left }));
+        assert!(matches!(events[events.len() - 1], PlannedEvent::MouseUp { button: Button::Left }));
+        assert!(plan_stroke(&[[10, 20]], &MAP).is_err());
+        assert!(plan_stroke(&[[10, 20], [5000, 40]], &MAP).is_err());
     }
 }

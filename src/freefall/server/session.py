@@ -399,10 +399,17 @@ class Session:
         if platform is not None and platform not in PLATFORMS:
             raise ValueError("invalid platform")
         self.platform = platform
-        # The macOS app distinguishes a pen stroke from an ordinary drag
-        # by a third point. This also works with shipped 37e clients.
-        self.swift_strokes = (resolve_platform(platform) == "macos" and "drag.path" in self.capabilities
-                              and str(data.get("client", "")).startswith("Skydiving.app/"))
+        # Mac and Windows full-desktop Drive clients distinguish a whole pen
+        # stroke from a straight drag by a third point (and use batch penscript).
+        client_name = str(data.get("client", ""))
+        plat = resolve_platform(platform)
+        self.swift_strokes = (
+            "drag.path" in self.capabilities
+            and (
+                (plat == "macos" and client_name.startswith("Skydiving.app/"))
+                or (plat == "windows" and client_name.startswith("freefall-windows/") and self.mode == "drive")
+            )
+        )
         if data.get("app_notes") is False:
             self.app_notes = False
         await self.emit(
@@ -897,6 +904,7 @@ class Session:
                 path_drag=self.local or "drag.path" in self.capabilities,
                 stroke_midpoint=self.swift_strokes,
                 window_tile="window.tile" in self.capabilities and not self.local,
+                open_app="open.app" in self.capabilities and not self.local,
                 task_thinking=getattr(cfg, "task_thinking", "auto"),
                 max_unchanged_turns=(
                     5 if (planning and not self.local and not guide and not scripted(provider or cfg.provider)) else None

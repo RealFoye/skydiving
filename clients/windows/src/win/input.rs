@@ -331,6 +331,26 @@ impl Input for WinInput {
     fn let_go(&mut self) -> Result<Vec<String>, String> {
         self.release_with(keys::let_go_records)
     }
+
+    fn supports_open(&self) -> bool {
+        true
+    }
+
+    fn open_app(&mut self, target: &str) -> Result<String, String> {
+        super::desktop_ops::open_app(target, std::process::id())
+    }
+
+    fn supports_tile(&self) -> bool {
+        true
+    }
+
+    fn tile_window(
+        &mut self,
+        target: Option<&str>,
+        position: freefall_client_core::lines::TilePosition,
+    ) -> Result<String, String> {
+        super::desktop_ops::tile_window(target, position, std::process::id())
+    }
 }
 
 type Records = fn(&Held, keys::VirtualScreen, &dyn Fn(char) -> Option<i16>) -> Vec<keys::Record>;

@@ -59,7 +59,7 @@ impl Instruction {
     fn prepare(command: usize, choice: isize, line: String) -> Result<Self, Stop> {
         let mut mode = match (command, choice) {
             (INSPECT | READ_TEXT | TRANSFER, _) | (REVIEW, 0) => None,
-            (REVIEW, 1 | 4) => Some(Mode::Review),
+            (REVIEW, 1 | 4 | 5) => Some(Mode::Review),
             (REVIEW, 2) => Some(Mode::Guide),
             (REVIEW, 3) => Some(Mode::AutoFill),
             _ => return Err(Stop::Stale),
@@ -114,7 +114,7 @@ impl Instruction {
                 r.open
                     && r.transfer.is_none()
                     && (self.mode != Some(Mode::Guide)
-                        || (matches!(self.choice, 1 | 3 | 4)
+                        || (matches!(self.choice, 1 | 3 | 4 | 5)
                             && !guide_request::requested(&self.line)
                             && guide_request::teaching_after_open(&r.task)))
             })
@@ -125,7 +125,7 @@ impl Window {
     pub(super) fn dispatch_request(&mut self, command: usize, launched: Option<(Launch, Target)>) {
         let line = text(self.child(REQUEST));
         let choice = unsafe { SendMessageW(self.child(POLICY), CB_GETCURSEL, None, None).0 };
-        let plan = Instruction::prepare(command, choice, line);
+        let plan = Instruction::prepare(command, choice, line.clone());
         match plan {
             Ok(input)
                 if launched
@@ -133,6 +133,27 @@ impl Window {
                     .is_none_or(|(launch, _)| input.explicit_open() && launch.unchanged(&input.line, choice)) =>
             {
                 self.begin_request(input, launched)
+            }
+            Err(Stop::InvalidOpen)
+                if command == REVIEW
+                    && choice == 4
+                    && launched.is_none()
+                    && desktop::clean(&line)
+                    && !line.trim().is_empty()
+                    && !line.contains("://")
+                    && !line.contains('\\')
+                    && !guide_request::requested(&line) =>
+            {
+                self.begin_request(
+                    Instruction {
+                        command,
+                        choice,
+                        line,
+                        mode: Some(Mode::Review),
+                        routed: None,
+                    },
+                    None,
+                )
             }
             other => {
                 self.desktop.clear_choice();
@@ -198,7 +219,9 @@ impl Request {
     pub(super) fn check_guide_scope(&self, job: &Work) -> Result<(), Issue> {
         let guide = matches!(
             job,
-            Work::Session { mode: Mode::Guide, .. } | Work::Model { mode: Mode::Guide, .. }
+            Work::Session { mode: Mode::Guide, .. }
+                | Work::Model { mode: Mode::Guide, .. }
+                | Work::FullDesktop { mode: Mode::Guide, .. }
         );
         if guide != (self.mode == Mode::Guide)
             || (guide

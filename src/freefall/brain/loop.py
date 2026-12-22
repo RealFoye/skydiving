@@ -166,6 +166,8 @@ class BrainConfig:
     task_thinking: str = "auto"
     # Client supports first-class `tile ["App"] left|right|top|bottom|max|center`.
     window_tile: bool = False
+    # Non-macOS client explicitly advertises `open "Name"` via capability `open.app`.
+    open_app: bool = False
 
 
 # Shortcuts the system handles, not the app in front, per platform. Key names
@@ -1227,6 +1229,7 @@ class Brain:
             draw_visible=self.cfg.draw_visible,
             batch_pen=batch_pen,
             window_tile=self.cfg.window_tile,
+            open_app=self.cfg.open_app,
         )
         if self.cfg.native_pen:
             prompt += """

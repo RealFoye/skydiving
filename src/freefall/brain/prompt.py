@@ -115,9 +115,18 @@ SYSTEM_PROMPT = _platform_prompt()
 _MAC_SPOTLIGHT_LINE = """- Prefer keyboard shortcuts: cmd+space opens Spotlight, cmd+l focuses a browser address bar, cmd+t opens a new tab, cmd+tab switches apps."""
 _MAC_OPEN_LINES = """- To open an app or a folder, or to switch to an app, write open "Name" (open "Safari", open "TextEdit", open "Downloads"). Never use Spotlight (cmd+space) or cmd+tab for that: system-wide shortcuts do not reach the app you are working in.
 - Prefer keyboard shortcuts inside an app: cmd+l focuses a browser address bar, cmd+t opens a new tab, cmd+n a new window or document."""
+_WIN_START_LINE = "- Press win to open Start, ctrl+l for the browser address bar, ctrl+t for a new tab and alt+tab to switch apps."
+_WIN_OPEN_LINES = (
+    '- To open an app or a folder, or to switch to an app, write open "Name" '
+    '(open "Notepad", open "Paint", open "Downloads"). Prefer open "Name" over pressing win or alt+tab.\n'
+    "- Prefer keyboard shortcuts inside an app: ctrl+l focuses a browser address bar, ctrl+t opens a new tab, ctrl+n a new window or document."
+)
 OPEN_COMMAND_LINE = (
     'open "Name"               (open an app or folder, or switch to an app: open "Safari")\n'
     "copy X Y W H              (copy that part of the screenshot to the clipboard as a picture; paste it with press cmd+v)\n"
+)
+WIN_OPEN_COMMAND_LINE = (
+    'open "Name"               (open an app or folder, or switch to an app: open "Notepad", open "Paint")\n'
 )
 TILE_COMMAND_LINE = (
     'tile ["App"] left|right|top|bottom|max|center  '
@@ -252,6 +261,7 @@ def system_prompt(
     draw_visible: bool = False,
     batch_pen: bool = False,
     window_tile: bool = False,
+    open_app: bool = False,
 ) -> str:
     """The planner prompt in the coordinate space the model writes.
 
@@ -284,7 +294,11 @@ def system_prompt(
         prompt = prompt.replace(_MAC_SPOTLIGHT_LINE, _MAC_OPEN_LINES).replace(
             "wait MS ", OPEN_COMMAND_LINE + "wait MS ", 1
         )
-    if window_tile and not guide and platform == "macos":
+    elif open_app and not guide and platform == "windows":
+        prompt = prompt.replace(_WIN_START_LINE, _WIN_OPEN_LINES).replace(
+            "wait MS ", WIN_OPEN_COMMAND_LINE + "wait MS ", 1
+        )
+    if window_tile and not guide:
         prompt = prompt.replace("wait MS ", TILE_COMMAND_LINE + "wait MS ", 1)
         prompt = prompt.replace("- Click the center of targets.", TILE_HINT + "- Click the center of targets.", 1)
     if not draw:

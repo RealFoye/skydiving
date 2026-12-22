@@ -45,6 +45,16 @@ pub struct ClientConfig {
     /// `platform` in session.create (macos, windows, linux): the brain plans
     /// ctrl shortcuts on Windows and Linux. From the client name by default.
     pub platform: Option<String>,
+    /// Optional SessionCreate flags for GUI clients (None preserves headless defaults).
+    pub confirmations: Option<bool>,
+    pub full_authority: Option<bool>,
+    pub app_notes: Option<bool>,
+    /// Negotiated desktop capabilities.
+    pub drag_path: bool,
+    pub window_tile: bool,
+    pub open_app: bool,
+    pub task_questions: bool,
+    pub draw_overlay: bool,
 }
 
 impl ClientConfig {
@@ -56,14 +66,25 @@ impl ClientConfig {
             drive_consent: false,
             confirm: ConfirmPolicy::Deny,
             platform: platform_of(client_name).map(str::to_string),
+            confirmations: None,
+            full_authority: None,
+            app_notes: None,
+            drag_path: false,
+            window_tile: false,
+            open_app: false,
+            task_questions: false,
+            draw_overlay: false,
         }
     }
 }
 
 /// Drains the user's input since the last call (the OS monitor).
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
+pub type ConfirmHandler = Box<dyn FnMut(&ConfirmRequest) -> bool>;
+pub type QuestionHandler = Box<dyn FnMut(&TaskQuestion) -> Option<String>>;
+pub type DrawHandler = Box<dyn FnMut(&WireCommand, Option<Mapping>)>;
 
-const KEEP_FRAMES: usize = 16;
+const KEEP_FRAMES: usize = 128;
 const KEEP_TABLES: usize = 8;
 
 pub struct Client<T: Transport> {
@@ -86,6 +107,10 @@ pub struct Client<T: Transport> {
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
     monitor: Option<UserMonitor>,
+    confirm_handler: Option<ConfirmHandler>,
+    question_handler: Option<QuestionHandler>,
+    draw_handler: Option<DrawHandler>,
+    last_state: Option<(Option<String>, [i64; 2])>,
     /// Local-only notes (never sent to the brain or a model).
     pub log: Vec<String>,
     pub said: Vec<String>,
@@ -113,6 +138,10 @@ impl<T: Transport> Client<T> {
             in_flight: Vec::new(),
             stopped: false,
             monitor: None,
+            confirm_handler: None,
+            question_handler: None,
+            draw_handler: None,
+            last_state: None,
             log: Vec::new(),
             said: Vec::new(),
             labels: Vec::new(),
@@ -151,6 +180,25 @@ impl<T: Transport> Client<T> {
         if target_app.is_some() {
             capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
         }
+        if self.cfg.drag_path {
+            capabilities.push("drag.path".into());
+        }
+        if self.cfg.window_tile && self.b.input.supports_tile() {
+            capabilities.push("window.tile".into());
+        }
+        if self.cfg.open_app && self.b.input.supports_open() {
+            capabilities.push("open.app".into());
+        }
+        if self.cfg.task_questions {
+            capabilities.push("task.questions".into());
+        }
+        if self.cfg.draw_overlay {
+            capabilities.push("draw".into());
+        }
+        let capture = match &self.cfg.scope {
+            CaptureScope::FullScreen { .. } => "screen",
+            CaptureScope::Private { .. } => "app",
+        };
         let create = SessionCreate {
             client: self.cfg.client_name.clone(),
             displays: self.b.capture.displays(),
@@ -164,6 +212,10 @@ impl<T: Transport> Client<T> {
             target_app,
             capabilities,
             drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
+            capture: Some(capture.into()),
+            confirmations: self.cfg.confirmations,
+            full_authority: self.cfg.full_authority,
+            app_notes: self.cfg.app_notes,
             platform: self.cfg.platform.clone(),
         };
         self.send(ev::SESSION_CREATE, &create)?;
@@ -231,6 +283,23 @@ impl<T: Transport> Client<T> {
         }
         if let Some(target) = self.binding() {
             self.send_table(target, seq, plan.region, size)?;
+        } else if matches!(self.cfg.scope, CaptureScope::FullScreen { .. }) {
+            let front = self.b.capture.frontmost_app();
+            let cursor = self.b.capture.cursor_pos();
+            if front.is_some() || cursor.is_some() {
+                let pt = cursor.unwrap_or([0.0, 0.0]);
+                let key = (front.clone(), [pt[0].round() as i64, pt[1].round() as i64]);
+                if self.last_state.as_ref() != Some(&key) {
+                    self.last_state = Some(key);
+                    let state = ClientState {
+                        held: self.b.input.held(),
+                        frontmost_app: front,
+                        pointer: Point { x: pt[0], y: pt[1] },
+                        drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
+                    };
+                    self.send(ev::CLIENT_STATE, &state)?;
+                }
+            }
         }
         Ok(true)
     }
@@ -317,7 +386,13 @@ impl<T: Transport> Client<T> {
                 self.send(ev::COMMAND_RESULTS, &CommandResults { results })?;
             }
             BrainEvent::ConfirmRequest(r) => {
-                let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
+                let approved = if self.stopped {
+                    false
+                } else if let Some(handler) = self.confirm_handler.as_mut() {
+                    handler(r)
+                } else {
+                    self.cfg.confirm == ConfirmPolicy::Approve
+                };
                 self.log.push(format!("confirm {:?}: {}", approved, r.summary));
                 self.send(
                     ev::CONFIRM_REPLY,
@@ -326,6 +401,21 @@ impl<T: Transport> Client<T> {
                         approved,
                     },
                 )?;
+            }
+            BrainEvent::TaskQuestion(q) => {
+                if !self.stopped
+                    && let Some(handler) = self.question_handler.as_mut()
+                    && let Some(answer) = handler(q)
+                {
+                    self.send(
+                        ev::TASK_ANSWER,
+                        &TaskAnswer {
+                            task_id: q.task_id.clone(),
+                            question_id: q.question_id.clone(),
+                            answer,
+                        },
+                    )?;
+                }
             }
             BrainEvent::AxQuery(q) => {
                 // Only the bound target's elements; without one, nothing (no other app is read).
@@ -380,7 +470,27 @@ impl<T: Transport> Client<T> {
         if self.stopped {
             return Err("bad_command: stopped by the user".into());
         }
-        let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
+        let line = lines::parse_with_options(&c.line, self.cfg.drag_path, self.cfg.draw_overlay)
+            .map_err(|e| format!("bad_command: {e}"))?;
+        if matches!(&line, Line::Draw { .. }) {
+            let mapping = c
+                .frame_seq
+                .or(c.seq)
+                .and_then(|seq| self.frames.iter().find(|(s, _)| *s == seq).map(|(_, m)| *m));
+            if let Some(handler) = self.draw_handler.as_mut() {
+                handler(c, mapping);
+            }
+            return Ok(json!({ "via": "overlay" }));
+        }
+        if matches!(&line, Line::NoInput { verb } if verb == "point")
+            && let Some(handler) = self.draw_handler.as_mut()
+        {
+            let mapping = c
+                .frame_seq
+                .or(c.seq)
+                .and_then(|seq| self.frames.iter().find(|(s, _)| *s == seq).map(|(_, m)| *m));
+            handler(c, mapping);
+        }
         if !line.posts_input() {
             return Ok(json!({ "via": "noop" }));
         }
@@ -400,6 +510,9 @@ impl<T: Transport> Client<T> {
         if let Line::Open { target } = &line {
             return self.open(target);
         }
+        if let Line::Tile { target, position } = &line {
+            return self.tile(target.as_deref(), *position);
+        }
         let seq = c.frame_seq.or(c.seq).ok_or("no_frame_mapping")?;
         let mapping = self
             .frames
@@ -407,7 +520,10 @@ impl<T: Transport> Client<T> {
             .find(|(s, _)| *s == seq)
             .map(|(_, m)| *m)
             .ok_or("no_frame_mapping")?;
-        let events = plan::plan(&line, &mapping)?;
+        let events = match &line {
+            Line::Stroke { points } => plan::plan_stroke(points, &mapping)?,
+            _ => plan::plan(&line, &mapping)?,
+        };
         if self.cfg.mode == Mode::DryRun {
             let planned: Vec<String> = events.iter().map(ToString::to_string).collect();
             return Ok(json!({ "via": "dry-run", "planned": planned }));
@@ -457,6 +573,18 @@ impl<T: Transport> Client<T> {
         self.monitor = Some(monitor);
     }
 
+    pub fn set_confirm_handler(&mut self, handler: impl FnMut(&ConfirmRequest) -> bool + 'static) {
+        self.confirm_handler = Some(Box::new(handler));
+    }
+
+    pub fn set_question_handler(&mut self, handler: impl FnMut(&TaskQuestion) -> Option<String> + 'static) {
+        self.question_handler = Some(Box::new(handler));
+    }
+
+    pub fn set_draw_handler(&mut self, handler: impl FnMut(&WireCommand, Option<Mapping>) + 'static) {
+        self.draw_handler = Some(Box::new(handler));
+    }
+
     /// Feed everything the user did since the last poll to the session.
     /// Returns the strongest decision (KillAll over Interrupt over Ignore).
     pub fn poll_user(&mut self) -> Result<Decision, String> {
@@ -476,9 +604,9 @@ impl<T: Transport> Client<T> {
     }
 
     /// `open "name"`: no input events. A session with a target app opens only
-    /// that app (`Notepad` is `notepad.exe`). Dry-run plans it; the clients
-    /// have no launcher yet, so acting says so instead of acknowledging it.
-    fn open(&self, name: &str) -> Result<Value, String> {
+    /// that app (`Notepad` is `notepad.exe`). Dry-run plans it; otherwise the
+    /// input backend handles it if supported.
+    fn open(&mut self, name: &str) -> Result<Value, String> {
         let app = |s: &str| s.trim().to_lowercase().trim_end_matches(".exe").to_string();
         if let CaptureScope::Private { name: target, .. } = &self.cfg.scope
             && app(name) != app(target)
@@ -488,7 +616,22 @@ impl<T: Transport> Client<T> {
         if self.cfg.mode == Mode::DryRun {
             return Ok(json!({ "via": "dry-run", "planned": ["open"] }));
         }
-        Err("bad_command: this client cannot open apps or folders yet".into())
+        let opened = self.b.input.open_app(name)?;
+        Ok(json!({ "via": "noop", "app": opened }))
+    }
+
+    fn tile(&mut self, name: Option<&str>, position: lines::TilePosition) -> Result<Value, String> {
+        let app = |s: &str| s.trim().to_lowercase().trim_end_matches(".exe").to_string();
+        if let (CaptureScope::Private { name: target, .. }, Some(req)) = (&self.cfg.scope, name)
+            && app(req) != app(target)
+        {
+            return Err("off_target_app".into());
+        }
+        if self.cfg.mode == Mode::DryRun {
+            return Ok(json!({ "via": "dry-run", "planned": [format!("tile {}", position.as_str())] }));
+        }
+        let placed = self.b.input.tile_window(name, position)?;
+        Ok(json!({ "via": "noop", "tile": placed }))
     }
 
     fn run_element(&mut self, c: &WireCommand, line: &Line) -> Result<Value, String> {
